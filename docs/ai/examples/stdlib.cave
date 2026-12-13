@@ -1,0 +1,64 @@
+// The `std` module and `?` error propagation (ADR 0020).
+//
+// `Option<T>` and `Result<T, E>` live in the built-in `std` module and are
+// imported explicitly. `?` unwraps an `Ok` or returns the `Err` early from a
+// function that itself returns a `std::Result` with the same error type.
+use std::Option
+use std::Result
+
+fn checked_div(a: i32, b: i32) -> Result<i32, i32> {
+    if b == 0 {
+        return Result::Err(1) // error code 1: division by zero
+    }
+    return Result::Ok(a / b)
+}
+
+// `?` propagates the first `Err`; on success it yields the `Ok` payload. A live
+// owning local (`buf`) is dropped exactly once on the early-return path.
+fn compute(a: i32, b: i32, c: i32) -> Result<i32, i32> {
+    var buf: [i32] = seq_new()
+    push(buf, a)
+    let x: i32 = checked_div(a, b)?
+    let y: i32 = checked_div(x, c)?
+    push(buf, y)
+    return Result::Ok(y + len(buf))
+}
+
+fn unwrap_or(o: Option<i32>, d: i32) -> i32 {
+    match o {
+        None => { return d }
+        Some(v) => { return v }
+    }
+}
+
+fn to_option(r: Result<i32, i32>) -> Option<i32> {
+    match r {
+        Ok(v) => { return Option::Some(v) }
+        Err(e) => { return Option::None }
+    }
+}
+
+// `?` also works on `Option` (ADR 0021): `None?` returns `None` early. The
+// operand and return payload types may differ (`Option<i32>?` here feeds a
+// function returning `Option<bool>`).
+fn is_even_ratio(a: i32, b: i32, c: i32) -> Option<bool> {
+    let n: i32 = to_option(compute(a, b, c))?
+    return Option::Some(n % 2 == 0)
+}
+
+fn describe(o: Option<bool>) -> i32 {
+    match o {
+        None => { return 0 - 1 }
+        Some(even) => { if even { return 1 } else { return 0 } }
+    }
+}
+
+fn main() -> i32 {
+    // 100/5 = 20, 20/2 = 10, + len(buf=[100,10]) = 2 => 12
+    print(unwrap_or(to_option(compute(100, 5, 2)), 0)) // 12
+    // The second division fails: `?` returns Err(1) early => None => default 7.
+    print(unwrap_or(to_option(compute(100, 5, 0)), 7)) // 7
+    print(describe(is_even_ratio(100, 5, 2)))          // 12 is even => 1
+    print(describe(is_even_ratio(100, 5, 0)))          // compute fails => None => -1
+    return 0
+}

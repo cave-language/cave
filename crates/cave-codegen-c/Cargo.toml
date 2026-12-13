@@ -1,0 +1,18 @@
+[package]
+name = "cave-codegen-c"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+cave-sema = { path = "../cave-sema" }
+cave-ir = { path = "../cave-ir" }
+
+[dev-dependencies]
+cave-diagnostics = { path = "../cave-diagnostics" }
+cave-syntax = { path = "../cave-syntax" }
+
+[lints]
+workspace = true

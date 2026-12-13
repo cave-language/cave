@@ -1,0 +1,240 @@
+// Dashboard storage connector (ADR 0048) — the Cave layer over the built-in
+// `sqlite` binding that persists Maillog's aggregate counts. The narrow FFI
+// lives in `std` (`sqlite`); all storage policy — the schema, the parameterized
+// statements, the transaction and cleanup discipline — lives here, in Cave.
+//
+// Scope (slice 1): store the five aggregate counts for a completed log under a
+// label, and read them back. One row per label: `INSERT OR REPLACE` makes a
+// re-store idempotent. Each write runs inside a transaction and the database is
+// closed on every path (success or error), so a failed write leaves no change
+// and no lingering handle. The schema's `CHECK(... >= 0)` turns a negative count
+// into a failed write, which the transaction rolls back.
+
+use std::Result
+use std::Option
+use sqlite::Db
+use sqlite::Stmt
+use sqlite::SqlError
+use sqlite::open
+use sqlite::close
+use sqlite::exec
+use sqlite::prepare
+use sqlite::bind_int
+use sqlite::bind_text
+use sqlite::step
+use sqlite::column_int
+use sqlite::reset
+use sqlite::finalize
+use sqlite::row
+use sqlite::done
+
+/// The aggregate counts for one completed log (mirrors Maillog's tally).
+pub struct Counts {
+    sent: i64,
+    deferred: i64,
+    bounced: i64,
+    malformed: i64,
+    oversized: i64,
+}
+
+/// Build a `Counts`.
+pub fn counts(s: i64, d: i64, b: i64, m: i64, o: i64) -> Counts {
+    return Counts { sent: s, deferred: d, bounced: b, malformed: m, oversized: o }
+}
+
+/// A fresh zeroed `Counts` (for an out-parameter to `load_counts`).
+pub fn zero_counts() -> Counts {
+    return Counts { sent: 0, deferred: 0, bounced: 0, malformed: 0, oversized: 0 }
+}
+
+// Create the counts table if absent. The CHECK constraints make a negative
+// count a constraint failure, so an invalid write is rejected and rolled back.
+fn ensure_schema(db: &Db) -> i32 {
+    let ddl = "CREATE TABLE IF NOT EXISTS counts (log TEXT PRIMARY KEY, sent INTEGER NOT NULL CHECK(sent>=0), deferred INTEGER NOT NULL CHECK(deferred>=0), bounced INTEGER NOT NULL CHECK(bounced>=0), malformed INTEGER NOT NULL CHECK(malformed>=0), oversized INTEGER NOT NULL CHECK(oversized>=0))"
+    return exec(db, &ddl)
+}
+
+// Write one row with a parameterized statement. Returns 0 if the row was
+// written (SQLITE_DONE), else the SQLite error result code (e.g. 19 =
+// SQLITE_CONSTRAINT for a CHECK violation), or -50 if the statement would not
+// compile.
+fn write_row(db: &Db, label: &str, c: &Counts) -> i32 {
+    let ins = "INSERT OR REPLACE INTO counts (log, sent, deferred, bounced, malformed, oversized) VALUES (?,?,?,?,?,?)"
+    let prepd = prepare(db, &ins)
+    match prepd {
+        Ok(st) => {
+            let _t = bind_text(&st, 1, label)
+            let _s = bind_int(&st, 2, c.sent)
+            let _d = bind_int(&st, 3, c.deferred)
+            let _b = bind_int(&st, 4, c.bounced)
+            let _m = bind_int(&st, 5, c.malformed)
+            let _o = bind_int(&st, 6, c.oversized)
+            let sr = step(&st)
+            let _f = finalize(st)
+            if sr == done() {
+                return 0
+            }
+            return sr
+        }
+        Err(e) => {
+            return 0 - 50
+        }
+    }
+}
+
+/// Store the counts for `label` in the database at `path`, atomically. Opens
+/// (creating if absent), ensures the schema, and writes inside a transaction.
+/// Returns 0 on success; a positive SQLite result code if the write was rejected
+/// (the transaction is rolled back, leaving any prior row intact); or a negative
+/// code for open (-1) or schema (-100) failure. The database is closed on every
+/// path.
+pub fn store_counts(path: &str, label: &str, c: &Counts) -> i32 {
+    let opened = open(path)
+    match opened {
+        Ok(db) => {
+            let es = ensure_schema(&db)
+            if es != 0 {
+                let _c = close(db)
+                return 0 - 100
+            }
+            let begin = "BEGIN IMMEDIATE"
+            let _b = exec(&db, &begin)
+            let rc = write_row(&db, label, c)
+            if rc != 0 {
+                let rb = "ROLLBACK"
+                let _r = exec(&db, &rb)
+                let _c = close(db)
+                return rc
+            }
+            let commit = "COMMIT"
+            let cc = exec(&db, &commit)
+            let _c = close(db)
+            return cc
+        }
+        Err(e) => {
+            return 0 - 1
+        }
+    }
+}
+
+/// Store two labelled counts in ONE transaction: either both are committed or,
+/// if either write is rejected, both are rolled back. Returns 0 on success, the
+/// failing write's SQLite result code (transaction rolled back), or a negative
+/// open (-1) / schema (-100) code. Demonstrates multi-write atomicity.
+pub fn store_pair(path: &str, label1: &str, c1: &Counts, label2: &str, c2: &Counts) -> i32 {
+    let opened = open(path)
+    match opened {
+        Ok(db) => {
+            let es = ensure_schema(&db)
+            if es != 0 {
+                let _c = close(db)
+                return 0 - 100
+            }
+            let begin = "BEGIN IMMEDIATE"
+            let _b = exec(&db, &begin)
+            let rc1 = write_row(&db, label1, c1)
+            if rc1 != 0 {
+                let rb = "ROLLBACK"
+                let _r = exec(&db, &rb)
+                let _c = close(db)
+                return rc1
+            }
+            let rc2 = write_row(&db, label2, c2)
+            if rc2 != 0 {
+                let rb = "ROLLBACK"
+                let _r = exec(&db, &rb)
+                let _c = close(db)
+                return rc2
+            }
+            let commit = "COMMIT"
+            let cc = exec(&db, &commit)
+            let _c = close(db)
+            return cc
+        }
+        Err(e) => {
+            return 0 - 1
+        }
+    }
+}
+
+/// Read the counts for `label` from an ALREADY-OPEN database `db` into `out`,
+/// preparing a fresh statement each call. Returns 1 if a row was found (and `out`
+/// filled), 0 if none, or -11 on a prepare failure. Reusing one connection across
+/// calls (opened once per worker after fork) avoids the per-request `open`/`close`;
+/// each call still starts a new implicit read transaction, so it sees the latest
+/// committed data — including commits from other processes.
+pub fn load_counts_conn(db: &Db, label: &str, out: &mut Counts) -> i32 {
+    let sel = "SELECT sent, deferred, bounced, malformed, oversized FROM counts WHERE log = ?"
+    let prepd = prepare(db, &sel)
+    match prepd {
+        Ok(st) => {
+            let _t = bind_text(&st, 1, label)
+            let sr = step(&st)
+            var found = 0
+            if sr == row() {
+                out.sent = column_int(&st, 0)
+                out.deferred = column_int(&st, 1)
+                out.bounced = column_int(&st, 2)
+                out.malformed = column_int(&st, 3)
+                out.oversized = column_int(&st, 4)
+                found = 1
+            }
+            let _f = finalize(st)
+            return found
+        }
+        Err(e) => {
+            return 0 - 11
+        }
+    }
+}
+
+/// Prepare the `/counts` SELECT once, for a worker to reuse across requests via
+/// `load_counts_stmt` (one cached statement per worker, prepared after fork). The
+/// SQL is byte-identical to the statement `load_counts_conn` prepares per request,
+/// so the cached path differs only by skipping the per-request prepare/finalize.
+/// The caller finalizes the returned `Stmt` on shutdown.
+pub fn prepare_counts(db: &Db) -> Result<Stmt, SqlError> {
+    let sel = "SELECT sent, deferred, bounced, malformed, oversized FROM counts WHERE log = ?"
+    return prepare(db, &sel)
+}
+
+/// Read the counts for `label` using an ALREADY-PREPARED statement `st` (one per
+/// worker, from `prepare_counts`), into `out`. Binds the label, steps once, reads
+/// the row, and then ALWAYS resets the statement — on a hit, a miss, or a step
+/// error alike. The reset releases the statement's implicit read transaction, so
+/// the next call re-reads the latest committed data, including commits from other
+/// processes. Returns 1 if a row was found (and `out` filled), else 0.
+pub fn load_counts_stmt(st: &Stmt, label: &str, out: &mut Counts) -> i32 {
+    let _t = bind_text(st, 1, label)
+    let sr = step(st)
+    var found = 0
+    if sr == row() {
+        out.sent = column_int(st, 0)
+        out.deferred = column_int(st, 1)
+        out.bounced = column_int(st, 2)
+        out.malformed = column_int(st, 3)
+        out.oversized = column_int(st, 4)
+        found = 1
+    }
+    let _r = reset(st)
+    return found
+}
+
+/// Read the counts for `label` from the database at `path` into `out`, opening and
+/// closing the connection around the read. Returns 1 if a row was found, 0 if
+/// none, or a negative code for open (-1) / prepare (-11) failure. Uses the same
+/// statement preparation as `load_counts_conn`, so the two differ only by the
+/// per-request open/close.
+pub fn load_counts(path: &str, label: &str, out: &mut Counts) -> i32 {
+    let opened = open(path)
+    match opened {
+        Ok(db) => {
+            let r = load_counts_conn(&db, label, &mut *out)
+            let _c = close(db)
+            return r
+        }
+        Err(e) => {
+            return 0 - 1
+        }
+    }
+}

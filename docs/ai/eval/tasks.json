@@ -1,0 +1,158 @@
+{
+  "schema_version": 1,
+  "language_version": "0.2",
+  "tasks": [
+    {
+      "id": "gen-sum",
+      "kind": "generate",
+      "prompt": "Write a Cave program whose main prints the sum of the integers 0 through 9 (inclusive) on one line, then returns 0.",
+      "accept": { "stdout": "45\n", "exit": 0 }
+    },
+    {
+      "id": "gen-fib",
+      "kind": "generate",
+      "prompt": "Write a Cave program with a recursive fib function and a main that prints fib(10), then returns 0.",
+      "accept": { "stdout": "55\n", "exit": 0 }
+    },
+    {
+      "id": "gen-struct",
+      "kind": "generate",
+      "prompt": "Declare a struct Point with i32 fields x and y. In main, make a Point with x=3 and y=4, print x+y, and return 0.",
+      "accept": { "stdout": "7\n", "exit": 0 }
+    },
+    {
+      "id": "gen-mutref",
+      "kind": "generate",
+      "prompt": "Write a function `fn inc(r: &mut i32)` that increments its pointee, and a main that creates a var x=10, calls inc twice via &mut, prints x, and returns 0.",
+      "accept": { "stdout": "12\n", "exit": 0 }
+    },
+    {
+      "id": "repair-assign-let",
+      "kind": "repair",
+      "prompt": "This program does not compile. Fix it so it compiles and returns 1, keeping the same intent.",
+      "broken": "fn main() -> i32 {\n    let x = 0\n    x = 1\n    return x\n}\n",
+      "accept": { "exit": 1 }
+    },
+    {
+      "id": "repair-mutate-borrowed",
+      "kind": "repair",
+      "prompt": "This program is rejected by the borrow checker. Restructure it so it compiles and prints 5, then returns 0.",
+      "broken": "fn main() -> i32 {\n    var x = 0\n    let r = &mut x\n    x = 5\n    print(*r)\n    return 0\n}\n",
+      "accept": { "stdout": "5\n", "exit": 0 }
+    },
+    {
+      "id": "reject-oob-type",
+      "kind": "reject",
+      "prompt": "Is this a valid Cave program? If not, which diagnostic code does the compiler report? `fn main() -> i32 { let a: [i32; 3] = [1, 2]\n return 0 }`",
+      "accept": { "code": "E0321" }
+    },
+    {
+      "id": "gen-seq-sum",
+      "kind": "generate",
+      "prompt": "Using Cave's owning sequence type, build a sequence of the integers 1 through 5, then print their sum on one line and return 0.",
+      "accept": { "stdout": "15\n", "exit": 0 }
+    },
+    {
+      "id": "gen-seq-mutate",
+      "kind": "generate",
+      "prompt": "In Cave, make an owning sequence holding 10, 20, 30. Overwrite the middle element with 99, then print the element at index 1 and the length on separate lines, and return 0.",
+      "accept": { "stdout": "99\n3\n", "exit": 0 }
+    },
+    {
+      "id": "repair-use-after-move",
+      "kind": "repair",
+      "prompt": "This program is rejected because it uses a sequence after moving it. Fix it so it compiles and prints 2, then returns 0, preserving intent.",
+      "broken": "fn main() -> i32 {\n    var a: [i32] = seq_new()\n    push(a, 1)\n    push(a, 2)\n    var b: [i32] = a\n    print(len(a))\n    return 0\n}\n",
+      "accept": { "stdout": "2\n", "exit": 0 }
+    },
+    {
+      "id": "reject-owning-array-element",
+      "kind": "reject",
+      "prompt": "Is this valid Cave? If not, which diagnostic code is reported? `struct S { xs: [bytes; 2] }\nfn main() -> i32 { return 0 }`",
+      "accept": { "code": "E0506" }
+    },
+    {
+      "id": "gen-bytes-sum",
+      "kind": "generate",
+      "prompt": "In Cave, build a raw byte buffer (type `bytes`) holding the u8 values 10, 20, 30. Print the byte at index 2 and the length on separate lines, then return 0.",
+      "accept": { "stdout": "30\n3\n", "exit": 0 }
+    },
+    {
+      "id": "reject-u8-overflow-literal",
+      "kind": "reject",
+      "prompt": "Is this valid Cave? If not, which diagnostic code is reported? `fn main() -> i32 { let x: u8 = 300\n return 0 }`",
+      "accept": { "code": "E0302" }
+    },
+    {
+      "id": "gen-string-literal",
+      "kind": "generate",
+      "prompt": "In Cave, bind the string literal \"Cave\" to a str variable, then print its byte length and the byte at index 0, each on its own line, and return 0.",
+      "accept": { "stdout": "4\n67\n", "exit": 0 }
+    },
+    {
+      "id": "gen-utf8-validate",
+      "kind": "generate",
+      "prompt": "In Cave, build a byte buffer containing 0xFF (the u8 value 255). Print 1 if it is valid UTF-8 and 0 otherwise, without aborting the program, then return 0.",
+      "accept": { "stdout": "0\n", "exit": 0 }
+    },
+    {
+      "id": "concept-to-str-vs-is-utf8",
+      "kind": "concept",
+      "prompt": "In Cave, what is the difference between `is_utf8(b)` and `to_str(b)` for a byte buffer `b` that might contain invalid UTF-8? Which one is safe to call on untrusted network input?",
+      "accept": { "note": "is_utf8 is a non-trapping bool check that borrows b; to_str moves b into a str and TRAPS on invalid UTF-8. On untrusted input use is_utf8 first (to_str would abort). Graded manually." }
+    },
+    {
+      "id": "concept-module-visibility",
+      "kind": "concept",
+      "prompt": "In Cave, a module `geometry` declares `fn mag2(...)` without `pub`. Can another module call `geometry::mag2`? What keyword is required to make it callable across modules?",
+      "accept": { "note": "No — declarations are private by default; `pub` is required to export (`pub fn mag2`). Graded manually." }
+    },
+    {
+      "id": "concept-module-type-identity",
+      "kind": "concept",
+      "prompt": "In Cave, modules `geometry` and `physics` each declare `struct Point`. Are `geometry::Point` and `physics::Point` the same type? Can a value of one be used where the other is expected?",
+      "accept": { "note": "No — type identity includes the defining module, so they are distinct and not interchangeable (ADR 0017). Graded manually." }
+    },
+    {
+      "id": "concept-placement-independent",
+      "kind": "concept",
+      "prompt": "In Cave, does the programmer choose whether an owning sequence [T] is heap- or data-stack-backed, and does the choice change the program's observable behavior? Answer in one or two sentences.",
+      "accept": { "note": "No: placement is chosen by the compiler (optionally steered by an experimental option), not written in source, and it never changes observable semantics (ADR 0012/0014). Graded manually." }
+    },
+    {
+      "id": "repair-missing-std-option",
+      "kind": "repair",
+      "prompt": "This program does not compile. Fix it so it compiles, prints 5 and returns 0, keeping the same intent.",
+      "broken": "fn half(n: i32) -> Option<i32> {\n    if n % 2 != 0 {\n        return Option::None\n    }\n    return Option::Some(n / 2)\n}\nfn main() -> i32 {\n    match half(10) {\n        Some(v) => { print(v) }\n        None => { print(0) }\n    }\n    return 0\n}\n",
+      "accept": { "stdout": "5\n", "exit": 0 }
+    },
+    {
+      "id": "repair-let-mut",
+      "kind": "repair",
+      "prompt": "This program does not compile. Fix it so it compiles, prints 10 and returns 0, keeping the same intent.",
+      "broken": "fn main() -> i32 {\n    let mut total = 0\n    var i = 1\n    while i <= 4 {\n        total = total + i\n        i = i + 1\n    }\n    print(total)\n    return 0\n}\n",
+      "accept": { "stdout": "10\n", "exit": 0 }
+    },
+    {
+      "id": "repair-elif",
+      "kind": "repair",
+      "prompt": "This program does not compile. Fix it so it compiles, prints 2 and returns 0, keeping the same intent.",
+      "broken": "fn grade(n: i32) -> i32 {\n    if n >= 90 {\n        return 3\n    } elif n >= 50 {\n        return 2\n    }\n    return 1\n}\nfn main() -> i32 {\n    print(grade(70))\n    return 0\n}\n",
+      "accept": { "stdout": "2\n", "exit": 0 }
+    },
+    {
+      "id": "repair-method-call",
+      "kind": "repair",
+      "prompt": "This program does not compile. Fix it so it compiles, prints 2 and returns 0, keeping the same intent.",
+      "broken": "fn main() -> i32 {\n    var xs: [i32] = seq_new()\n    xs.push(3)\n    xs.push(4)\n    print(xs.len() as i32)\n    return 0\n}\n",
+      "accept": { "stdout": "2\n", "exit": 0 }
+    },
+    {
+      "id": "repair-for-each-mutate",
+      "kind": "repair",
+      "prompt": "This program does not compile. Fix it so it compiles, prints 14 and returns 0, keeping the same intent.",
+      "broken": "fn main() -> i32 {\n    var xs: [i32] = seq_new()\n    push(xs, 2)\n    push(xs, 5)\n    for x in xs {\n        x = x * 2\n    }\n    var total = 0\n    for x in xs {\n        total = total + x\n    }\n    print(total)\n    return 0\n}\n",
+      "accept": { "stdout": "14\n", "exit": 0 }
+    }
+  ]
+}

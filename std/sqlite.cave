@@ -1,0 +1,798 @@
+// The built-in `sqlite` module (ADR 0048): a narrow, synchronous binding to
+// SQLite, the second built-in module (after `http`) that links an external
+// library on demand. It is deliberately NARROW — open/close a database, run SQL
+// that yields no rows, compile parameterized statements, step them, and read
+// integer columns and owned copies of TEXT/BLOB columns — so higher-level storage semantics (a schema, typed records,
+// a connection pool) live in packages written in Cave, such as the dashboard
+// connector, not here.
+//
+// libsqlite3 is linked only when a program uses this module: the driver adds
+// `-lsqlite3` to the link line exactly when `sqlite` is referenced (and appends
+// the C shim, std/sqlite_shim.c, ADR 0026/0048). A Cave program that never uses
+// `sqlite` builds with no SQLite present.
+//
+// Handles are OPAQUE values: `Db` owns no Cave resource and does NOT close on
+// drop (Cave has no user destructor hook) — call `close`/`finalize` explicitly.
+// They are plain copyable tokens, so do not use a `Db` after `close`, or a
+// `Stmt` after `finalize`. The binding is single-threaded by contract.
+//
+// Result codes: most calls return an SQLite result code; `0` is success
+// (`ok()`), and `step` returns `row()` for a row or `done()` at the end. `open`
+// and `prepare` return a `Result` carrying the failing code.
+
+use std::Option
+use std::Result
+
+/// An error from a SQLite call, carrying the SQLite result code where one
+/// applies. `InteriorNul` is a Cave-side guard: a path, SQL string, or parameter name with an
+/// interior NUL cannot be passed to a C string API.
+pub enum SqlError {
+    InteriorNul,
+    Open(i32),
+    Sql(i32),
+}
+
+/// The storage class of a column value in the current row (`column_type`).
+pub enum ColumnType {
+    Integer,
+    Real,
+    Text,
+    Blob,
+    Null,
+}
+
+/// An open database handle (opaque). Does not close on drop — call `close`.
+pub struct Db {
+    h: i64,
+}
+
+/// A compiled statement handle (opaque). Does not free on drop — call `finalize`.
+pub struct Stmt {
+    h: i64,
+}
+
+/// `SQLITE_OK` — success.
+pub fn ok() -> i32 {
+    return 0
+}
+
+/// `SQLITE_ROW` — `step` produced a row whose columns can be read.
+pub fn row() -> i32 {
+    return 100
+}
+
+/// `SQLITE_DONE` — `step` finished; there are no more rows.
+pub fn done() -> i32 {
+    return 101
+}
+
+// --- shim bindings (private) ------------------------------------------------
+// Every handle crosses as an i64 token; no Cave struct crosses the FFI boundary.
+extern "C" fn cave_sqlite_open(path: &bytes) -> i64
+extern "C" fn cave_sqlite_open_existing(path: &bytes, mode: i32) -> i64
+extern "C" fn cave_sqlite_close(db: i64) -> i32
+extern "C" fn cave_sqlite_exec(db: i64, sql: &bytes) -> i32
+extern "C" fn cave_sqlite_prepare(db: i64, sql: &bytes) -> i64
+extern "C" fn cave_sqlite_bind_parameter_count(stmt: i64) -> i32
+extern "C" fn cave_sqlite_bind_parameter_index(stmt: i64, name: &bytes) -> i32
+extern "C" fn cave_sqlite_bind_int(stmt: i64, idx: i32, val: i64) -> i32
+extern "C" fn cave_sqlite_bind_double(stmt: i64, idx: i32, val: f64) -> i32
+extern "C" fn cave_sqlite_bind_null(stmt: i64, idx: i32) -> i32
+extern "C" fn cave_sqlite_bind_text(stmt: i64, idx: i32, val: &bytes) -> i32
+extern "C" fn cave_sqlite_bind_blob(stmt: i64, idx: i32, val: &bytes) -> i32
+extern "C" fn cave_sqlite_step(stmt: i64) -> i32
+extern "C" fn cave_sqlite_column_int(stmt: i64, col: i32) -> i64
+extern "C" fn cave_sqlite_column_double(stmt: i64, col: i32) -> f64
+extern "C" fn cave_sqlite_reset(stmt: i64) -> i32
+extern "C" fn cave_sqlite_clear_bindings(stmt: i64) -> i32
+extern "C" fn cave_sqlite_finalize(stmt: i64) -> i32
+extern "C" fn cave_sqlite_changes(db: i64) -> i64
+extern "C" fn cave_sqlite_last_insert_rowid(db: i64) -> i64
+extern "C" fn cave_sqlite_errmsg(db: i64, out: &mut bytes) -> i64
+extern "C" fn cave_sqlite_column_count(stmt: i64) -> i32
+extern "C" fn cave_sqlite_column_type(stmt: i64, col: i32) -> i32
+extern "C" fn cave_sqlite_column_text(stmt: i64, col: i32, out: &mut bytes) -> i64
+extern "C" fn cave_sqlite_column_bytes(stmt: i64, col: i32, out: &mut bytes) -> i64
+extern "C" fn cave_sqlite_column_text_into(stmt: i64, col: i32, out: &mut bytes) -> i64
+extern "C" fn cave_sqlite_column_bytes_into(stmt: i64, col: i32, out: &mut bytes) -> i64
+
+// Whether `s` contains an interior NUL byte (which a C string API would truncate).
+fn has_interior_nul(s: &str) -> bool {
+    let n = len(s)
+    var i = 0
+    while i < n {
+        if s[i] == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// A NUL-terminated byte copy of `s`, for the C string APIs (`open`, `exec`, parameter lookup).
+fn to_cstr(s: &str) -> bytes {
+    var out: bytes = seq_new()
+    let n = len(s)
+    var i = 0
+    while i < n {
+        push(out, s[i])
+        i = i + 1
+    }
+    push(out, 0)
+    return out
+}
+
+// A raw byte copy of `s` (no NUL), for the length-counted APIs (`prepare`,
+// `bind_text`).
+fn str_bytes(s: &str) -> bytes {
+    var out: bytes = seq_new()
+    let n = len(s)
+    var i = 0
+    while i < n {
+        push(out, s[i])
+        i = i + 1
+    }
+    return out
+}
+
+/// Open (creating if absent) the database at `path`. On success the `Db` owns an
+/// SQLite connection that must be released with `close`.
+pub fn open(path: &str) -> Result<Db, SqlError> {
+    if has_interior_nul(path) {
+        return Result::Err(SqlError::InteriorNul)
+    }
+    var cpath = to_cstr(path)
+    return open_cpath(&cpath, 0)
+}
+
+/// Open an existing database for reading and writing, never creating it
+/// (ADR 0193). A missing file is `SqlError::Open(14)` (SQLITE_CANTOPEN), and
+/// nothing is created. Release the `Db` with `close`.
+pub fn open_existing(path: &str) -> Result<Db, SqlError> {
+    return open_mode(path, 1)
+}
+
+/// Open an existing database read-only (ADR 0193): writes fail with
+/// SQLITE_READONLY (8), and a missing file is `SqlError::Open(14)`.
+pub fn open_read_only(path: &str) -> Result<Db, SqlError> {
+    return open_mode(path, 2)
+}
+
+fn open_mode(path: &str, mode: i32) -> Result<Db, SqlError> {
+    if has_interior_nul(path) {
+        return Result::Err(SqlError::InteriorNul)
+    }
+    var cpath = to_cstr(path)
+    return open_cpath(&cpath, mode)
+}
+
+// Open a NUL-terminated path: `mode` 0 creates if absent (`open`), 1 is
+// read-write and 2 read-only, never creating (`open_mode`).
+fn open_cpath(cpath: &bytes, mode: i32) -> Result<Db, SqlError> {
+    var r: i64 = 0
+    if mode == 0 {
+        r = cave_sqlite_open(cpath)
+    } else {
+        r = cave_sqlite_open_existing(cpath, mode)
+    }
+    if r < 0 {
+        return Result::Err(SqlError::Open((0 - r) as i32))
+    }
+    return Result::Ok(Db { h: r })
+}
+
+// A NUL-terminated copy of a raw byte path, or `false` if it holds a NUL byte.
+fn path_cstr(path: &bytes, cpath: &mut bytes) -> bool {
+    let n = len(path)
+    var i = 0
+    while i < n {
+        if path[i] == 0 {
+            return false
+        }
+        push(cpath, path[i])
+        i = i + 1
+    }
+    push(cpath, 0)
+    return true
+}
+
+/// `open` for a raw byte path, such as an argument from `args::get` that
+/// need not be UTF-8 (ADR 0211). The same rules: the database is created if
+/// absent, and a NUL byte in the path is `Err(InteriorNul)`.
+pub fn open_bytes(path: &bytes) -> Result<Db, SqlError> {
+    var cpath: bytes = seq_new()
+    if !path_cstr(path, &mut cpath) {
+        return Result::Err(SqlError::InteriorNul)
+    }
+    return open_cpath(&cpath, 0)
+}
+
+/// `open_existing` for a raw byte path (ADR 0211): never creates the file.
+pub fn open_existing_bytes(path: &bytes) -> Result<Db, SqlError> {
+    var cpath: bytes = seq_new()
+    if !path_cstr(path, &mut cpath) {
+        return Result::Err(SqlError::InteriorNul)
+    }
+    return open_cpath(&cpath, 1)
+}
+
+/// `open_read_only` for a raw byte path (ADR 0211): never creates the file,
+/// and writes fail with SQLITE_READONLY (8).
+pub fn open_read_only_bytes(path: &bytes) -> Result<Db, SqlError> {
+    var cpath: bytes = seq_new()
+    if !path_cstr(path, &mut cpath) {
+        return Result::Err(SqlError::InteriorNul)
+    }
+    return open_cpath(&cpath, 2)
+}
+
+/// Close a database. Returns an SQLite result code (`0` on success; `5`,
+/// SQLITE_BUSY, while a statement is live, closing nothing). Using the `Db`
+/// afterwards is a runtime error (exit 134, ADR 0152).
+pub fn close(db: Db) -> i32 {
+    return cave_sqlite_close(db.h)
+}
+
+/// Run SQL that yields no result rows — DDL (`CREATE TABLE`), transaction control
+/// (`BEGIN`/`COMMIT`/`ROLLBACK`), or a simple write. Returns an SQLite result
+/// code (`0` on success); `-1` if `sql` has an interior NUL.
+pub fn exec(db: &Db, sql: &str) -> i32 {
+    if has_interior_nul(sql) {
+        return 0 - 1
+    }
+    var csql = to_cstr(sql)
+    return cave_sqlite_exec(db.h, &csql)
+}
+
+/// Start a write transaction with `BEGIN IMMEDIATE`. Returns the SQLite result
+/// code from `exec`; an existing transaction or a busy database can fail.
+pub fn begin_immediate(db: &Db) -> i32 {
+    let sql = "BEGIN IMMEDIATE"
+    return exec(db, &sql)
+}
+
+/// Commit the active transaction. Returns the SQLite result code from `exec`,
+/// including an error when no transaction is active.
+pub fn commit(db: &Db) -> i32 {
+    let sql = "COMMIT"
+    return exec(db, &sql)
+}
+
+/// Roll back the active transaction. Returns the SQLite result code from `exec`,
+/// including an error when no transaction is active.
+pub fn rollback(db: &Db) -> i32 {
+    let sql = "ROLLBACK"
+    return exec(db, &sql)
+}
+
+/// Compile one parameterized statement. Parameters are `?` placeholders bound by
+/// 1-based index. On success the `Stmt` must be released with `finalize`. An
+/// embedded NUL returns `InteriorNul` (SQLite would stop reading there).
+pub fn prepare(db: &Db, sql: &str) -> Result<Stmt, SqlError> {
+    if has_interior_nul(sql) {
+        return Result::Err(SqlError::InteriorNul)
+    }
+    var sb = str_bytes(sql)
+    let r = cave_sqlite_prepare(db.h, &sb)
+    if r < 0 {
+        return Result::Err(SqlError::Sql((0 - r) as i32))
+    }
+    return Result::Ok(Stmt { h: r })
+}
+
+/// SQLite's largest parameter index, including gaps in numbered parameters.
+/// Repeated named parameters share an index. Comment-only or whitespace input
+/// has count zero. This does not change the statement or its bindings.
+pub fn bind_parameter_count(st: &Stmt) -> i32 {
+    return cave_sqlite_bind_parameter_count(st.h)
+}
+
+/// Look up the exact SQLite parameter name, including its `:`, `@`, `$`, or
+/// `?` prefix. Returns its 1-based index, or 0 if it is not found. An embedded
+/// NUL returns `InteriorNul`; comment-only or whitespace input returns
+/// `Sql(21)` (SQLITE_MISUSE). Does not change the statement or bindings.
+pub fn bind_parameter_index(st: &Stmt, name: &str) -> Result<i32, SqlError> {
+    if has_interior_nul(name) {
+        return Result::Err(SqlError::InteriorNul)
+    }
+    var cname = to_cstr(name)
+    let r = cave_sqlite_bind_parameter_index(st.h, &cname)
+    if r < 0 {
+        return Result::Err(SqlError::Sql(0 - r))
+    }
+    return Result::Ok(r)
+}
+
+/// Bind a 64-bit integer to parameter `idx` (1-based). Returns a result code.
+pub fn bind_int(st: &Stmt, idx: i32, val: i64) -> i32 {
+    return cave_sqlite_bind_int(st.h, idx, val)
+}
+
+/// Bind an `f64` to parameter `idx` (1-based), stored as SQLite's REAL
+/// (ADR 0201). Returns a result code. SQLite stores a NaN as NULL;
+/// `inf` and `-inf` are stored as they are. A column declared `REAL` or
+/// `NUMERIC` stores `-0.0` as `0.0`; an untyped column keeps the sign.
+pub fn bind_f64(st: &Stmt, idx: i32, val: f64) -> i32 {
+    return cave_sqlite_bind_double(st.h, idx, val)
+}
+
+/// Bind SQL NULL to parameter `idx` (1-based). Returns an SQLite result code:
+/// `ok()` on success, 25 (SQLITE_RANGE) for an invalid index, or 21
+/// (SQLITE_MISUSE) for a comment-only or whitespace statement. The statement
+/// must be live and its database open, as with the other bindings.
+pub fn bind_null(st: &Stmt, idx: i32) -> i32 {
+    return cave_sqlite_bind_null(st.h, idx)
+}
+
+/// Bind a 64-bit integer by its exact SQLite parameter name (including prefix).
+/// Returns the `bind_int` result code, including SQLITE_RANGE (25) for an
+/// unknown name. Lookup errors, including `InteriorNul` and `Sql(21)` for an
+/// empty statement, are returned unchanged. Unknown and invalid names leave
+/// existing bindings unchanged.
+pub fn bind_named_int(st: &Stmt, name: &str, val: i64) -> Result<i32, SqlError> {
+    match bind_parameter_index(st, name) {
+        Ok(idx) => { return Result::Ok(bind_int(st, idx, val)) }
+        Err(e) => { return Result::Err(e) }
+    }
+}
+
+/// Bind SQL NULL by its exact SQLite parameter name (including prefix).
+/// Returns the `bind_null` result code, including SQLITE_RANGE (25) for an
+/// unknown name. Lookup errors, including `InteriorNul` and `Sql(21)` for an
+/// empty statement, are returned unchanged. Unknown and invalid names leave
+/// existing bindings unchanged.
+pub fn bind_named_null(st: &Stmt, name: &str) -> Result<i32, SqlError> {
+    match bind_parameter_index(st, name) {
+        Ok(idx) => { return Result::Ok(bind_null(st, idx)) }
+        Err(e) => { return Result::Err(e) }
+    }
+}
+
+/// Bind a boolean as integer 1 (true) or 0 (false) to parameter `idx`
+/// (1-based). Returns the same SQLite result code as `bind_int`.
+pub fn bind_bool(st: &Stmt, idx: i32, val: bool) -> i32 {
+    if val {
+        return bind_int(st, idx, 1)
+    }
+    return bind_int(st, idx, 0)
+}
+
+/// Bind a boolean as integer 1 or 0 by its exact SQLite parameter name
+/// (including prefix). Returns the `bind_bool` result code, including
+/// SQLITE_RANGE (25) for an unknown name. Lookup errors, including `InteriorNul`
+/// and `Sql(21)` for an empty statement, are returned unchanged. Unknown and
+/// invalid names leave existing bindings unchanged.
+pub fn bind_named_bool(st: &Stmt, name: &str, val: bool) -> Result<i32, SqlError> {
+    match bind_parameter_index(st, name) {
+        Ok(idx) => { return Result::Ok(bind_bool(st, idx, val)) }
+        Err(e) => { return Result::Err(e) }
+    }
+}
+
+/// Bind text to parameter `idx` (1-based). The bytes are copied, so `val` need
+/// not outlive the call. Empty text binds empty TEXT, and embedded NUL bytes
+/// are retained. Values beyond the connection length limit return SQLITE_TOOBIG
+/// (18). Returns a result code.
+pub fn bind_text(st: &Stmt, idx: i32, val: &str) -> i32 {
+    var b = str_bytes(val)
+    return cave_sqlite_bind_text(st.h, idx, &b)
+}
+
+/// Bind an optional text value at the 1-based parameter index. `None` binds
+/// SQL NULL; `Some` binds copied text, including empty text and embedded NULs.
+/// Returns the unchanged SQLite result code from `bind_null` or `bind_text`;
+/// the statement and database must remain live as for those functions.
+pub fn bind_optional_text(st: &Stmt, idx: i32, val: Option<str>) -> i32 {
+    match val {
+        None => { return bind_null(st, idx) }
+        Some(text) => { return bind_text(st, idx, &text) }
+    }
+}
+
+/// Bind text by its exact SQLite parameter name (including prefix). Returns the
+/// `bind_text` result code, including SQLITE_RANGE (25) for an unknown name.
+/// Lookup errors, including `InteriorNul` and `Sql(21)` for an empty statement,
+/// are returned unchanged. Unknown and invalid names leave bindings unchanged.
+/// Text is copied and retains empty values and embedded NUL bytes as in `bind_text`.
+pub fn bind_named_text(st: &Stmt, name: &str, val: &str) -> Result<i32, SqlError> {
+    match bind_parameter_index(st, name) {
+        Ok(idx) => { return Result::Ok(bind_text(st, idx, val)) }
+        Err(e) => { return Result::Err(e) }
+    }
+}
+
+/// Bind a BLOB to parameter `idx` (1-based). Every byte is preserved (NUL and
+/// non-UTF-8 bytes included) and an empty `bytes` binds an empty BLOB, not SQL
+/// NULL. The bytes are copied before the call returns, so `val` need not outlive
+/// it. A value longer than the connection's length limit
+/// (`SQLITE_LIMIT_LENGTH`) is rejected with `SQLITE_TOOBIG` (18) and nothing is
+/// bound. Returns a result code (`ok()` on success).
+pub fn bind_bytes(st: &Stmt, idx: i32, val: &bytes) -> i32 {
+    return cave_sqlite_bind_blob(st.h, idx, val)
+}
+
+/// Bind a copied BLOB by its exact SQLite parameter name (including prefix).
+/// Empty and arbitrary bytes are preserved as in `bind_bytes`. Returns its
+/// result code, including SQLITE_RANGE (25) for an unknown name and
+/// SQLITE_TOOBIG (18) above the connection length limit. Lookup errors,
+/// including `InteriorNul` and `Sql(21)` for an empty statement, are returned
+/// unchanged. Unknown and invalid names leave existing bindings unchanged.
+pub fn bind_named_bytes(st: &Stmt, name: &str, val: &bytes) -> Result<i32, SqlError> {
+    match bind_parameter_index(st, name) {
+        Ok(idx) => { return Result::Ok(bind_bytes(st, idx, val)) }
+        Err(e) => { return Result::Err(e) }
+    }
+}
+
+/// Bind an optional BLOB at the 1-based parameter index. `None` binds SQL
+/// NULL; `Some` binds a copied BLOB, including empty and arbitrary bytes.
+/// Returns the unchanged result code from `bind_null` or `bind_bytes`, including
+/// SQLITE_TOOBIG (18). The statement must be live and its database open.
+pub fn bind_optional_bytes(st: &Stmt, idx: i32, val: Option<bytes>) -> i32 {
+    match val {
+        None => { return bind_null(st, idx) }
+        Some(blob) => { return bind_bytes(st, idx, &blob) }
+    }
+}
+
+/// Advance a statement one step. Returns `row()` for a row (read its columns),
+/// `done()` at the end, or an error result code.
+pub fn step(st: &Stmt) -> i32 {
+    return cave_sqlite_step(st.h)
+}
+
+/// Read column `col` (0-based) of the current row as a 64-bit integer.
+///
+/// If the statement's current row was LOST to a failed `column_text`/
+/// `column_bytes` read (see "Recovery" below), this is a runtime error: the
+/// program prints `cave: runtime error: ...` and exits with status 134, like an
+/// out-of-bounds index — it never returns a value SQLite may have discarded.
+/// `column_type` reports a lost row as `Sql(7)`; `reset(st)` recovers.
+pub fn column_int(st: &Stmt, col: i32) -> i64 {
+    return cave_sqlite_column_int(st.h, col)
+}
+
+/// Read column `col` (0-based) of the current row as an `f64` (ADR 0201).
+/// SQLite converts: an INTEGER becomes the nearest `f64`; TEXT (and a
+/// BLOB, read as text) by SQLite's rules, from its longest numeric prefix
+/// (`'2.25'` is 2.25, `'1.5abc'` is 1.5, `'abc'` is 0.0); NULL is `0.0`.
+/// `column_is_null` tells NULL from zero. Nothing tells `'abc'` from `'0'`:
+/// read such a column with `column_text` and `std::parse_f64`. A row lost to a failed `column_text`/
+/// `column_bytes` read is a runtime error (exit 134), as for `column_int`.
+pub fn column_f64(st: &Stmt, col: i32) -> f64 {
+    return cave_sqlite_column_double(st.h, col)
+}
+
+/// Reset a statement so it can be stepped again; bound values are retained.
+pub fn reset(st: &Stmt) -> i32 {
+    return cave_sqlite_reset(st.h)
+}
+
+/// Set every bound parameter to SQL NULL without resetting, stepping, or
+/// finalizing the statement. Returns an SQLite result code (`ok()` on success).
+/// A comment-only or whitespace statement returns SQLite's error code.
+pub fn clear_bindings(st: &Stmt) -> i32 {
+    return cave_sqlite_clear_bindings(st.h)
+}
+
+/// Finalize (free) a statement. Returns a result code. Using the `Stmt`
+/// afterwards is a runtime error (exit 134, ADR 0152).
+pub fn finalize(st: Stmt) -> i32 {
+    return cave_sqlite_finalize(st.h)
+}
+
+/// The number of rows the last `INSERT`, `UPDATE` or `DELETE` on `db`
+/// inserted, updated or deleted. Other statements leave it as it was. An
+/// `UPDATE` counts every row its `WHERE` matched, even one whose values did
+/// not change, so 0 after `UPDATE ... WHERE id = ?` means no such row,
+/// unless a trigger skipped the row with `RAISE(IGNORE)`.
+pub fn changes(db: &Db) -> i64 {
+    return cave_sqlite_changes(db.h)
+}
+
+/// The rowid of the row most recently inserted on `db` (ADR 0209): after a
+/// successful one-row `INSERT` into a table with `id INTEGER PRIMARY KEY`,
+/// the new row's `id`. 0 if no row has been inserted through this
+/// connection. Read it only after `step` returned `done()`: a failed
+/// multi-row `INSERT` may leave the id of a row it discarded. It is not
+/// changed by an insert into a `WITHOUT ROWID` table or an upsert that
+/// updates, and `ROLLBACK` does not restore it.
+pub fn last_insert_rowid(db: &Db) -> i64 {
+    return cave_sqlite_last_insert_rowid(db.h)
+}
+
+/// SQLite's English message for the most recent failed call on `db`, such as
+/// `no such table: t` after a failed `prepare`, as UTF-8 bytes. After a call
+/// that succeeded it is `not an error`. Read it before the next call on `db`,
+/// which replaces it. Empty only if the message cannot be read. (ADR 0151)
+pub fn errmsg(db: &Db) -> bytes {
+    var probe: bytes = seq_new()
+    let n = cave_sqlite_errmsg(db.h, &mut probe)
+    var out: bytes = seq_new()
+    if n <= 0 {
+        return out
+    }
+    fill_zero(&mut out, n as i32)
+    let m = cave_sqlite_errmsg(db.h, &mut out)
+    if m != n {
+        var empty: bytes = seq_new()
+        return empty
+    }
+    return out
+}
+
+// --- owned column reads -----------------------------------------------------
+//
+// `column_count`, `column_type`, `column_text`, and `column_bytes` read the
+// result row of a stepped statement. Column indexes are 0-based.
+//
+// Errors (all `SqlError::Sql(code)`), checked in this order before SQLite is
+// asked for the column:
+//   * `7`  (SQLITE_NOMEM)    — the current row was lost to an allocation
+//     failure in an earlier read (see "Recovery" below), or this read could not
+//     materialize the value.
+//   * `25` (SQLITE_RANGE)    — `col < 0` or `col >= column_count(st)`.
+//   * `21` (SQLITE_MISUSE)   — no current row: before the first `step`, after
+//     `step` returned `done()` or an error, or after `reset`.
+//   * `20` (SQLITE_MISMATCH) — `column_text` on a value that is not TEXT, or
+//     TEXT that is not valid UTF-8 (read it with `column_type` to tell these
+//     apart); `column_bytes` on a value that is not a BLOB. Neither reader
+//     coerces between storage classes.
+//
+// Ownership and cost: each successful non-NULL read returns a NEW Cave-owned
+// `str`/`bytes` holding a copy of the value. SQLite keeps ownership of its
+// internal storage; no SQLite pointer reaches Cave, and the copy is independent
+// of it — it stays intact through later `step`, `reset`, `finalize`, and `close`.
+// A read costs two shim calls (size, then copy), one zero-fill of the
+// destination plus one copy of the value's bytes, and for TEXT one UTF-8
+// validation pass; an empty value copies nothing. In a UTF-16 database SQLite
+// also converts TEXT to UTF-8, which allocates inside SQLite.
+//
+// Handles: `st` must be a live statement (not yet finalized) whose `Db` is
+// still open. Single-threaded use only, like the rest of the binding.
+//
+// Recovery after an allocation failure: if a read returns `Sql(7)`, SQLite may
+// already have replaced the value with SQL NULL, and the connection's error code
+// can be overwritten by any later call. So the binding marks the statement's
+// current row LOST: every later `column_type`/`column_text`/`column_bytes` on it
+// returns `Sql(7)` (never a NULL read), and `step` returns `7` without stepping,
+// until `reset(st)` — the explicit recovery — after which the statement can be
+// stepped again (that `reset` itself may report the earlier `7`). Other
+// statements are unaffected. `column_int` predates this and has no error
+// channel, so on a lost row it is a runtime error (exit 134) rather than a
+// value; check `column_type` first when a lost row is possible.
+
+// The shim's return value for SQL NULL from the TEXT/BLOB readers (-2^32, below
+// every `-rc`).
+fn col_null_mark() -> i64 {
+    let two_pow_32: i64 = 4294967296
+    return 0 - two_pow_32
+}
+
+// Grow `out` by `n` zero bytes, so the shim can copy exactly `n` bytes into it.
+fn fill_zero(out: &mut bytes, n: i32) {
+    var j = 0
+    while j < n {
+        push(out, 0)
+        j = j + 1
+    }
+}
+
+// Shared size-then-copy protocol for the TEXT (`text == true`) and BLOB readers.
+// `Ok(None)` is SQL NULL; `Ok(Some(b))` is an owned copy of exactly the bytes
+// SQLite reported.
+fn read_column(st: &Stmt, col: i32, text: bool) -> Result<Option<bytes>, SqlError> {
+    var probe: bytes = seq_new()
+    var n: i64 = 0
+    if text {
+        n = cave_sqlite_column_text(st.h, col, &mut probe)
+    } else {
+        n = cave_sqlite_column_bytes(st.h, col, &mut probe)
+    }
+    if n == col_null_mark() {
+        return Result::Ok(Option::None)
+    }
+    if n < 0 {
+        return Result::Err(SqlError::Sql((0 - n) as i32))
+    }
+    var out: bytes = seq_new()
+    if n > 0 {
+        // SQLite's own length limit keeps `n` below 2^31, so the cast is exact.
+        fill_zero(&mut out, n as i32)
+        var m: i64 = 0
+        if text {
+            m = cave_sqlite_column_text(st.h, col, &mut out)
+        } else {
+            m = cave_sqlite_column_bytes(st.h, col, &mut out)
+        }
+        if m != n {
+            if m < 0 && m != col_null_mark() {
+                return Result::Err(SqlError::Sql((0 - m) as i32))
+            }
+            return Result::Err(SqlError::Sql(21))
+        }
+    }
+    return Result::Ok(Option::Some(out))
+}
+
+/// The number of result columns of the prepared statement (`0` for a statement
+/// that returns no rows). Fixed at `prepare`; valid before the first `step` and
+/// whether or not a row is available.
+pub fn column_count(st: &Stmt) -> i32 {
+    return cave_sqlite_column_count(st.h)
+}
+
+/// The storage class of column `col` (0-based) in the current row. Errors as
+/// listed above (`Sql(7)`, `Sql(25)`, `Sql(21)`).
+///
+/// The answer is meaningful for the row's stored value until a COERCING read of
+/// that column: `column_int` on a non-INTEGER value may convert it in place,
+/// after which SQLite leaves the storage class undefined. `column_text` and
+/// `column_bytes` never coerce (they reject other classes), so `column_type`
+/// stays accurate after them; call `column_type` first when mixing readers.
+pub fn column_type(st: &Stmt, col: i32) -> Result<ColumnType, SqlError> {
+    let t = cave_sqlite_column_type(st.h, col)
+    if t < 0 {
+        return Result::Err(SqlError::Sql(0 - t))
+    }
+    if t == 1 {
+        return Result::Ok(ColumnType::Integer)
+    }
+    if t == 2 {
+        return Result::Ok(ColumnType::Real)
+    }
+    if t == 3 {
+        return Result::Ok(ColumnType::Text)
+    }
+    if t == 4 {
+        return Result::Ok(ColumnType::Blob)
+    }
+    if t == 5 {
+        return Result::Ok(ColumnType::Null)
+    }
+    return Result::Err(SqlError::Sql(1))
+}
+
+/// Whether column `col` (0-based) in the current row is SQL NULL. Empty
+/// TEXT and BLOB values are not NULL. Propagates `column_type` errors and has
+/// the same live-handle, current-row, and coercing-read restrictions.
+pub fn column_is_null(st: &Stmt, col: i32) -> Result<bool, SqlError> {
+    match column_type(st, col) {
+        Err(e) => { return Result::Err(e) }
+        Ok(t) => {
+            match t {
+                Null => { return Result::Ok(true) }
+                Integer => { return Result::Ok(false) }
+                Real => { return Result::Ok(false) }
+                Text => { return Result::Ok(false) }
+                Blob => { return Result::Ok(false) }
+            }
+        }
+    }
+}
+
+/// Read TEXT column `col` (0-based) of the current row as an owned `str`.
+/// `Ok(None)` is SQL NULL; empty TEXT is `Ok(Some(""))`. Every byte is kept,
+/// including multibyte UTF-8 and embedded NULs. Errors as listed above; the value
+/// must be TEXT and valid UTF-8 (else `Sql(20)`).
+pub fn column_text(st: &Stmt, col: i32) -> Result<Option<str>, SqlError> {
+    match read_column(st, col, true) {
+        Err(e) => { return Result::Err(e) }
+        Ok(o) => {
+            match o {
+                None => { return Result::Ok(Option::None) }
+                Some(b) => {
+                    if !is_utf8(b) {
+                        return Result::Err(SqlError::Sql(20))
+                    }
+                    return Result::Ok(Option::Some(to_str(b)))
+                }
+            }
+        }
+    }
+}
+
+/// Read BLOB column `col` (0-based) of the current row as owned `bytes`.
+/// `Ok(None)` is SQL NULL; an empty BLOB is `Ok(Some(b))` with `len(b) == 0`.
+/// Every byte is kept. Errors as listed above; the value must be a BLOB (else
+/// `Sql(20)`).
+pub fn column_bytes(st: &Stmt, col: i32) -> Result<Option<bytes>, SqlError> {
+    return read_column(st, col, false)
+}
+
+// --- caller-supplied destination reads ---------------------------------------
+//
+// `column_text_len`/`column_bytes_len` report the exact payload size of a TEXT or
+// BLOB value; `column_text_into`/`column_bytes_into` copy that payload into a
+// `bytes` the CALLER owns. Protocol: call `*_len` to get `n`, make `out` at
+// least `n` bytes long (`len(out) >= n`; e.g. push `n` zero bytes), then call
+// `*_into`. All return `Ok(None)` for SQL NULL (distinct from `Ok(Some(0))`, an
+// empty value) and otherwise the same errors as the owned readers, plus:
+//   * `18` (SQLITE_TOOBIG) — `len(out) < n`, the destination is too small.
+//     The comparison is made in the C shim on the destination's full logical
+//     length (`size_t`), so a large-enough destination of any size — including
+//     one longer than `i32::MAX` bytes — is accepted.
+// Buffer behavior: on EVERY error and on `Ok(None)` the destination is left
+// completely unchanged (nothing is written before the size is validated). On
+// `Ok(Some(n))` exactly the first `n` bytes of `out` are overwritten; its length
+// and any bytes beyond `n` are untouched. The TEXT payload is raw UTF-8 bytes
+// (embedded NULs kept); `_into` does not validate UTF-8. A zero-length value
+// writes nothing, so an empty `out` is acceptable for it. A current row and a
+// live statement are required, and the owned-read "Recovery" rules apply.
+// SQLite's column conversion caveat: these readers never coerce (a value of
+// another storage class is `Sql(20)`), but a coercing read such as `column_int`
+// on the same column may convert it in place, so call `*_len` and `*_into`
+// back to back without a coercing call in between.
+
+fn read_into(st: &Stmt, col: i32, text: bool, out: &mut bytes) -> Result<Option<i32>, SqlError> {
+    // One shim call: the shim compares the payload size against the full
+    // `size_t` logical length of `out` (never `len(out)`, which yields `i32` and
+    // traps for destinations longer than `i32::MAX` bytes) and writes nothing
+    // unless the whole payload fits.
+    var n: i64 = 0
+    if text {
+        n = cave_sqlite_column_text_into(st.h, col, &mut *out)
+    } else {
+        n = cave_sqlite_column_bytes_into(st.h, col, &mut *out)
+    }
+    if n == col_null_mark() {
+        return Result::Ok(Option::None)
+    }
+    if n < 0 {
+        return Result::Err(SqlError::Sql((0 - n) as i32))
+    }
+    return Result::Ok(Option::Some(n as i32))
+}
+
+fn read_len(st: &Stmt, col: i32, text: bool) -> Result<Option<i32>, SqlError> {
+    var probe: bytes = seq_new()
+    var n: i64 = 0
+    if text {
+        n = cave_sqlite_column_text(st.h, col, &mut probe)
+    } else {
+        n = cave_sqlite_column_bytes(st.h, col, &mut probe)
+    }
+    if n == col_null_mark() {
+        return Result::Ok(Option::None)
+    }
+    if n < 0 {
+        return Result::Err(SqlError::Sql((0 - n) as i32))
+    }
+    return Result::Ok(Option::Some(n as i32))
+}
+
+/// Byte length of TEXT column `col` (`Ok(None)` for NULL), the size to make
+/// `out` before `column_text_into`. A value of another storage class is
+/// `Err(Sql(20))`; no current row is `Err(Sql(21))`; a bad column `Err(Sql(25))`;
+/// a row lost to a failed read is `Err(Sql(7))`.
+pub fn column_text_len(st: &Stmt, col: i32) -> Result<Option<i32>, SqlError> {
+    return read_len(st, col, true)
+}
+
+/// Byte length of BLOB column `col` (`Ok(None)` for NULL), the size to make
+/// `out` before `column_bytes_into`. A value of another storage class is
+/// `Err(Sql(20))`; no current row is `Err(Sql(21))`; a bad column `Err(Sql(25))`;
+/// a row lost to a failed read is `Err(Sql(7))`.
+pub fn column_bytes_len(st: &Stmt, col: i32) -> Result<Option<i32>, SqlError> {
+    return read_len(st, col, false)
+}
+
+/// Copy TEXT column `col` into the first bytes of caller-owned `out`, which
+/// must already be at least `column_text_len` bytes long. Returns the byte
+/// count written, or `Ok(None)` for NULL. Too small an `out` is
+/// `Err(Sql(18))`; the other errors are those of `column_text_len`. On every
+/// error `out` is unchanged. Its length and any
+/// bytes after the payload are never changed.
+pub fn column_text_into(st: &Stmt, col: i32, out: &mut bytes) -> Result<Option<i32>, SqlError> {
+    return read_into(st, col, true, &mut *out)
+}
+
+/// Copy BLOB column `col` into the first bytes of caller-owned `out`, which
+/// must already be at least `column_bytes_len` bytes long. Returns the byte
+/// count written, or `Ok(None)` for NULL. Too small an `out` is
+/// `Err(Sql(18))`; the other errors are those of `column_bytes_len`. On every
+/// error `out` is unchanged. Its length and any
+/// bytes after the payload are never changed.
+pub fn column_bytes_into(st: &Stmt, col: i32, out: &mut bytes) -> Result<Option<i32>, SqlError> {
+    return read_into(st, col, false, &mut *out)
+}

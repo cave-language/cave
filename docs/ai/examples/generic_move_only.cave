@@ -1,0 +1,68 @@
+// Move-only generic function type arguments (ADR 0023): a generic function may
+// be instantiated at an owning (move-only) type as well as a copyable one.
+// After monomorphization each instance is an ordinary concrete function, so
+// Cave's existing copy / move / drop rules apply to the type argument directly.
+//
+// This example also closes out ADR 0022's `?` obligation: `?` *transfers* an
+// owning payload — out through the success continuation, and out through the
+// `Err` early return — and the caller consumes the propagated owner.
+use std::Option
+use std::Result
+
+// One generic function, three instantiations below.
+fn identity<T>(value: T) -> T {
+    return value
+}
+
+fn show_opt(o: Option<str>) -> i32 {
+    match o {
+        None => { return 0 - 1 }
+        Some(s) => { return len(s) }
+    }
+}
+
+fn show_res(r: Result<i32, str>) -> i32 {
+    match r {
+        Ok(v) => { return v }
+        Err(s) => { return 0 - len(s) } // consume the propagated error string
+    }
+}
+
+// `Result<i32, str>?` on `Err`: the owning error `str` moves out through the
+// `?` early return; the live owning `[i32]` local `buf` drops exactly once.
+fn load(n: i32) -> Result<i32, str> {
+    if n < 0 {
+        return Result::Err("bad input")
+    }
+    return Result::Ok(n * 2)
+}
+fn process(n: i32) -> Result<i32, str> {
+    var buf: [i32] = seq_new()
+    push(buf, n)
+    let v: i32 = load(n)?
+    return Result::Ok(v + 1)
+}
+
+fn main() -> i32 {
+    // Copyable type argument: the caller retains `a`.
+    let a: i32 = 5
+    let b: i32 = identity(a)
+    print(a + b) // 10
+
+    // Move-only type argument (`str`), inferred from the argument.
+    let s: str = identity("hello")
+    print(len(s)) // 5
+
+    // Move-only type argument (`Option<str>`), given with turbofish; the
+    // returned owner is consumed by `show_opt`.
+    let o: Option<str> = identity::<Option<str>>(Option::Some("worldly"))
+    print(show_opt(o)) // 7
+
+    // An owning generic return left unmatched still drops cleanly at scope end.
+    let dropped: Option<str> = identity::<Option<str>>(Option::Some("gone"))
+
+    // `?` transferring an owning error string out to the caller.
+    print(show_res(process(3)))     // Ok(7) => 7
+    print(show_res(process(0 - 1))) // Err("bad input") => -9
+    return 0
+}

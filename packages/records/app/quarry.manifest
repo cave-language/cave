@@ -1,0 +1,3 @@
+entry:src/main.cave
+dep:granite=../../granite/src
+dep:quartz=../../quartz/src

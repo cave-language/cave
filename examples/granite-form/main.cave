@@ -1,0 +1,84 @@
+// Decode one bounded form body from stdin; output contains no user text.
+use fs::read
+use term::write_out
+use std::Option
+use std::Result
+use granite::append_str
+use granite::append_decimal
+use granite::parse_form
+use granite::form_optional_text
+use granite::form_required_decimal
+use granite::form_required_choice
+use granite::form_decimal_range_valid
+
+fn main() -> i32 {
+    var body: bytes = seq_new()
+    var buf: bytes = seq_new()
+    var i = 0
+    while i < 256 { push(buf, 0) i = i + 1 }
+    var done = false
+    while !done {
+        let n = read(0, &mut buf)
+        if n < 0 { return 1 }
+        if n == 0 { done = true } else {
+            if len(body) + (n as i32) > 1024 {
+                let message = "body too large\n"
+                var out: bytes = seq_new()
+                append_str(&mut out, &message)
+                let _w = write_out(&out)
+                return 0
+            }
+            var j = 0
+            while j < (n as i32) { push(body, buf[j]) j = j + 1 }
+        }
+    }
+    var out: bytes = seq_new()
+    match parse_form(&body, 8, 128) {
+        Rejected(e) => { let t = "error "; append_str(&mut out, &t) append_decimal(&mut out, e as i64) }
+        Parsed(form) => {
+            let name = "note"
+            let amount = "amount"
+            let choice = "choice"
+            var allowed: [bytes] = seq_new()
+            var first: bytes = seq_new()
+            var second: bytes = seq_new()
+            let red = "red"
+            let blue = "blue"
+            append_str(&mut first, &red)
+            append_str(&mut second, &blue)
+            push(allowed, first)
+            push(allowed, second)
+            match form_optional_text(&form, &name) {
+                Err(e) => { let t = "error "; append_str(&mut out, &t) append_decimal(&mut out, e as i64) }
+                Ok(note) => {
+                    var present = false
+                    match note {
+                        None => {}
+                        Some(_text) => { present = true }
+                    }
+                    match form_required_decimal(&form, &amount) {
+                        Err(e) => { let t = "error "; append_str(&mut out, &t) append_decimal(&mut out, e as i64) }
+                        Ok(value) => {
+                            if !form_decimal_range_valid(value, 1, 100) {
+                                let t = "error amount out of range"; append_str(&mut out, &t)
+                            } else {
+                                match form_required_choice(&form, &choice, &allowed) {
+                                    Err(e) => { let t = "error "; append_str(&mut out, &t) append_decimal(&mut out, e as i64) }
+                                    Ok(index) => {
+                                        if present { let t = "note present; amount="; append_str(&mut out, &t) } else { let t = "note absent; amount="; append_str(&mut out, &t) }
+                                        append_decimal(&mut out, value)
+                                        let t = "; choice="; append_str(&mut out, &t)
+                                        append_decimal(&mut out, index as i64)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    push(out, 10)
+    let _w = write_out(&out)
+    return 0
+}

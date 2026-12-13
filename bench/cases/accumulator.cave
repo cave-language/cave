@@ -1,0 +1,10 @@
+// Single long-lived growing sequence. Adaptive -> heap (cost-model-heap):
+// block doubling over-allocates and retains; heap realloc is faster at scale.
+fn main() -> i32 {
+    var a: [i32] = seq_new()
+    var n = 0
+    while n < 10000000 { push(a, n)
+        n = n + 1 }
+    print(a[9999999])
+    return 0
+}

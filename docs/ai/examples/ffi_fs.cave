@@ -1,0 +1,39 @@
+// The first C FFI slice (ADR 0024) and the `fs` stdlib wrapper built on it.
+//
+// The `fs` module declares libc's descriptor operations with `extern "C"` and
+// exposes ordinary Cave wrappers. libc is always linked by the C backend, so
+// this needs no `--link` flag. The FFI currently supports only fixed-width
+// integer arguments and returns; opening files by path and reading/writing
+// buffers need pointers and borrowed buffers, a later FFI slice.
+use fs::dup_fd
+use fs::close_fd
+use fs::seek_fd
+use fs::seek_cur
+use fs::is_terminal
+
+fn main() -> i32 {
+    // `is_terminal` crosses the boundary returning an i32 (0 or 1); we don't
+    // assert which, since it depends on where stdout is connected.
+    let tty: i32 = is_terminal(1)
+    if tty < 0 {
+        return 1
+    }
+
+    // Duplicate stdout, then close the duplicate (0) and close it again (-1).
+    let d: i32 = dup_fd(1)
+    if d < 0 {
+        return 1
+    }
+    print(close_fd(d)) // 0  — the duplicate closed cleanly
+    print(close_fd(d)) // -1 — already closed (EBADF)
+
+    // An i64 round-trip across the boundary: seeking stdout returns its offset
+    // or -1 when it is not seekable (e.g. a pipe). Either way it is an i64.
+    let pos: i64 = seek_fd(1, 0, seek_cur())
+    if pos < 0 {
+        print(1) // not seekable
+    } else {
+        print(0) // seekable
+    }
+    return 0
+}

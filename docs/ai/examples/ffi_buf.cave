@@ -1,0 +1,31 @@
+// Borrowed-buffer C FFI (ADR 0025): a Cave byte buffer crosses the C boundary
+// as a `(pointer, length)` pair. `fs::write` is `pub extern "C" fn write(fd,
+// buf: &bytes) -> i64` — libc's `write(2)`. The buffer is borrowed read-only
+// (`&`) for the call only; libc never retains the pointer, and Cave's borrow
+// checker keeps the owner live for the duration of the call.
+//
+// This example uses only libc (auto-linked, no `--link`) so it is part of the
+// sanitizer sweep: it crosses the boundary with a non-empty buffer and with an
+// empty one (passed as `(NULL, 0)`, zero bytes transferred), then drops both
+// owning buffers exactly once — clean under ASan/UBSan/LSan, both placements.
+
+use fs::write
+
+fn main() -> i32 {
+    let m = "cave ffi: borrowed buffer -> libc write\n"
+    var msg = to_bytes(m)
+    let n = write(1, &msg)
+    if n < 0 {
+        return 1
+    }
+
+    // An empty borrowed buffer crosses as (NULL, 0): zero bytes are written.
+    let z = ""
+    var empty = to_bytes(z)
+    let e = write(1, &empty)
+    if e < 0 {
+        return 1
+    }
+
+    return 0
+}

@@ -1,0 +1,16 @@
+// Bounded per-iteration temporary. Adaptive -> data-stack (cost-model-data-stack):
+// reclaimed each iteration, ~1.8x faster than heap, bounded memory.
+fn main() -> i32 {
+    var acc: i32 = 0
+    var n = 0
+    while n < 2000000 {
+        var t: [i32] = seq_new()
+        push(t, n)
+        push(t, n)
+        push(t, n)
+        acc = acc + t[0]
+        n = n + 1
+    }
+    print(acc)
+    return 0
+}

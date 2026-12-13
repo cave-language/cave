@@ -1,0 +1,44 @@
+// Owning sequence elements (ADR 0039): a sequence may hold values that own
+// resources. `push` moves an element in; the sequence's drop frees every
+// element; growth preserves each element's ownership; and `&s[i]` borrows an
+// element (loaning the whole sequence, so it cannot grow while the borrow is
+// live). Removing an element by value and replacing one are deferred.
+
+struct Dep {
+    alias: bytes,
+    root: bytes,
+}
+
+fn mkdep(n: u8) -> Dep {
+    var a: bytes = seq_new()
+    push(a, n)
+    push(a, n)
+    var r: bytes = seq_new()
+    push(r, n)
+    return Dep { alias: a, root: r }
+}
+
+// Inspect an element through a reference — no copy, no removal.
+fn dep_size(d: &Dep) -> i32 {
+    return len(d.alias) + len(d.root)
+}
+
+fn main() -> i32 {
+    var deps: [Dep] = seq_new()
+    var i = 0
+    while i < 6 { // grows past the initial capacity, forcing a reallocation
+        push(deps, mkdep((i + 1) as u8)) // the owned element is moved in
+        i = i + 1
+    }
+
+    var total = 0
+    var j = 0
+    while j < len(deps) {
+        total = total + dep_size(&deps[j]) // borrow element j for inspection
+        j = j + 1
+    }
+
+    print(len(deps)) // 6
+    print(total) // 6 * (2 + 1) = 18
+    return 0 // `deps` is dropped here: all six elements are freed
+}

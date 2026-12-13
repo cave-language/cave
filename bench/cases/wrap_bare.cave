@@ -1,0 +1,24 @@
+// Wrapper-eligibility trio (control). A genuinely-used bounded loop temporary —
+// the shape where the M4.1 cost model picks data-stack and WINS (~1.7x faster,
+// 4 allocator calls vs 4,000,000). `wrap_option.cave` and `wrap_identity.cave`
+// run the IDENTICAL work behind a wrapper; compare the three to see what each
+// wrapper costs. See bench/README.md "Wrappers and placement eligibility".
+// cave analyze: _t -> data-stack (cost-model-data-stack (loop temporary)).
+fn main() -> i32 {
+    var acc: i32 = 0
+    var i = 0
+    while i < 2000 {
+        var j = 0
+        while j < 1000 {
+            var t: [i32] = seq_new()
+            push(t, j)
+            push(t, j + 1)
+            push(t, j + 2)
+            acc = acc + t[0] + t[1] + t[2]
+            j = j + 1
+        }
+        i = i + 1
+    }
+    print(acc)
+    return 0
+}

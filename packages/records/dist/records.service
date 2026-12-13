@@ -1,0 +1,49 @@
+# Example systemd unit for a staged Records release (ADR 0105; see DEPLOY.md).
+# It assumes the stage is installed at /opt/records and a system user
+# `records` exists. Records binds 127.0.0.1 only: put a TLS-terminating
+# reverse proxy in front of it for any non-local use.
+[Unit]
+Description=Records example web application (Cave)
+After=network.target
+
+[Service]
+Type=simple
+User=records
+Group=records
+# The database lives here; systemd creates it owned by `records`, mode 0700.
+StateDirectory=records
+StateDirectoryMode=0700
+# The port file must not exist at startup; this directory is emptied on stop.
+RuntimeDirectory=records
+RuntimeDirectoryMode=0700
+# The database holds password hashes: keep every file private.
+UMask=0077
+ExecStart=/opt/records/bin/records serve /var/lib/records/records.db /run/records/port 8080
+Restart=on-failure
+RestartSec=2s
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

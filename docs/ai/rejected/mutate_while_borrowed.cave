@@ -1,0 +1,8 @@
+// expect: E0402
+fn main() -> i32 {
+    var x = 0
+    let r = &mut x
+    x = 5
+    print(*r)
+    return 0
+}

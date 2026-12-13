@@ -1,0 +1,38 @@
+// The `args` module (ADR 0031): read this process's command-line arguments.
+//
+// `count()` is argc; `get(i, out)` copies argument `i` into an owned byte buffer
+// (appending its bytes), returning false if `i` is out of range. Arguments are
+// raw bytes — argv is not guaranteed to be valid UTF-8 — so `get` fills a
+// `bytes` buffer the caller owns. To use an argument as a `str` path (for
+// `fs`/`proc`), validate it first with `is_utf8` and then `to_str`; a CLI that
+// needs a path from an argument that is not valid UTF-8 should report an error
+// rather than trap in `to_str`.
+//
+// Argument 0 is the program name, as usual. Values are copied, so the owned
+// buffer outlives any argv storage.
+
+extern "C" fn cave_args_count() -> i32
+extern "C" fn cave_args_len(i: i32) -> i64
+extern "C" fn cave_args_byte(i: i32, j: i64) -> i32
+
+/// The number of command-line arguments (argc), including the program name.
+pub fn count() -> i32 {
+    return cave_args_count()
+}
+
+/// Append the bytes of argument `i` to `out` (an owned buffer). Returns false if
+/// `i` is out of range (`out` is then left unchanged). Copies raw bytes,
+/// including any that are not valid UTF-8.
+pub fn get(i: i32, out: &mut bytes) -> bool {
+    let n = cave_args_len(i)
+    if n < 0 {
+        return false
+    }
+    var j: i64 = 0
+    while j < n {
+        let b = cave_args_byte(i, j)
+        push(out, b as u8)
+        j = j + 1
+    }
+    return true
+}

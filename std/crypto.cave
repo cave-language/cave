@@ -1,0 +1,103 @@
+// The built-in `crypto` module (ADR 0097): operating-system random bytes and a
+// constant-time comparison, the first prerequisites for sessions, CSRF tokens
+// and authentication (docs/ai/SECURITY.md). It is deliberately NARROW. It
+// implements no cipher, hash or key derivation. Those will come from an
+// established, audited library behind this same boundary, never from new
+// cryptography written for Cave (CLAUDE.md §8).
+//
+// Like `net` and `term`, `crypto` links no external library: `getrandom(2)` is
+// a Linux system call. It is routed through the header-checked C shim
+// std/crypto_shim.c (ADR 0026).
+
+use std::Result
+
+/// Why a `crypto` operation failed:
+///   - `InvalidLength` — a requested length is negative or above
+///     `MAX_RANDOM_BYTES` (checked before any system call);
+///   - `Os(errno)` — the operating system's random source failed (for example
+///     `ENOSYS`, 38, on a kernel without `getrandom`). The program must not
+///     fall back to a weaker source.
+pub enum CryptoError {
+    InvalidLength,
+    Os(i32),
+}
+
+// --- shim bindings (private) ------------------------------------------------
+extern "C" fn cave_crypto_fill_random(buf: &mut bytes) -> i32
+extern "C" fn cave_crypto_equal(a: &bytes, b: &bytes) -> i32
+
+/// The most bytes one `random_bytes` call returns (64 KiB). Keys and tokens
+/// need far fewer; the bound keeps a mistaken length from allocating without
+/// limit.
+pub fn max_random_bytes() -> i32 {
+    return 65536
+}
+
+/// `n` bytes from the kernel's cryptographically secure random source
+/// (`getrandom(2)`, which blocks until that source is initialized). Returns an
+/// owned buffer of exactly `n` bytes, `Err(InvalidLength)` when `n` is negative
+/// or above `max_random_bytes()`, or `Err(Os(errno))` when the kernel call
+/// fails. Partial reads and signal interruptions are retried, so a success is
+/// always complete. Allocates one buffer of `n` bytes.
+pub fn random_bytes(n: i32) -> Result<bytes, CryptoError> {
+    if n < 0 || n > max_random_bytes() {
+        return Result::Err(CryptoError::InvalidLength)
+    }
+    var buf: bytes = seq_new()
+    var i = 0
+    while i < n {
+        push(buf, 0 as u8)
+        i = i + 1
+    }
+    let rc = cave_crypto_fill_random(&mut buf)
+    if rc != 0 {
+        return Result::Err(CryptoError::Os(0 - rc))
+    }
+    return Result::Ok(buf)
+}
+
+/// A random token of `n` random bytes, written as `2 * n` lowercase hex
+/// characters: for example a session identifier or a CSRF token
+/// (`token_hex(32)` gives 256 bits). Errors as `random_bytes`.
+pub fn token_hex(n: i32) -> Result<str, CryptoError> {
+    match random_bytes(n) {
+        Ok(raw) => {
+            var out: bytes = seq_new()
+            var i = 0
+            while i < len(raw) {
+                let b = raw[i] as i32
+                push(out, hex_digit(b / 16))
+                push(out, hex_digit(b % 16))
+                i = i + 1
+            }
+            match std::try_to_str(out) {
+                Ok(s) => {
+                    return Result::Ok(s)
+                }
+                Err(_) => {
+                    // Unreachable: hex digits are ASCII, hence valid UTF-8.
+                    return Result::Err(CryptoError::InvalidLength)
+                }
+            }
+        }
+        Err(e) => {
+            return Result::Err(e)
+        }
+    }
+}
+
+fn hex_digit(v: i32) -> u8 {
+    if v < 10 {
+        return (48 + v) as u8
+    }
+    return (87 + v) as u8
+}
+
+/// Whether `a` and `b` hold the same bytes, compared without an early exit, so
+/// the time taken depends only on the length and not on where the contents
+/// differ. Use it to compare secrets such as session tokens, CSRF tokens or
+/// signatures. Lengths are not secret: buffers of different lengths are unequal
+/// at once. Ordinary data should use `std::bytes_eq`.
+pub fn equal(a: &bytes, b: &bytes) -> bool {
+    return cave_crypto_equal(a, b) == 1
+}

@@ -1,0 +1,11 @@
+// Sum 0..10 with a while loop.
+fn main() -> i32 {
+    var i = 0
+    var total = 0
+    while i < 10 {
+        total += i
+        i += 1
+    }
+    print(total) // 45
+    return 0
+}

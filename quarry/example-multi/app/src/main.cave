@@ -1,0 +1,7 @@
+use greet::hello
+use who::who
+
+fn main() -> i32 {
+    print(hello() + who())
+    return 0
+}

@@ -1,0 +1,12 @@
+// The program root. `use` brings an exported name into scope; a module path
+// `geometry::item` also works without a `use`. Build/run with the directory as
+// the source root:  cave run docs/ai/examples/modules/main.cave
+use geometry::Point
+use geometry::mag2
+
+fn main() -> i32 {
+    var p: Point = Point { x: 3, y: 4 }
+    print(mag2(p))                                  // 25
+    print(geometry::mag2(geometry::Point { x: 1, y: 2 })) // 5
+    return 0
+}

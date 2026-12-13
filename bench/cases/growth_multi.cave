@@ -1,0 +1,19 @@
+// Two temporaries that both grow in an inner loop -> interleaved relocation.
+// Adaptive -> heap (potential growth across iterations); forced data-stack is
+// ~20x slower, ~8x RSS. Justifies the M4.2 growth fallback.
+fn main() -> i32 {
+    var acc: i32 = 0
+    var i = 0
+    while i < 2000 {
+        var a: [i32] = seq_new()
+        var b: [i32] = seq_new()
+        var j = 0
+        while j < 4000 { push(a, j)
+        push(b, j)
+        j = j + 1 }
+        acc = acc + a[0] + b[0]
+        i = i + 1
+    }
+    print(acc)
+    return 0
+}

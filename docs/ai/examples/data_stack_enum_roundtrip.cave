@@ -1,0 +1,30 @@
+// Local enum round-trip placement (ADR 0035). A sequence that is moved into a
+// locally-matched `Option` and back out never leaves its frame, so it stays
+// eligible for the data stack: the `Some(t)` move and the `match` extraction are
+// header copies (the buffer never moves), and the buffer is reclaimed at the
+// binder's drop. `cave analyze` reports both the origin and the extracted binder
+// as eligible; in a reclaimed loop temporary the cost model selects data-stack.
+//
+// Contrast: passing the sequence (or the enum) by value into a *call* is a real
+// cross-frame move and stays on the heap (an intraprocedural analysis cannot
+// prove the callee keeps the buffer in this frame).
+use std::Option
+
+fn main() -> i32 {
+    var acc: i32 = 0
+    var i = 0
+    while i < 100 {
+        // A bounded per-iteration temporary, wrapped and unwrapped in-frame.
+        var t: [i32] = seq_new()
+        push(t, i)
+        push(t, i + 1)
+        var o: Option<[i32]> = Option::Some(t)
+        match o {
+            None => { acc = acc + 0 }
+            Some(u) => { acc = acc + u[0] + u[1] }
+        }
+        i = i + 1
+    }
+    print(acc) // sum over i in [0,100) of (i + i+1) = 10000
+    return 0
+}

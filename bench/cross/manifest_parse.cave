@@ -1,0 +1,42 @@
+// W4: a small manifest parser. Single-pass byte state machine: for each line
+// beginning "dep:", add the line's length to an accumulator. The embedded
+// manifest is parsed 1,000,000 times (byte-identical input across all three
+// languages). Cave has no break/continue, so this is a flat state machine.
+fn parse_once(m: &str) -> i32 {
+    var acc: i32 = 0
+    var n = len(m)
+    var i = 0
+    var col = 0
+    var matchpre: i32 = 1
+    var linelen = 0
+    while i < n {
+        var b: u8 = m[i]
+        if b == 10 {
+            if matchpre == 1 { if col >= 4 { acc = acc + linelen } }
+            col = 0
+            matchpre = 1
+            linelen = 0
+        } else {
+            if col == 0 { if b != 100 { matchpre = 0 } }
+            if col == 1 { if b != 101 { matchpre = 0 } }
+            if col == 2 { if b != 112 { matchpre = 0 } }
+            if col == 3 { if b != 58 { matchpre = 0 } }
+            col = col + 1
+            linelen = linelen + 1
+        }
+        i = i + 1
+    }
+    if matchpre == 1 { if col >= 4 { acc = acc + linelen } }
+    return acc
+}
+fn main() -> i32 {
+    let manifest: str = "entry:src/main.cave\ndep:greet=../greet/src\ndep:format=../fmt/src\ndep:leaf=../leaf/src\ndep:net=../net/src\ndep:json=../json/src\nother:ignored\ndep:time=../time/src"
+    var acc: i32 = 0
+    var r = 0
+    while r < 1000000 {
+        acc = acc + parse_once(&manifest)
+        r = r + 1
+    }
+    print(acc)
+    return 0
+}

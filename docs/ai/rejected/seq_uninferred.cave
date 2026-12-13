@@ -1,0 +1,6 @@
+// expect: E0508
+// `seq_new()` needs a type annotation to fix its element type.
+fn main() -> i32 {
+    var a = seq_new()
+    return 0
+}

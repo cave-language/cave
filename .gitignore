@@ -1,0 +1,30 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# Compiled Cave outputs produced next to examples/sources
+/widths
+/hello
+/fib
+*.o
+
+# Quarry build artifacts: `quarry-out` is written beside an app manifest by
+# `quarry build` (including when building the committed examples in place), and
+# `/quarry-bin` is the conventional output name for the Quarry tool itself. The
+# `quarry/` source directory is tracked; only these build outputs are ignored.
+quarry-out
+/quarry-bin
+# A second convention: the Cave-built Quarry binary (generated ELF artifact).
+/quarry-bin-cave
+
+# Editor/OS cruft
+.DS_Store
+*.swp
+
+# Local-only large test fixtures (e.g. a multi-GB mail.log)
+/test/
+
+# Claude Code local runtime state (generated; private local configuration)
+/.claude/scheduled_tasks.lock
+/.claude/*.lock
+/.claude/settings.local.json

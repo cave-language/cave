@@ -1,0 +1,15 @@
+// W3: two long-lived sequences grown interleaved (3,000,000 pushes each). The
+// earlier sequence relocates as the later one blocks its in-place growth.
+fn main() -> i32 {
+    var a: [i32] = seq_new()
+    var b: [i32] = seq_new()
+    var i = 0
+    while i < 3000000 {
+        push(a, i)
+        push(b, 0 - i)
+        i = i + 1
+    }
+    print(a[2999999] + b[2999999])
+    print(a[0] + b[0])
+    return 0
+}

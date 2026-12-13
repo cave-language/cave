@@ -1,0 +1,753 @@
+// smtp — a minimal SMTP client written entirely in Cave (ADR 0062). This first slice
+// delivers one message over IMPLICIT TLS (the connection is TLS from the first byte;
+// STARTTLS is a later slice) and does no authentication, retries, or queueing.
+//
+// The transport lives in `std`: `net` does the TCP connect, and `tls` does the
+// client-side handshake, certificate+hostname verification, and the per-phase
+// absolute deadlines (ADRs 0060/0061). Everything SMTP — the command/reply dialogue,
+// multiline reply parsing, and DATA framing (CRLF line endings, dot-stuffing, the
+// `.CRLF` terminator) — is here, in Cave.
+
+use std::Result
+use net::connect_loopback
+use net::connect_host_within
+use net::close
+use net::recv_status
+use net::is_would_block
+use net::send
+use net::set_recv_timeout
+use net::set_send_timeout
+use net::monotonic_millis
+use tls::client_ctx
+use tls::connect_tls
+use tls::close_tls
+use tls::free_ctx
+
+// TLS record I/O (ADR 0060/0061, public since ADR 0167): SSL_read/SSL_write, each
+// bounded by one absolute deadline of `timeout_ms`. This package already imports
+// `tls`, so it uses the public functions; Granite alone declares the C symbols
+// itself, to keep libssl out of plaintext servers.
+use tls::recv_tls_status
+use tls::send_tls
+
+/// An open SMTP session: the underlying socket, a TLS handle (`0` while the
+/// connection is still plaintext — before an implicit-TLS connect or a STARTTLS
+/// upgrade), the per-op timeout (ms), and a read buffer holding bytes received past
+/// the last reply line. Reads/writes dispatch on `tls`: plaintext over `net`, else
+/// the TLS record layer — so the same `Session` carries the early plaintext STARTTLS
+/// dialogue and the upgraded TLS dialogue.
+pub struct Session {
+    fd: i32,
+    tls: i64,
+    timeout: i32,
+    carry: bytes,
+}
+
+/// Why an SMTP step failed. A server REPLY with an unexpected code is `Protocol`
+/// (carrying the code); it is not a transport error.
+pub enum SmtpError {
+    Connect,       // TCP connect / TLS handshake failed
+    CertUntrusted, // the server certificate chain did not verify
+    HostMismatch,  // the certificate did not match the expected hostname
+    Timeout,       // a read/write did not complete within the deadline
+    Transport,     // the connection closed or a record I/O error occurred
+    Protocol(i32), // an unexpected reply code at this step
+    NoStarttls,    // the server did not advertise the STARTTLS capability
+    NotEncrypted,  // an envelope/message command was attempted before TLS was up
+    BadArgument,   // an EHLO/envelope argument could break the command line (rejected, not sent)
+}
+
+/// A small exit/diagnostic code for an error: 1 Connect, 2 CertUntrusted, 3
+/// HostMismatch, 4 Timeout, 5 Transport, 6 Protocol, 8 NoStarttls, 9 NotEncrypted, 10
+/// BadArgument.
+pub fn err_code(e: SmtpError) -> i32 {
+    match e {
+        Connect => {
+            return 1
+        }
+        CertUntrusted => {
+            return 2
+        }
+        HostMismatch => {
+            return 3
+        }
+        Timeout => {
+            return 4
+        }
+        Transport => {
+            return 5
+        }
+        Protocol(c) => {
+            return 6
+        }
+        NoStarttls => {
+            return 8
+        }
+        NotEncrypted => {
+            return 9
+        }
+        BadArgument => {
+            return 10
+        }
+    }
+}
+
+// Whether `s` can be placed in a command line: no CR, LF or NUL, which would end
+// the line early and let the rest be read as another command. An envelope address
+// (`angle` true) also may not contain `<` or `>`, which would close the path early
+// and add parameters.
+fn safe_arg(s: &str, angle: bool) -> bool {
+    var i = 0
+    while i < len(s) {
+        let c = s[i]
+        if c == 0 || c == 10 || c == 13 {
+            return false
+        }
+        if angle && (c == 60 || c == 62) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Whether the session is encrypted (TLS is up). Envelope and message commands require
+// this, so a plaintext session — before an implicit connect or after a failed/omitted
+// STARTTLS upgrade — never leaks `MAIL FROM`/`RCPT TO`/message data in the clear.
+fn encrypted(s: &Session) -> bool {
+    return s.tls != 0
+}
+
+// Append every byte of `s` onto `out`.
+fn put_str(out: &mut bytes, s: &str) {
+    var i = 0
+    while i < len(s) {
+        push(out, s[i])
+        i = i + 1
+    }
+}
+
+// Drop the first `k` bytes of `b`, shifting the remainder to the front.
+fn drop_prefix(b: &mut bytes, k: i32) {
+    let n = len(b)
+    var tail: bytes = seq_new()
+    var i = k
+    while i < n {
+        push(tail, b[i])
+        i = i + 1
+    }
+    while len(b) > 0 {
+        let _d = pop(b)
+    }
+    var j = 0
+    while j < len(tail) {
+        push(b, tail[j])
+        j = j + 1
+    }
+}
+
+// The index of the CR of the first CRLF in `b`, or -1.
+// A reply line may not exceed this many bytes, and a reply may not exceed this
+// many lines: the bounds that keep a hostile server from holding the client
+// forever (audit CB; the IMAP client has the same two).
+fn max_line_len() -> i32 {
+    return 65536
+}
+fn max_reply_lines() -> i32 {
+    return 256
+}
+
+fn find_crlf(b: &bytes) -> i32 {
+    return find_crlf_from(b, 0)
+}
+
+// The first CRLF at or after `from`.
+fn find_crlf_from(b: &bytes, from: i32) -> i32 {
+    let n = len(b)
+    var i = from
+    while i + 1 < n {
+        if b[i] == 13 && b[i + 1] == 10 {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// Write every byte of `data` over the session's transport (plaintext socket while
+// `tls` is 0, else the TLS record layer), bounded by the session timeout. Returns
+// false on error/deadline.
+fn tsend(s: &Session, data: &bytes) -> bool {
+    let total = len(data)
+    var off = 0
+    while off < total {
+        var w: i64 = 0
+        if s.tls != 0 {
+            w = send_tls(s.tls, data, off, total - off, s.timeout)
+        } else {
+            let _t = set_send_timeout(s.fd, s.timeout)
+            w = send(s.fd, data, off, total - off)
+        }
+        if w <= 0 {
+            return false
+        }
+        off = off + (w as i32)
+    }
+    return true
+}
+
+// Read one CRLF-terminated line into `out` (without the CRLF), buffering any extra
+// received bytes in `s.carry`. Each receive gets only the time left until the
+// absolute `deadline` (ms, on `net::monotonic_millis`), so a whole reply shares
+// one budget. `Timeout` when the deadline passes; `Transport` when the peer
+// closes, the read fails otherwise (ADR 0214; both were `Timeout` before), or
+// the line grows past `max_line_len` (audit CB).
+fn read_line(s: &mut Session, out: &mut bytes, deadline: i64) -> Result<i32, SmtpError> {
+    var chunk: bytes = seq_new()
+    var z = 0
+    while z < 2048 {
+        push(chunk, 0)
+        z = z + 1
+    }
+    var scanned = 0
+    var running = true
+    while running {
+        // Search only what arrived since the last look (one byte back, for a
+        // CR at the end of the previous chunk), so a long line costs linear time.
+        let idx = find_crlf_from(&s.carry, scanned)
+        if idx >= 0 {
+            var k = 0
+            while k < idx {
+                push(out, s.carry[k])
+                k = k + 1
+            }
+            drop_prefix(&mut s.carry, idx + 2)
+            return Result::Ok(0)
+        }
+        if len(s.carry) > max_line_len() {
+            return Result::Err(SmtpError::Transport)
+        }
+        if len(s.carry) > 0 {
+            scanned = len(s.carry) - 1
+        }
+        let remaining = deadline - monotonic_millis()
+        if remaining <= 0 {
+            return Result::Err(SmtpError::Timeout)
+        }
+        var n: i64 = 0
+        if s.tls != 0 {
+            n = recv_tls_status(s.tls, &mut chunk, remaining as i32)
+            if n == -2 {
+                return Result::Err(SmtpError::Timeout)
+            }
+        } else {
+            let _t = set_recv_timeout(s.fd, remaining as i32)
+            n = recv_status(s.fd, &mut chunk)
+            if n < 0 && is_would_block(n) {
+                return Result::Err(SmtpError::Timeout)
+            }
+        }
+        if n <= 0 {
+            return Result::Err(SmtpError::Transport)
+        }
+        var i = 0
+        while i < (n as i32) {
+            push(s.carry, chunk[i])
+            i = i + 1
+        }
+    }
+    return Result::Err(SmtpError::Transport)
+}
+
+// Parse the leading 3-digit reply code of `line`, or -1 if it is not three digits.
+fn parse_code(line: &bytes) -> i32 {
+    if len(line) < 3 {
+        return 0 - 1
+    }
+    var v = 0
+    var i = 0
+    while i < 3 {
+        let ch = line[i]
+        if ch < 48 || ch > 57 {
+            return 0 - 1
+        }
+        v = v * 10 + ((ch - 48) as i32)
+        i = i + 1
+    }
+    return v
+}
+
+// Read a complete SMTP reply, consuming all continuation lines of a multiline reply
+// (`code-text` lines until a final `code<SP>text` line). Returns the reply code.
+fn read_reply(s: &mut Session) -> Result<i32, SmtpError> {
+    var code = 0
+    var last = false
+    let deadline = monotonic_millis() + (s.timeout as i64)
+    var lines = 0
+    while !last {
+        lines = lines + 1
+        if lines > max_reply_lines() {
+            return Result::Err(SmtpError::Transport)
+        }
+        var line: bytes = seq_new()
+        let _r = read_line(&mut *s, &mut line, deadline)?
+        let c = parse_code(&line)
+        if c < 0 {
+            return Result::Err(SmtpError::Transport)
+        }
+        code = c
+        // The 4th byte decides: '-' continues a multiline reply; anything else (or a
+        // 3-byte line) is the last line.
+        if len(line) < 4 {
+            last = true
+        } else {
+            if line[3] == 45 {
+                last = false
+            } else {
+                last = true
+            }
+        }
+    }
+    return Result::Ok(code)
+}
+
+// Map a negative `connect_tls` code to a typed error.
+fn tls_error(code: i64) -> SmtpError {
+    let host_mismatch: i64 = 0 - 3
+    let cert_bad: i64 = 0 - 2
+    let handshake_timeout: i64 = 0 - 5
+    if code == host_mismatch {
+        return SmtpError::HostMismatch
+    }
+    if code == cert_bad {
+        return SmtpError::CertUntrusted
+    }
+    if code == handshake_timeout {
+        return SmtpError::Timeout
+    }
+    return SmtpError::Connect
+}
+
+/// Open an SMTP-over-IMPLICIT-TLS session to 127.0.0.1:`port` (TLS from the first
+/// byte), verifying the server certificate against `ca_path` (empty = the system
+/// trust store) and requiring it to match `hostname`. `timeout_ms` bounds the
+/// handshake and each later read/write. Returns the `Session` (TLS up; read the
+/// greeting with `greet`), or a typed error (`CertUntrusted`/`HostMismatch`/`Connect`).
+pub fn connect_implicit(port: i32, ca_path: &str, hostname: &str, timeout_ms: i32) -> Result<Session, SmtpError> {
+    let fd = connect_loopback(port)
+    if fd < 0 {
+        return Result::Err(SmtpError::Connect)
+    }
+    let ctx = client_ctx(ca_path)
+    if ctx < 0 {
+        let _c = close(fd)
+        return Result::Err(SmtpError::Connect)
+    }
+    let ssl = connect_tls(ctx, fd, hostname, timeout_ms)
+    // The SSL holds a reference to the context, so it is safe to free the context now
+    // (and required to free it on the failure path).
+    let _f = free_ctx(ctx)
+    if ssl < 0 {
+        let _c = close(fd)
+        return Result::Err(tls_error(ssl))
+    }
+    var carry: bytes = seq_new()
+    return Result::Ok(Session { fd: fd, tls: ssl, timeout: timeout_ms, carry: carry })
+}
+
+/// Open a PLAINTEXT SMTP session to 127.0.0.1:`port`, for a STARTTLS upgrade. The
+/// caller reads the greeting (`greet`), sends `EHLO`, requires the STARTTLS
+/// capability, then calls `starttls` to upgrade and verify. Returns the plaintext
+/// `Session`, or `Connect`.
+pub fn connect_plaintext(port: i32, timeout_ms: i32) -> Result<Session, SmtpError> {
+    let fd = connect_loopback(port)
+    if fd < 0 {
+        return Result::Err(SmtpError::Connect)
+    }
+    var carry: bytes = seq_new()
+    return Result::Ok(Session { fd: fd, tls: 0, timeout: timeout_ms, carry: carry })
+}
+
+// Connect to `host`:`port` within `timeout_ms` (ADR 0213): the descriptor, or
+// the error: `Timeout` once the deadline passes, `Connect` otherwise (an
+// empty name, a name that does not resolve, a refused connection).
+fn connect_to(host: &str, port: i32, timeout_ms: i32) -> Result<i32, SmtpError> {
+    if len(host) == 0 || timeout_ms < 1 {
+        return Result::Err(SmtpError::Connect)
+    }
+    var h: bytes = seq_new()
+    put_str(&mut h, host)
+    let fd = connect_host_within(&h, port, timeout_ms)
+    if fd == 0 - 110 {
+        return Result::Err(SmtpError::Timeout)
+    }
+    if fd < 0 {
+        return Result::Err(SmtpError::Connect)
+    }
+    return Result::Ok(fd)
+}
+
+/// `connect_plaintext`, to any server (ADR 0213, for owner review): resolve
+/// `host` (a DNS name or a numeric address) and connect to it on `port`, the
+/// connect bounded by `timeout_ms` (`Timeout` once it passes; `Connect` if
+/// the name does not resolve or the connection is refused). The DNS lookup
+/// itself is not bounded. Then proceed as with `connect_plaintext`: `greet`,
+/// `ehlo`, and `starttls`, which verifies the certificate for the hostname
+/// you pass it, normally the same `host`.
+pub fn connect_plaintext_to(host: &str, port: i32, timeout_ms: i32) -> Result<Session, SmtpError> {
+    let fd = connect_to(host, port, timeout_ms)?
+    var carry: bytes = seq_new()
+    return Result::Ok(Session { fd: fd, tls: 0, timeout: timeout_ms, carry: carry })
+}
+
+/// `connect_implicit`, to any server (ADR 0213, for owner review): resolve
+/// `host` and connect within `timeout_ms`, as `connect_plaintext_to`, then
+/// the TLS handshake, verifying the certificate against `ca_path` (empty =
+/// the system trust store) and requiring it to match `hostname`.
+pub fn connect_implicit_to(host: &str, port: i32, ca_path: &str, hostname: &str, timeout_ms: i32) -> Result<Session, SmtpError> {
+    let fd = connect_to(host, port, timeout_ms)?
+    let ctx = client_ctx(ca_path)
+    if ctx < 0 {
+        let _c = close(fd)
+        return Result::Err(SmtpError::Connect)
+    }
+    let ssl = connect_tls(ctx, fd, hostname, timeout_ms)
+    let _f = free_ctx(ctx)
+    if ssl < 0 {
+        let _c = close(fd)
+        return Result::Err(tls_error(ssl))
+    }
+    var carry: bytes = seq_new()
+    return Result::Ok(Session { fd: fd, tls: ssl, timeout: timeout_ms, carry: carry })
+}
+
+/// Upgrade a plaintext `Session` to TLS: send `STARTTLS` (require `220`), DISCARD any
+/// buffered plaintext (RFC 3207, to foil a plaintext-injection attack), then perform
+/// the client handshake over the same socket, verifying the certificate against
+/// `ca_path` and requiring it to match `hostname`, bounded by `timeout_ms`. On
+/// success the session's reads/writes become TLS. Returns `220`, or a typed error
+/// (`Protocol` if STARTTLS is refused, `CertUntrusted`/`HostMismatch`, `Timeout`).
+pub fn starttls(s: &mut Session, ca_path: &str, hostname: &str, timeout_ms: i32) -> Result<i32, SmtpError> {
+    var cmd: bytes = seq_new()
+    let kw = "STARTTLS"
+    put_str(&mut cmd, &kw)
+    match command(&mut *s, &cmd, 220) {
+        Ok(code) => {}
+        Err(e) => {
+            return Result::Err(e)
+        }
+    }
+    // Discard anything buffered before the TLS handshake (injection defense).
+    while len(s.carry) > 0 {
+        let _d = pop(s.carry)
+    }
+    let ctx = client_ctx(ca_path)
+    if ctx < 0 {
+        return Result::Err(SmtpError::Connect)
+    }
+    let ssl = connect_tls(ctx, s.fd, hostname, timeout_ms)
+    let _f = free_ctx(ctx)
+    if ssl < 0 {
+        return Result::Err(tls_error(ssl))
+    }
+    s.tls = ssl
+    return Result::Ok(220)
+}
+
+/// Shut down the connection and close the socket. Call once, after the dialogue
+/// (whether it succeeded or failed). A TLS connection is shut down first; the read
+/// buffer is reclaimed when the `Session` goes out of scope.
+pub fn close_session(s: &Session) {
+    if s.tls != 0 {
+        let _ct = close_tls(s.tls)
+    }
+    let _c = close(s.fd)
+}
+
+// Whether the EHLO capability text `caps` advertises `name` (case-insensitive match
+// of the keyword at the start of a capability line; `caps` holds the text of each
+// reply line, LF-separated).
+pub fn has_cap(caps: &bytes, name: &str) -> bool {
+    let cn = len(caps)
+    let nn = len(name)
+    var i = 0
+    var at_line_start = true
+    while i < cn {
+        if at_line_start && i + nn <= cn {
+            var k = 0
+            var match_ok = true
+            while k < nn && match_ok {
+                if upper(caps[i + k]) != upper(name[k]) {
+                    match_ok = false
+                }
+                k = k + 1
+            }
+            if match_ok {
+                // The keyword must end the line or be followed by a space.
+                if i + nn >= cn {
+                    return true
+                }
+                let after = caps[i + nn]
+                if after == 10 || after == 32 {
+                    return true
+                }
+            }
+        }
+        if caps[i] == 10 {
+            at_line_start = true
+        } else {
+            at_line_start = false
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Uppercase an ASCII byte.
+fn upper(b: u8) -> u8 {
+    if b >= 97 && b <= 122 {
+        return b - 32
+    }
+    return b
+}
+
+// Send a one-line command (`verb` already including any argument) plus CRLF, then
+// read the reply and require it to equal `want`. Returns the code or a typed error.
+fn command(s: &mut Session, verb: &bytes, want: i32) -> Result<i32, SmtpError> {
+    var line: bytes = seq_new()
+    var i = 0
+    while i < len(verb) {
+        push(line, verb[i])
+        i = i + 1
+    }
+    push(line, 13)
+    push(line, 10)
+    if !tsend(&*s, &line) {
+        return Result::Err(SmtpError::Timeout)
+    }
+    match read_reply(&mut *s) {
+        Ok(code) => {
+            if code != want {
+                return Result::Err(SmtpError::Protocol(code))
+            }
+            return Result::Ok(code)
+        }
+        Err(e) => {
+            return Result::Err(e)
+        }
+    }
+}
+
+/// Read the server greeting, requiring `220`.
+pub fn greet(s: &mut Session) -> Result<i32, SmtpError> {
+    match read_reply(&mut *s) {
+        Ok(code) => {
+            if code != 220 {
+                return Result::Err(SmtpError::Protocol(code))
+            }
+            return Result::Ok(code)
+        }
+        Err(e) => {
+            return Result::Err(e)
+        }
+    }
+}
+
+// Like `read_reply`, but also collects each line's text (the bytes after the 3-digit
+// code and its `-`/space separator) into `caps`, one line per LF — the advertised
+// capabilities for an EHLO reply.
+fn read_reply_caps(s: &mut Session, caps: &mut bytes) -> Result<i32, SmtpError> {
+    var code = 0
+    var last = false
+    let deadline = monotonic_millis() + (s.timeout as i64)
+    var lines = 0
+    while !last {
+        lines = lines + 1
+        if lines > max_reply_lines() {
+            return Result::Err(SmtpError::Transport)
+        }
+        var line: bytes = seq_new()
+        let _r = read_line(&mut *s, &mut line, deadline)?
+        let c = parse_code(&line)
+        if c < 0 {
+            return Result::Err(SmtpError::Transport)
+        }
+        code = c
+        var k = 4
+        while k < len(line) {
+            push(caps, line[k])
+            k = k + 1
+        }
+        push(caps, 10)
+        if len(line) < 4 {
+            last = true
+        } else {
+            if line[3] == 45 {
+                last = false
+            } else {
+                last = true
+            }
+        }
+    }
+    return Result::Ok(code)
+}
+
+/// Send `EHLO <domain>`, require `250`, and fill `caps` with the advertised
+/// capabilities (one per line) for the caller to inspect with `has_cap`. A
+/// `domain` containing CR, LF or NUL is `BadArgument` and nothing is sent.
+pub fn ehlo(s: &mut Session, domain: &str, caps: &mut bytes) -> Result<i32, SmtpError> {
+    if !safe_arg(domain, false) {
+        return Result::Err(SmtpError::BadArgument)
+    }
+    var cmd: bytes = seq_new()
+    let kw = "EHLO "
+    put_str(&mut cmd, &kw)
+    put_str(&mut cmd, domain)
+    push(cmd, 13)
+    push(cmd, 10)
+    if !tsend(&*s, &cmd) {
+        return Result::Err(SmtpError::Timeout)
+    }
+    match read_reply_caps(&mut *s, &mut *caps) {
+        Ok(code) => {
+            if code != 250 {
+                return Result::Err(SmtpError::Protocol(code))
+            }
+            return Result::Ok(code)
+        }
+        Err(e) => {
+            return Result::Err(e)
+        }
+    }
+}
+
+/// Send `MAIL FROM:<addr>` and require `250`. Refuses (`NotEncrypted`, sending
+/// nothing) unless TLS is up — so the envelope is never transmitted in the clear on a
+/// plaintext or not-yet-upgraded session. An `addr` containing CR, LF, NUL, `<` or
+/// `>` is `BadArgument` and nothing is sent (it could smuggle another command or
+/// parameters).
+pub fn mail_from(s: &mut Session, addr: &str) -> Result<i32, SmtpError> {
+    if !encrypted(&*s) {
+        return Result::Err(SmtpError::NotEncrypted)
+    }
+    if !safe_arg(addr, true) {
+        return Result::Err(SmtpError::BadArgument)
+    }
+    var v: bytes = seq_new()
+    let kw = "MAIL FROM:<"
+    put_str(&mut v, &kw)
+    put_str(&mut v, addr)
+    push(v, 62) // '>'
+    return command(&mut *s, &v, 250)
+}
+
+/// Send `RCPT TO:<addr>` and require `250`. Refuses (`NotEncrypted`) unless TLS is up.
+/// An `addr` containing CR, LF, NUL, `<` or `>` is `BadArgument` and nothing is sent.
+pub fn rcpt_to(s: &mut Session, addr: &str) -> Result<i32, SmtpError> {
+    if !encrypted(&*s) {
+        return Result::Err(SmtpError::NotEncrypted)
+    }
+    if !safe_arg(addr, true) {
+        return Result::Err(SmtpError::BadArgument)
+    }
+    var v: bytes = seq_new()
+    let kw = "RCPT TO:<"
+    put_str(&mut v, &kw)
+    put_str(&mut v, addr)
+    push(v, 62) // '>'
+    return command(&mut *s, &v, 250)
+}
+
+// Frame a message body for DATA: normalize line endings to CRLF, dot-stuff a line
+// that begins with '.', and append the `.CRLF` terminator.
+fn frame_message(out: &mut bytes, msg: &bytes) {
+    let n = len(msg)
+    var i = 0
+    var at_line_start = true
+    while i < n {
+        let ch = msg[i]
+        if ch == 13 {
+            // A CR is dropped; the LF drives the CRLF so input may be LF or CRLF.
+            i = i + 1
+        } else {
+            if ch == 10 {
+                push(out, 13)
+                push(out, 10)
+                at_line_start = true
+                i = i + 1
+            } else {
+                if at_line_start && ch == 46 {
+                    push(out, 46) // dot-stuff: an extra leading '.'
+                }
+                push(out, ch)
+                at_line_start = false
+                i = i + 1
+            }
+        }
+    }
+    // Ensure the body ends with CRLF before the terminator.
+    if !at_line_start {
+        push(out, 13)
+        push(out, 10)
+    }
+    // Terminator: a line containing a single '.'.
+    push(out, 46)
+    push(out, 13)
+    push(out, 10)
+}
+
+/// Run the DATA phase: send `DATA` (require `354`), then the framed `msg`, then
+/// require `250` (message accepted). Refuses (`NotEncrypted`, sending nothing) unless
+/// TLS is up — so message data is never transmitted in the clear.
+pub fn send_data(s: &mut Session, msg: &bytes) -> Result<i32, SmtpError> {
+    if !encrypted(&*s) {
+        return Result::Err(SmtpError::NotEncrypted)
+    }
+    var d: bytes = seq_new()
+    let kw = "DATA"
+    put_str(&mut d, &kw)
+    match command(&mut *s, &d, 354) {
+        Ok(code) => {}
+        Err(e) => {
+            return Result::Err(e)
+        }
+    }
+    var framed: bytes = seq_new()
+    frame_message(&mut framed, msg)
+    if !tsend(&*s, &framed) {
+        return Result::Err(SmtpError::Timeout)
+    }
+    match read_reply(&mut *s) {
+        Ok(code) => {
+            if code != 250 {
+                return Result::Err(SmtpError::Protocol(code))
+            }
+            return Result::Ok(code)
+        }
+        Err(e) => {
+            return Result::Err(e)
+        }
+    }
+}
+
+/// Send `RSET` and require `250` (ADR 0215, for owner review): abort the
+/// current mail transaction, so the session can start another with
+/// `mail_from`. Use it after a rejected `rcpt_to` or `send_data` (a
+/// `Protocol(code)` error) to send the next message on the same connection.
+/// After `Timeout` or `Transport` do not: a late reply could be read as
+/// RSET's, or RSET land inside an unfinished message; close the session.
+/// It carries no envelope data, so it is allowed before TLS is up.
+pub fn rset(s: &mut Session) -> Result<i32, SmtpError> {
+    var v: bytes = seq_new()
+    let kw = "RSET"
+    put_str(&mut v, &kw)
+    return command(&mut *s, &v, 250)
+}
+
+/// Send `QUIT` and require `221`.
+pub fn quit(s: &mut Session) -> Result<i32, SmtpError> {
+    var v: bytes = seq_new()
+    let kw = "QUIT"
+    put_str(&mut v, &kw)
+    return command(&mut *s, &v, 221)
+}

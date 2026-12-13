@@ -1,0 +1,136 @@
+// The `proc` module (ADR 0030): synchronous process execution, scoped to what
+// Quarry needs to invoke the Cave compiler. Built on a header-checked
+// `posix_spawn` + `waitpid` shim (`std/proc_shim.c`), embedded and linked like
+// the `fs` shim (ADR 0026).
+//
+// `spawn_wait` runs an explicit executable path with an ordered argument list,
+// inherits stdin/stdout/stderr, and waits for the child. Arguments are passed
+// directly to the child (no shell), so spaces and shell metacharacters survive
+// verbatim.
+//
+// The argument list is a caller-owned **packed byte buffer**: each argument,
+// possibly empty, is followed by a single NUL (`0`). Cave has no list-of-buffers
+// type (owning sequences do not nest), so this flat buffer stands in for a
+// `[bytes]`. Build it with `arg_append`, which rejects an interior NUL in an
+// argument and preserves an empty argument (an immediate NUL). **The packed
+// list is the whole argv, including argv[0]** (conventionally the program
+// name); the file actually executed is the separate `path` argument, so argv[0]
+// and the executable may differ.
+
+/// The outcome of `spawn_wait`, keeping a launch failure separate from how the
+/// child finished:
+///   - `Exited(code)`   — the child ran and exited normally with `code` (0..255);
+///   - `Signaled(sig)`  — the child was killed by signal `sig`;
+///   - `SpawnError(e)`  — `posix_spawn` failed (or the argv buffer was malformed);
+///                        `e` is the libc `errno`;
+///   - `WaitError(e)`   — waiting for the child failed; `e` is the libc `errno`.
+pub enum ProcResult {
+    Exited(i32),
+    Signaled(i32),
+    SpawnError(i32),
+    WaitError(i32),
+}
+
+// The shim takes the executable path and the packed argv buffer, each as a
+// borrowed byte buffer (ptr+len). It returns `tag*1000 + payload` (always >= 0;
+// every payload is < 1000): tag 0 exited, 1 signaled, 2 spawn error, 3 wait
+// error. See `classify`.
+extern "C" fn cave_proc_spawn_wait(path: &bytes, argv: &bytes) -> i64
+
+/// Fork the current process (ADR 0050). Returns the child pid in the parent, `0`
+/// in the child, or a negative errno. For prefork concurrency: the program is
+/// single-threaded and does no `exec` after, so the child keeps running Cave code
+/// (inheriting a shared listening socket). Open per-request resources — e.g. a
+/// SQLite connection — fresh in each worker; do not share a handle across a fork.
+pub extern "C" fn fork() -> i32 = "cave_proc_fork"
+
+/// Ask the kernel to send this process `SIGTERM` when its parent dies
+/// (PR_SET_PDEATHSIG), so forked workers do not outlive the server even if it is
+/// killed. Returns `0` or a negative errno. Call right after `fork` in the child.
+pub extern "C" fn set_pdeathsig_term() -> i32 = "cave_proc_set_pdeathsig_term"
+
+/// This process's pid.
+pub extern "C" fn self_pid() -> i32 = "cave_proc_self_pid"
+
+/// This process's parent pid (`getppid`). A worker compares it to the server pid
+/// captured before the fork: if they differ, the parent died before the death
+/// signal took effect, so the worker should exit — closing the fork/arm race.
+pub extern "C" fn parent_pid() -> i32 = "cave_proc_parent_pid"
+
+/// Terminate immediately with `code`, without running destructors or flushing —
+/// the correct exit for a forked worker. Does not return.
+pub extern "C" fn exit_now(code: i32) -> i32 = "cave_proc_exit_now"
+
+/// Sleep `ms` milliseconds.
+pub extern "C" fn sleep_ms(ms: i32) -> i32 = "cave_proc_sleep_ms"
+
+/// Block until any child process terminates and reap it, returning the reaped pid
+/// (> 0) or a negative errno (`-ECHILD` when no children remain). A supervisor
+/// loops on this to collect workers that die while it is alive.
+pub extern "C" fn wait_any() -> i32 = "cave_proc_wait_any"
+
+/// Append one argument to a packed argv buffer (`arg` then a NUL separator).
+/// Returns `false` without touching `buf` past what it already wrote if `arg`
+/// contains an interior NUL (which would split one argument into two). An empty
+/// `arg` is valid and preserved (it appends just the NUL). Reserve the first
+/// `arg_append` for argv[0].
+pub fn arg_append(buf: &mut bytes, arg: &bytes) -> bool {
+    var i = 0
+    while i < len(arg) {
+        if arg[i] == 0 {
+            return false
+        }
+        i = i + 1
+    }
+    var j = 0
+    while j < len(arg) {
+        push(buf, arg[j])
+        j = j + 1
+    }
+    push(buf, 0)
+    return true
+}
+
+// Decode the shim's packed return into a `ProcResult`. `tag`/`payload` come out
+// with ordinary `/` and `%` (no bit operations), and each payload fits an i32.
+fn classify(r: i64) -> ProcResult {
+    let tag = r / 1000
+    let payload = (r % 1000) as i32
+    if tag == 0 {
+        return ProcResult::Exited(payload)
+    }
+    if tag == 1 {
+        return ProcResult::Signaled(payload)
+    }
+    if tag == 2 {
+        return ProcResult::SpawnError(payload)
+    }
+    return ProcResult::WaitError(payload)
+}
+
+/// Run `path` with the packed `argv` buffer, inheriting the standard streams,
+/// and wait for it to finish. Descriptors opened through `fs` and `net` are
+/// close-on-exec, so the child inherits only the standard streams. `path` is executed directly (no PATH search, no
+/// shell). An interior NUL in `path` is rejected as `SpawnError(22)` (`EINVAL`)
+/// before any syscall; the shim also validates the argv buffer. See the module
+/// comment for the packing format and the argv[0] convention.
+pub fn spawn_wait(path: &str, argv: &bytes) -> ProcResult {
+    // Reject an interior NUL in the path (it would truncate the C string).
+    var pi = 0
+    while pi < len(path) {
+        if path[pi] == 0 {
+            return ProcResult::SpawnError(22)
+        }
+        pi = pi + 1
+    }
+    // Build a fresh NUL-terminated copy of the path to borrow for the call.
+    var cpath: bytes = seq_new()
+    var ci = 0
+    while ci < len(path) {
+        push(cpath, path[ci])
+        ci = ci + 1
+    }
+    push(cpath, 0)
+    let r = cave_proc_spawn_wait(&cpath, argv)
+    return classify(r)
+}

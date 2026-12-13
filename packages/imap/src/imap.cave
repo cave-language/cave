@@ -1,0 +1,1049 @@
+// imap — a minimal, read-only IMAP client written entirely in Cave (ADR 0065). This
+// first slice connects over IMPLICIT TLS to a PREAUTHENTICATED server and runs
+// CAPABILITY, EXAMINE (read-only mailbox open), and LOGOUT. Authentication, mailbox
+// writes (anything that changes server state), and message fetching are deferred.
+//
+// It exercises the SAME shared TLS transport as the SMTP client: `net` does the TCP
+// connect, and `tls` does the client-side handshake, certificate+hostname
+// verification, and the per-op absolute deadlines (ADRs 0060/0061). Everything IMAP —
+// the tagged command dialogue, matching each command's tagged completion, and the
+// bounded reply reader — is here, in Cave.
+
+use std::Result
+use net::connect_host
+use net::close
+use tls::client_ctx
+use tls::connect_tls
+use tls::close_tls
+use tls::free_ctx
+
+// TLS record I/O (ADR 0060/0061, public since ADR 0167): SSL_read/SSL_write, each
+// bounded by one absolute deadline of `timeout_ms`. This package already imports
+// `tls`, so it uses the public functions; Granite alone declares the C symbols
+// itself, to keep libssl out of plaintext servers.
+use tls::recv_tls
+use tls::send_tls
+
+// The same monotonic millisecond clock the TLS record layer uses for its per-op
+// deadlines. A command response anchors ONE absolute deadline to it, so the remaining
+// budget passed into each `recv_tls` shrinks across lines — progress on one line
+// never renews the whole-response budget.
+extern "C" fn cave_tls_now_ms() -> i64
+
+// A single reply line may not exceed this many bytes, and a single response may not
+// exceed this many lines — the two bounds that keep a reply finite.
+fn max_line_len() -> i32 {
+    return 65536
+}
+fn max_reply_lines() -> i32 {
+    return 256
+}
+
+/// An open, TLS-encrypted IMAP session: the socket, the TLS handle, the per-op timeout
+/// (ms), a read buffer holding bytes received past the last line, and the next command
+/// tag counter.
+pub struct Session {
+    fd: i32,
+    tls: i64,
+    timeout: i32,
+    carry: bytes,
+    tagnum: i32,
+}
+
+/// Why an IMAP step failed. A tagged `NO`/`BAD` completion, or an unexpected greeting,
+/// is `Protocol`; it is not a transport error.
+pub enum ImapError {
+    Connect,       // TCP connect / TLS handshake failed
+    CertUntrusted, // the server certificate chain did not verify
+    HostMismatch,  // the certificate did not match the expected hostname
+    Timeout,       // a read/write did not complete within the deadline
+    Transport,     // the connection closed or a record I/O error occurred
+    Protocol,      // a NO/BAD completion, or a non-PREAUTH greeting
+    ReplyTooLong,  // a reply exceeded the line-length or line-count bound
+    NotPreauth,    // the greeting was not `* PREAUTH` (this slice does no AUTH)
+    BadMetadata,   // a mailbox-metadata number was malformed or out of range
+    NoMatch,       // FETCH completed OK but no record named the requested UID
+    AuthFailed,    // LOGIN was rejected (tagged NO/BAD)
+    BadCredential, // a LOGIN argument contained CR, LF, or NUL (rejected, not sent)
+    BadMailbox,    // a mailbox name contained CR, LF, or NUL (rejected, not sent)
+}
+
+/// A small exit/diagnostic code for an error: 1 Connect, 2 CertUntrusted, 3
+/// HostMismatch, 4 Timeout, 5 Transport, 6 Protocol, 7 ReplyTooLong, 8 NotPreauth, 9
+/// BadMetadata, 10 NoMatch, 12 AuthFailed, 13 BadCredential, 14 BadMailbox.
+pub fn err_code(e: ImapError) -> i32 {
+    match e {
+        Connect => {
+            return 1
+        }
+        CertUntrusted => {
+            return 2
+        }
+        HostMismatch => {
+            return 3
+        }
+        Timeout => {
+            return 4
+        }
+        Transport => {
+            return 5
+        }
+        Protocol => {
+            return 6
+        }
+        ReplyTooLong => {
+            return 7
+        }
+        NotPreauth => {
+            return 8
+        }
+        BadMetadata => {
+            return 9
+        }
+        NoMatch => {
+            return 10
+        }
+        AuthFailed => {
+            return 12
+        }
+        BadCredential => {
+            return 13
+        }
+        BadMailbox => {
+            return 14
+        }
+    }
+}
+
+/// Typed summary metadata from an `EXAMINE` reply, scoped to what a mailbox summary
+/// needs. Each field's presence is explicit: the server need not advertise all of
+/// them, and a `has_*` of `false` means "the mailbox reply did not carry this field",
+/// distinct from a value of 0. Numbers are IMAP 32-bit unsigned (`1`..`4294967295`,
+/// or `0` for an empty `EXISTS`); a malformed or out-of-range number is rejected
+/// (`BadMetadata`) rather than represented here.
+pub struct Mailbox {
+    has_exists: bool,
+    exists: i64,
+    has_uidvalidity: bool,
+    uidvalidity: i64,
+    has_uidnext: bool,
+    uidnext: i64,
+}
+
+pub fn mailbox_has_exists(m: &Mailbox) -> bool {
+    return m.has_exists
+}
+pub fn mailbox_exists(m: &Mailbox) -> i64 {
+    return m.exists
+}
+pub fn mailbox_has_uidvalidity(m: &Mailbox) -> bool {
+    return m.has_uidvalidity
+}
+pub fn mailbox_uidvalidity(m: &Mailbox) -> i64 {
+    return m.uidvalidity
+}
+pub fn mailbox_has_uidnext(m: &Mailbox) -> bool {
+    return m.has_uidnext
+}
+pub fn mailbox_uidnext(m: &Mailbox) -> i64 {
+    return m.uidnext
+}
+
+// Append every byte of the string `s` onto `out`.
+fn put_str(out: &mut bytes, s: &str) {
+    var i = 0
+    while i < len(s) {
+        push(out, s[i])
+        i = i + 1
+    }
+}
+
+// Append every byte of the buffer `src` onto `out`.
+fn put_bytes(out: &mut bytes, src: &bytes) {
+    var i = 0
+    while i < len(src) {
+        push(out, src[i])
+        i = i + 1
+    }
+}
+
+// Append the decimal digits of the non-negative `n` onto `out`.
+fn append_uint(out: &mut bytes, n: i32) {
+    if n == 0 {
+        push(out, 48)
+        return
+    }
+    var digits: bytes = seq_new()
+    var v = n
+    while v > 0 {
+        let q = v / 10
+        let d = v - q * 10
+        push(digits, (48 + d) as u8)
+        v = q
+    }
+    var i = len(digits) - 1
+    while i >= 0 {
+        push(out, digits[i])
+        i = i - 1
+    }
+}
+
+// Whether `b` begins with the bytes of the string `s`.
+fn starts_with_str(b: &bytes, s: &str) -> bool {
+    let sn = len(s)
+    if len(b) < sn {
+        return false
+    }
+    var i = 0
+    while i < sn {
+        if b[i] != s[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// The index of the CR of the first CRLF in `b`, or -1.
+fn find_crlf(b: &bytes) -> i32 {
+    let n = len(b)
+    var i = 0
+    while i + 1 < n {
+        if b[i] == 13 && b[i + 1] == 10 {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// Drop the first `k` bytes of `b`, shifting the remainder to the front.
+fn drop_prefix(b: &mut bytes, k: i32) {
+    let n = len(b)
+    var tail: bytes = seq_new()
+    var i = k
+    while i < n {
+        push(tail, b[i])
+        i = i + 1
+    }
+    while len(b) > 0 {
+        let _d = pop(b)
+    }
+    var j = 0
+    while j < len(tail) {
+        push(b, tail[j])
+        j = j + 1
+    }
+}
+
+// Write every byte of `data` over the session's TLS transport, bounded by the session
+// timeout. Returns false on error/deadline.
+fn tsend(s: &Session, data: &bytes) -> bool {
+    let total = len(data)
+    var off = 0
+    while off < total {
+        let w = send_tls(s.tls, data, off, total - off, s.timeout)
+        if w <= 0 {
+            return false
+        }
+        off = off + (w as i32)
+    }
+    return true
+}
+
+// Read one CRLF-terminated line into `out` (without the CRLF), buffering any extra
+// received bytes in `s.carry`. Each receive is bounded by the REMAINING time until the
+// absolute `deadline` (ms, on the `cave_tls_now_ms` clock), so a whole response shares
+// one budget. Returns false on the deadline, a closed connection, a record error, or a
+// line that exceeds `max_line_len` (a bounded-reply violation).
+fn read_line(s: &mut Session, out: &mut bytes, deadline: i64) -> bool {
+    var chunk: bytes = seq_new()
+    var z = 0
+    while z < 2048 {
+        push(chunk, 0)
+        z = z + 1
+    }
+    var running = true
+    while running {
+        let idx = find_crlf(&s.carry)
+        if idx >= 0 {
+            var k = 0
+            while k < idx {
+                push(out, s.carry[k])
+                k = k + 1
+            }
+            drop_prefix(&mut s.carry, idx + 2)
+            return true
+        }
+        if len(s.carry) > max_line_len() {
+            return false
+        }
+        let remaining = deadline - cave_tls_now_ms()
+        if remaining <= 0 {
+            return false
+        }
+        let n = recv_tls(s.tls, &mut chunk, remaining as i32)
+        if n <= 0 {
+            return false
+        }
+        var i = 0
+        while i < (n as i32) {
+            push(s.carry, chunk[i])
+            i = i + 1
+        }
+    }
+    return false
+}
+
+// An absolute deadline `s.timeout` ms from now, anchoring one budget for a whole
+// command response.
+fn deadline_now(s: &Session) -> i64 {
+    return cave_tls_now_ms() + (s.timeout as i64)
+}
+
+// Map a negative `connect_tls` code to a typed error (shared mapping with the SMTP
+// client): -3 hostname, -2 certificate, -5 handshake deadline, else connect.
+fn tls_error(code: i64) -> ImapError {
+    let host_mismatch: i64 = 0 - 3
+    let cert_bad: i64 = 0 - 2
+    let handshake_timeout: i64 = 0 - 5
+    if code == host_mismatch {
+        return ImapError::HostMismatch
+    }
+    if code == cert_bad {
+        return ImapError::CertUntrusted
+    }
+    if code == handshake_timeout {
+        return ImapError::Timeout
+    }
+    return ImapError::Connect
+}
+
+// Produce the next command tag ("A1", "A2", ...), a per-session unique token used to
+// match a command to its tagged completion line.
+fn next_tag(s: &mut Session) -> bytes {
+    s.tagnum = s.tagnum + 1
+    var t: bytes = seq_new()
+    push(t, 65) // 'A'
+    append_uint(&mut t, s.tagnum)
+    return t
+}
+
+// Whether `line` is the tagged completion for `tag`: it begins with `tag` followed by
+// a space (so `A1` does not match `A10`'s completion).
+fn is_completion(line: &bytes, tag: &bytes) -> bool {
+    let tn = len(tag)
+    if len(line) <= tn {
+        return false
+    }
+    var i = 0
+    while i < tn {
+        if line[i] != tag[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return line[tn] == 32
+}
+
+// Whether a completion `line` (for a tag of length `tn`) carries the `OK` status.
+fn completion_ok(line: &bytes, tn: i32) -> bool {
+    let p = tn + 1 // past the tag and its trailing space
+    if len(line) < p + 2 {
+        return false
+    }
+    return line[p] == 79 && line[p + 1] == 75 // 'O' 'K'
+}
+
+// Read a tagged response: consume untagged (`*`) and continuation (`+`) lines until
+// the line tagged with `tag`, then require its status to be `OK`. Bounded by
+// `max_reply_lines` lines (each bounded by `read_line`). Returns `Ok(0)` on an `OK`
+// completion, `Protocol` on `NO`/`BAD`, `ReplyTooLong` past the bound.
+fn read_response(s: &mut Session, tag: &bytes, deadline: i64) -> Result<i32, ImapError> {
+    let tn = len(tag)
+    var lines = 0
+    while lines < max_reply_lines() {
+        var line: bytes = seq_new()
+        if !read_line(&mut *s, &mut line, deadline) {
+            return Result::Err(ImapError::Timeout)
+        }
+        if is_completion(&line, tag) {
+            if completion_ok(&line, tn) {
+                return Result::Ok(0)
+            }
+            return Result::Err(ImapError::Protocol)
+        }
+        lines = lines + 1
+    }
+    return Result::Err(ImapError::ReplyTooLong)
+}
+
+// The index of the first byte `b` in `line` at or after `start`, or `len(line)`.
+fn index_of(line: &bytes, start: i32, b: u8) -> i32 {
+    var i = start
+    while i < len(line) {
+        if line[i] == b {
+            return i
+        }
+        i = i + 1
+    }
+    return len(line)
+}
+
+// Whether `line[s..e]` equals the string `w`.
+fn slice_eq_str(line: &bytes, s: i32, e: i32, w: &str) -> bool {
+    if e - s != len(w) {
+        return false
+    }
+    var i = 0
+    while i < len(w) {
+        if line[s + i] != w[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// The index at or after `start` where the string `needle` begins in `line`, or -1.
+fn find_sub(line: &bytes, start: i32, needle: &str) -> i32 {
+    let nn = len(needle)
+    if nn == 0 {
+        return start
+    }
+    var i = start
+    while i + nn <= len(line) {
+        var k = 0
+        var ok = true
+        while k < nn && ok {
+            if line[i + k] != needle[k] {
+                ok = false
+            }
+            k = k + 1
+        }
+        if ok {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// Parse the decimal digits of `line[start..end]` as an IMAP 32-bit unsigned number.
+// Returns the value (0..4294967295), or a negative sentinel: -1 malformed (empty or a
+// non-digit), -2 out of range.
+fn parse_u32(line: &bytes, start: i32, end: i32) -> i64 {
+    if end <= start {
+        return 0 - 1
+    }
+    let limit: i64 = 4294967295
+    var v: i64 = 0
+    var i = start
+    while i < end {
+        let ch = line[i]
+        if ch < 48 || ch > 57 {
+            return 0 - 1
+        }
+        v = v * 10 + ((ch - 48) as i64)
+        if v > limit {
+            return 0 - 2
+        }
+        i = i + 1
+    }
+    return v
+}
+
+// Parse a bracketed response-code number — `[<key> <digits>]`. Returns the value when
+// the key is present and well formed, `-1` when the key is absent, or `BadMetadata`
+// when the key is present but its number is malformed, out of range, or unterminated.
+// Only the first occurrence is read (an EXAMINE reply carries each code at most once).
+fn scan_code(line: &bytes, key: &str) -> Result<i64, ImapError> {
+    let p = find_sub(line, 0, key)
+    if p < 0 {
+        return Result::Ok(0 - 1)
+    }
+    let ns = p + len(key)
+    let close = index_of(line, ns, 93) // ']'
+    if close >= len(line) {
+        return Result::Err(ImapError::BadMetadata)
+    }
+    let v = parse_u32(line, ns, close)
+    if v < 0 {
+        return Result::Err(ImapError::BadMetadata)
+    }
+    return Result::Ok(v)
+}
+
+// Collect the summary fields from one untagged (`* ...`) reply line into `m`. Lines
+// that are not `*` data, or carry none of the wanted fields, are ignored. A recognized
+// field with a malformed/out-of-range number is rejected (`BadMetadata`). Order does
+// not matter, and unrelated untagged lines (FLAGS, RECENT, …) are skipped.
+fn scan_line(line: &bytes, m: &mut Mailbox) -> Result<i32, ImapError> {
+    let star = "* "
+    if !starts_with_str(line, &star) {
+        return Result::Ok(0)
+    }
+    // `* <n> EXISTS` — the message count. The second token must be EXISTS and the
+    // first must then be a valid number.
+    let t1 = index_of(line, 2, 32)
+    if t1 < len(line) {
+        let t2 = index_of(line, t1 + 1, 32)
+        let w_exists = "EXISTS"
+        if slice_eq_str(line, t1 + 1, t2, &w_exists) {
+            let v = parse_u32(line, 2, t1)
+            if v < 0 {
+                return Result::Err(ImapError::BadMetadata)
+            }
+            m.has_exists = true
+            m.exists = v
+        }
+    }
+    // Response-code numbers: `* OK [UIDVALIDITY n]`, `* OK [UIDNEXT n]`.
+    let kv = "[UIDVALIDITY "
+    let rv = scan_code(line, &kv)?
+    if rv >= 0 {
+        m.has_uidvalidity = true
+        m.uidvalidity = rv
+    }
+    let kn = "[UIDNEXT "
+    let rn = scan_code(line, &kn)?
+    if rn >= 0 {
+        m.has_uidnext = true
+        m.uidnext = rn
+    }
+    return Result::Ok(0)
+}
+
+// Send `<tag> <text>CRLF` and read its tagged completion under ONE whole-response
+// deadline, requiring `OK`.
+fn command(s: &mut Session, text: &str) -> Result<i32, ImapError> {
+    let tag = next_tag(&mut *s)
+    var cmd: bytes = seq_new()
+    put_bytes(&mut cmd, &tag)
+    push(cmd, 32)
+    put_str(&mut cmd, text)
+    push(cmd, 13)
+    push(cmd, 10)
+    if !tsend(&*s, &cmd) {
+        return Result::Err(ImapError::Timeout)
+    }
+    let deadline = deadline_now(&*s)
+    return read_response(&mut *s, &tag, deadline)
+}
+
+// Resolve+connect `hostname`:`port`, run the implicit-TLS handshake (cert verified
+// against `ca_path`, hostname matched), and build a ready `Session` — WITHOUT reading
+// the greeting. Shared by the preauth and authenticated entry points.
+fn dial(port: i32, ca_path: &str, hostname: &str, timeout_ms: i32) -> Result<Session, ImapError> {
+    var host: bytes = seq_new()
+    put_str(&mut host, hostname)
+    push(host, 0)
+    let fd = connect_host(&host, port)
+    if fd < 0 {
+        return Result::Err(ImapError::Connect)
+    }
+    let ctx = client_ctx(ca_path)
+    if ctx < 0 {
+        let _c = close(fd)
+        return Result::Err(ImapError::Connect)
+    }
+    let ssl = connect_tls(ctx, fd, hostname, timeout_ms)
+    // The SSL holds a reference to the context, so it is safe to free the context now.
+    let _f = free_ctx(ctx)
+    if ssl < 0 {
+        let _c = close(fd)
+        return Result::Err(tls_error(ssl))
+    }
+    var carry: bytes = seq_new()
+    return Result::Ok(Session { fd: fd, tls: ssl, timeout: timeout_ms, carry: carry, tagnum: 0 })
+}
+
+/// Open a read-only IMAP session to `hostname`:`port` over IMPLICIT TLS — `hostname`
+/// is resolved (a numeric address, `localhost`, or a DNS name) and connected to, and
+/// the server certificate is verified against `ca_path` (empty = the system trust
+/// store) and required to match that same `hostname`. `timeout_ms` bounds the handshake
+/// and each later read/write. Reads the greeting and requires it to be `* PREAUTH`
+/// (no authentication). Returns the ready `Session`, or a typed error.
+pub fn connect_implicit(port: i32, ca_path: &str, hostname: &str, timeout_ms: i32) -> Result<Session, ImapError> {
+    match dial(port, ca_path, hostname, timeout_ms) {
+        Ok(sess) => {
+            var s = sess
+            let gdeadline = deadline_now(&s)
+            var line: bytes = seq_new()
+            if !read_line(&mut s, &mut line, gdeadline) {
+                close_session(&s)
+                return Result::Err(ImapError::Timeout)
+            }
+            let pre = "* PREAUTH"
+            if !starts_with_str(&line, &pre) {
+                close_session(&s)
+                return Result::Err(ImapError::NotPreauth)
+            }
+            return Result::Ok(s)
+        }
+        Err(e) => {
+            return Result::Err(e)
+        }
+    }
+}
+
+/// Open an IMAP session like `connect_implicit`, but for a server that requires
+/// authentication: the greeting must be `* OK` (server ready) or `* PREAUTH` (already
+/// authenticated). The caller follows an `* OK` greeting with `login`. A `* BYE` or
+/// other greeting is `Protocol`. Returns the connected `Session`, or a typed error.
+pub fn connect_auth(port: i32, ca_path: &str, hostname: &str, timeout_ms: i32) -> Result<Session, ImapError> {
+    match dial(port, ca_path, hostname, timeout_ms) {
+        Ok(sess) => {
+            var s = sess
+            let gdeadline = deadline_now(&s)
+            var line: bytes = seq_new()
+            if !read_line(&mut s, &mut line, gdeadline) {
+                close_session(&s)
+                return Result::Err(ImapError::Timeout)
+            }
+            let ok = "* OK"
+            let pre = "* PREAUTH"
+            if starts_with_str(&line, &ok) || starts_with_str(&line, &pre) {
+                return Result::Ok(s)
+            }
+            close_session(&s)
+            return Result::Err(ImapError::Protocol)
+        }
+        Err(e) => {
+            return Result::Err(e)
+        }
+    }
+}
+
+// Append `s` as an IMAP quoted string (`"..."`, with `"` and `\` backslash-escaped).
+fn put_quoted(out: &mut bytes, s: &str) {
+    push(out, 34) // '"'
+    var i = 0
+    while i < len(s) {
+        let c = s[i]
+        if c == 34 || c == 92 {
+            push(out, 92) // escape '"' or '\' with a backslash
+        }
+        push(out, c)
+        i = i + 1
+    }
+    push(out, 34)
+}
+
+// Read a LOGIN response: a tagged `OK` is success; a tagged `NO`/`BAD` is `AuthFailed`
+// (so a credential rejection is distinct from a generic protocol error).
+fn read_login(s: &mut Session, tag: &bytes, deadline: i64) -> Result<i32, ImapError> {
+    let tn = len(tag)
+    var lines = 0
+    while lines < max_reply_lines() {
+        var line: bytes = seq_new()
+        if !read_line(&mut *s, &mut line, deadline) {
+            return Result::Err(ImapError::Timeout)
+        }
+        if is_completion(&line, tag) {
+            if completion_ok(&line, tn) {
+                return Result::Ok(0)
+            }
+            return Result::Err(ImapError::AuthFailed)
+        }
+        lines = lines + 1
+    }
+    return Result::Err(ImapError::ReplyTooLong)
+}
+
+// Whether a LOGIN argument is safe to send: an IMAP quoted string cannot contain CR
+// (13), LF (10), or NUL (0). A credential carrying one is rejected BEFORE the command
+// is built, so it cannot break framing or inject a second command.
+fn safe_credential(s: &str) -> bool {
+    var i = 0
+    while i < len(s) {
+        let c = s[i]
+        if c == 0 || c == 10 || c == 13 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Authenticate with `LOGIN <user> <pass>` (both sent as IMAP quoted strings), requiring
+/// a tagged `OK`. A `user`/`pass` containing CR, LF, or NUL is rejected as `BadCredential`
+/// and NOTHING is sent (a quoted string cannot hold those, and allowing them would risk
+/// command injection). A rejected credential (server side) is `AuthFailed`. Call after
+/// `connect_auth` when the greeting was `* OK`. The password is never logged by this
+/// library.
+pub fn login(s: &mut Session, user: &str, pass: &str) -> Result<i32, ImapError> {
+    if !safe_credential(user) || !safe_credential(pass) {
+        return Result::Err(ImapError::BadCredential)
+    }
+    let tag = next_tag(&mut *s)
+    var cmd: bytes = seq_new()
+    put_bytes(&mut cmd, &tag)
+    push(cmd, 32)
+    let kw = "LOGIN "
+    put_str(&mut cmd, &kw)
+    put_quoted(&mut cmd, user)
+    push(cmd, 32)
+    put_quoted(&mut cmd, pass)
+    push(cmd, 13)
+    push(cmd, 10)
+    if !tsend(&*s, &cmd) {
+        return Result::Err(ImapError::Timeout)
+    }
+    let deadline = deadline_now(&*s)
+    return read_login(&mut *s, &tag, deadline)
+}
+
+/// Send `CAPABILITY` and require an `OK` completion. (The untagged `* CAPABILITY` line
+/// is consumed but not yet parsed into a capability set.)
+pub fn capability(s: &mut Session) -> Result<i32, ImapError> {
+    let c = "CAPABILITY"
+    return command(&mut *s, &c)
+}
+
+/// Send `EXAMINE <mailbox>` — open the mailbox READ-ONLY — and return its typed summary
+/// metadata (`EXISTS`, `UIDVALIDITY`, `UIDNEXT`, each present-or-absent). EXAMINE never
+/// changes server state (no `\Seen`, no expunge), so this read-only slice uses it
+/// rather than `SELECT`. A `mailbox` containing CR, LF, or NUL is `BadMailbox` and
+/// nothing is sent.
+///
+/// The untagged (`*`) lines are scanned into the metadata as they arrive — order does
+/// not matter and unrelated untagged replies are skipped — but the metadata is returned
+/// ONLY after the matching tagged `OK`. A tagged `NO`/`BAD` yields `Protocol` and no
+/// metadata, even if valid-looking fields preceded it; a malformed or out-of-range
+/// number in a recognized field yields `BadMetadata`. The whole response shares one
+/// absolute deadline (progress on one line does not renew the budget).
+pub fn examine(s: &mut Session, mailbox: &str) -> Result<Mailbox, ImapError> {
+    // A CR/LF/NUL would end the command line early and let the rest run as another
+    // (tagged) command; reject it before anything is sent.
+    if !safe_credential(mailbox) {
+        return Result::Err(ImapError::BadMailbox)
+    }
+    let tag = next_tag(&mut *s)
+    var full: bytes = seq_new()
+    put_bytes(&mut full, &tag)
+    push(full, 32)
+    let kw = "EXAMINE "
+    put_str(&mut full, &kw)
+    put_str(&mut full, mailbox)
+    push(full, 13)
+    push(full, 10)
+    if !tsend(&*s, &full) {
+        return Result::Err(ImapError::Timeout)
+    }
+    let deadline = deadline_now(&*s)
+    let tn = len(tag)
+    var m = Mailbox { has_exists: false, exists: 0, has_uidvalidity: false, uidvalidity: 0, has_uidnext: false, uidnext: 0 }
+    var lines = 0
+    while lines < max_reply_lines() {
+        var line: bytes = seq_new()
+        if !read_line(&mut *s, &mut line, deadline) {
+            return Result::Err(ImapError::Timeout)
+        }
+        if is_completion(&line, &tag) {
+            if completion_ok(&line, tn) {
+                return Result::Ok(m)
+            }
+            return Result::Err(ImapError::Protocol)
+        }
+        let _r = scan_line(&line, &mut m)?
+        lines = lines + 1
+    }
+    return Result::Err(ImapError::ReplyTooLong)
+}
+
+// Append the decimal digits of the non-negative i64 `n` onto `out`.
+fn append_u64(out: &mut bytes, n: i64) {
+    if n == 0 {
+        push(out, 48)
+        return
+    }
+    var digits: bytes = seq_new()
+    var v = n
+    while v > 0 {
+        let q = v / 10
+        let d = v - q * 10
+        push(digits, (48 + d) as u8)
+        v = q
+    }
+    var i = len(digits) - 1
+    while i >= 0 {
+        push(out, digits[i])
+        i = i - 1
+    }
+}
+
+// If `line` ends with an IMAP literal marker `{<digits>}`, return the declared octet
+// count; `-1` if there is no trailing literal; `-2` if the marker is malformed (empty
+// or an out-of-range number). An IMAP server literal is always the last thing on its
+// line, so only the trailing `{...}` is examined.
+fn literal_size(line: &bytes) -> i64 {
+    let n = len(line)
+    if n < 3 {
+        return 0 - 1
+    }
+    if line[n - 1] != 125 {
+        return 0 - 1 // not '}'
+    }
+    var i = n - 2
+    var ndig = 0
+    while i >= 0 && line[i] >= 48 && line[i] <= 57 {
+        i = i - 1
+        ndig = ndig + 1
+    }
+    if i < 0 {
+        return 0 - 2 // ran off the front with no '{'
+    }
+    if line[i] != 123 {
+        return 0 - 1 // '}' not preceded by `{<digits>` — not a literal marker
+    }
+    if ndig == 0 {
+        return 0 - 2 // `{}` empty
+    }
+    let v = parse_u32(line, i + 1, n - 1)
+    if v < 0 {
+        return 0 - 2 // malformed or out of range
+    }
+    return v
+}
+
+// Read exactly `n` bytes into `out`, draining `s.carry` first and then receiving more
+// under the shared absolute `deadline`. Bytes received past `n` stay in `s.carry` for
+// the next line read. Returns `Timeout` if the deadline passes, or `Transport` if the
+// connection closes before `n` bytes arrive (a truncated literal).
+fn read_exact(s: &mut Session, out: &mut bytes, n: i32, deadline: i64) -> Result<i32, ImapError> {
+    var chunk: bytes = seq_new()
+    var z = 0
+    while z < 2048 {
+        push(chunk, 0)
+        z = z + 1
+    }
+    var got = 0
+    while got < n {
+        if len(s.carry) > 0 {
+            var take = len(s.carry)
+            if take > n - got {
+                take = n - got
+            }
+            var k = 0
+            while k < take {
+                push(out, s.carry[k])
+                k = k + 1
+            }
+            drop_prefix(&mut s.carry, take)
+            got = got + take
+        } else {
+            let remaining = deadline - cave_tls_now_ms()
+            if remaining <= 0 {
+                return Result::Err(ImapError::Timeout)
+            }
+            let r = recv_tls(s.tls, &mut chunk, remaining as i32)
+            if r <= 0 {
+                // `recv_tls` returns <= 0 for both a deadline and a close; the
+                // clock tells them apart — at/after the deadline it was a timeout,
+                // otherwise the connection closed mid-literal (a truncated literal).
+                if cave_tls_now_ms() >= deadline {
+                    return Result::Err(ImapError::Timeout)
+                }
+                return Result::Err(ImapError::Transport)
+            }
+            var i = 0
+            while i < (r as i32) {
+                push(s.carry, chunk[i])
+                i = i + 1
+            }
+        }
+    }
+    return Result::Ok(0)
+}
+
+// The UID named by a `FETCH` record line — the number after a `UID ` data item
+// (preceded by `(` or a space, so it is the item and not part of another token) — or
+// `-1` if the line names none. This attributes a literal to a specific message.
+fn fetch_uid(line: &bytes) -> i64 {
+    let key = "UID "
+    let kn = len(key)
+    var from = 0
+    var result: i64 = 0 - 1
+    var searching = true
+    while searching {
+        let p = find_sub(line, from, &key)
+        if p < 0 {
+            searching = false
+        } else {
+            var boundary = false
+            if p == 0 {
+                boundary = true
+            } else {
+                let b = line[p - 1]
+                if b == 40 || b == 32 {
+                    boundary = true // '(' or ' '
+                }
+            }
+            if boundary {
+                let ns = p + kn
+                var ne = ns
+                while ne < len(line) && line[ne] >= 48 && line[ne] <= 57 {
+                    ne = ne + 1
+                }
+                let v = parse_u32(line, ns, ne)
+                if v >= 0 {
+                    result = v
+                    searching = false
+                } else {
+                    from = p + kn
+                }
+            } else {
+                from = p + 1
+            }
+        }
+    }
+    return result
+}
+
+// One untagged FETCH record, read in full. `uid` is the UID named anywhere in the
+// record's structure (`-1` if none); `has_header` is whether it carried a BODY[HEADER]
+// literal, held (bounded) in `header`.
+struct FetchRecord {
+    uid: i64,
+    has_header: bool,
+    header: bytes,
+}
+
+// Read one untagged FETCH record whose opening line is `first` (already read). A record
+// spans multiple lines only because of literals: a line that ends with a `{N}` marker is
+// followed by N octets, then the record continues on the next line; a line with no
+// trailing literal is the record's final line. The record's STRUCTURE (every line, minus
+// literal octets) is accumulated so the UID can be read from it wherever it appears —
+// before OR after the literal. The first literal is HELD as the header (any later literal
+// is read into a throwaway); the UID is checked only once the record is complete. Every
+// literal is bounded by `max_bytes`, and all reads share the one `deadline`.
+fn read_record(s: &mut Session, first: &bytes, max_bytes: i32, deadline: i64) -> Result<FetchRecord, ImapError> {
+    var structure: bytes = seq_new()
+    var header: bytes = seq_new()
+    var has_header = false
+    var line: bytes = seq_new()
+    var j = 0
+    while j < len(first) {
+        push(line, first[j])
+        j = j + 1
+    }
+    var guard = 0
+    var reading = true
+    while reading {
+        guard = guard + 1
+        if guard > max_reply_lines() {
+            return Result::Err(ImapError::ReplyTooLong)
+        }
+        var k = 0
+        while k < len(line) {
+            push(structure, line[k])
+            k = k + 1
+        }
+        push(structure, 32) // keep tokens separated across lines
+        let lit = literal_size(&line)
+        let malformed: i64 = 0 - 2
+        if lit == malformed {
+            return Result::Err(ImapError::Protocol)
+        }
+        if lit < 0 {
+            reading = false // no trailing literal: the record's final line
+        } else {
+            if lit > (max_bytes as i64) {
+                return Result::Err(ImapError::ReplyTooLong)
+            }
+            if has_header {
+                var skip: bytes = seq_new()
+                let _r = read_exact(&mut *s, &mut skip, lit as i32, deadline)?
+            } else {
+                let _r = read_exact(&mut *s, &mut header, lit as i32, deadline)?
+                has_header = true
+            }
+            var next: bytes = seq_new()
+            if !read_line(&mut *s, &mut next, deadline) {
+                return Result::Err(ImapError::Timeout)
+            }
+            line = next // continue the record on the next line
+        }
+    }
+    let ruid = fetch_uid(&structure)
+    return Result::Ok(FetchRecord { uid: ruid, has_header: has_header, header: header })
+}
+
+/// Fetch the header block of the message with UID `uid`, bounded to `max_bytes`, using
+/// `UID FETCH <uid> (UID BODY.PEEK[HEADER])` — `BODY.PEEK` so the fetch is read-only
+/// (it does not set `\Seen`), and `UID` requested explicitly so each `FETCH` record
+/// names the message it belongs to. The server returns the header as a `{N}` literal;
+/// it is read by its declared byte length (headers contain CRLFs, so line framing
+/// cannot be used). The whole response shares one absolute deadline.
+///
+/// Each untagged record is read in full and its header literal HELD until the record is
+/// complete, because the `UID` may appear before or AFTER the literal in the record. The
+/// bytes are returned ONLY after the matching tagged `OK` AND only from the record whose
+/// `UID` equals `uid`: the tagged `OK` confirms the command completed, the `UID` confirms
+/// the bytes belong to the message asked for. A completed command that never named `uid`
+/// is `NoMatch`. A tagged `NO`/`BAD` is `Protocol` (no bytes, even after a literal
+/// arrived); a declared length past `max_bytes` is `ReplyTooLong` (rejected before the
+/// literal is read); a literal that ends early (the connection closes) is `Transport`.
+pub fn uid_fetch_header(s: &mut Session, uid: i64, max_bytes: i32) -> Result<bytes, ImapError> {
+    let tag = next_tag(&mut *s)
+    var full: bytes = seq_new()
+    put_bytes(&mut full, &tag)
+    push(full, 32)
+    let kw = "UID FETCH "
+    put_str(&mut full, &kw)
+    append_u64(&mut full, uid)
+    let kw2 = " (UID BODY.PEEK[HEADER])"
+    put_str(&mut full, &kw2)
+    push(full, 13)
+    push(full, 10)
+    if !tsend(&*s, &full) {
+        return Result::Err(ImapError::Timeout)
+    }
+    let deadline = deadline_now(&*s)
+    let tn = len(tag)
+    var captured: bytes = seq_new()
+    var have_match = false
+    var lines = 0
+    while lines < max_reply_lines() {
+        var line: bytes = seq_new()
+        if !read_line(&mut *s, &mut line, deadline) {
+            return Result::Err(ImapError::Timeout)
+        }
+        if is_completion(&line, &tag) {
+            if completion_ok(&line, tn) {
+                if have_match {
+                    return Result::Ok(captured)
+                }
+                return Result::Err(ImapError::NoMatch)
+            }
+            return Result::Err(ImapError::Protocol)
+        }
+        // An untagged line begins a record that may span further lines (its literals).
+        let rec = read_record(&mut *s, &line, max_bytes, deadline)?
+        if rec.has_header && rec.uid == uid && !have_match {
+            // Copy the held header in (not move) so `rec` stays owning and drops cleanly.
+            var i = 0
+            while i < len(rec.header) {
+                push(captured, rec.header[i])
+                i = i + 1
+            }
+            have_match = true
+        }
+        lines = lines + 1
+    }
+    return Result::Err(ImapError::ReplyTooLong)
+}
+
+/// Send `LOGOUT` and require an `OK` completion (the server also sends an untagged
+/// `* BYE`). After it, call `close_session`.
+pub fn logout(s: &mut Session) -> Result<i32, ImapError> {
+    let c = "LOGOUT"
+    return command(&mut *s, &c)
+}
+
+/// Shut down the TLS connection and close the socket. Call once, after the dialogue.
+pub fn close_session(s: &Session) {
+    let _ct = close_tls(s.tls)
+    let _c = close(s.fd)
+}

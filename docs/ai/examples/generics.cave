@@ -1,0 +1,44 @@
+// Generics via monomorphization (ADR 0019): `Option<T>` and `Result<T, E>` are
+// ordinary library enums, and functions can be generic over a type parameter.
+enum Option<T> {
+    None,
+    Some(T),
+}
+enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+// A generic function. Instantiated on demand at each concrete type it is used
+// with; type arguments are inferred from the arguments, or given explicitly
+// with turbofish `choose::<i32>(...)`.
+fn choose<T>(cond: bool, a: T, b: T) -> T {
+    if cond {
+        return a
+    }
+    return b
+}
+
+fn unwrap_or(o: Option<i32>, d: i32) -> i32 {
+    match o {
+        None => { return d }
+        Some(v) => { return v }
+    }
+}
+
+fn main() -> i32 {
+    print(choose(true, 7, 9)) // inferred T = i32 -> 7
+
+    let a: Option<i32> = Option::Some(42)
+    print(unwrap_or(a, 0)) // 42
+    // A payload-free variant takes its type argument from the expected type.
+    let n: Option<i32> = Option::None
+    print(unwrap_or(n, 99)) // 99
+
+    let r: Result<i32, bool> = Result::Ok(5)
+    match r {
+        Ok(v) => { print(v) }   // 5
+        Err(e) => { print(0) }
+    }
+    return 0
+}

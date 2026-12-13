@@ -1,0 +1,1600 @@
+// Quarry — a Cave-native local build with transitive local dependencies
+// (ADR 0030 process execution + ADR 0031 args + ADR 0032 package-scoped
+// dependencies + the manifest checkpoint). Assembled from the shipping pieces:
+// `args` (CLI), `fs` (manifest I/O + stderr diagnostics), `std::bytes_eq`
+// (exact key matching), and `proc::spawn_wait` (running the compiler).
+//
+// Usage:
+//     quarry build --compiler <path> --manifest <path>
+//     quarry graph --manifest <path>   (read-only JSON of the resolved edges)
+//     quarry analyze --compiler <path> --manifest <path> [--explain FILE:LINE] [--compare <strategy>] [--json]
+//
+// `analyze` resolves the identical dependency graph as `build` (same manifests,
+// same package-scoped edges) and forwards it to `cave analyze` as `--dep-edge`
+// bindings, so analysis sees the same package bindings a real build would. It
+// adds no `-o`, emits no object, and leaves any existing `quarry-out` untouched;
+// `--explain`, `--compare`, and `--json` are passed straight through to the
+// compiler (ADR 0077 + ADR 0078 placement comparison).
+//
+// Quarry reads the app manifest, then transitively reads each dependency's own
+// manifest (found at `<dep package>/quarry.manifest`, i.e. the parent of the
+// dependency's source root), building the full dependency graph. It resolves
+// every relative path against the directory of the manifest that declared it,
+// and passes the compiler one **package-scoped** binding per edge
+// (`--dep-edge <importer src dir> <alias> <dep src root>`). A package may import
+// only the dependencies it declared (plus built-ins and its own modules): an
+// undeclared alias does not resolve in the importer's scope, so the app cannot
+// import a transitive dependency without declaring it. The compiler identifies a
+// module by its canonical package root + name (ADR 0034), so a diamond's shared
+// leaf is one nominal type while two packages' same-named modules stay distinct.
+//
+// A package reached by more than one importer (a diamond) is bound for each
+// importer, but its own outgoing dependencies are walked **once**: completed
+// packages are tracked by canonical source root, separately from the active
+// cycle-detection chain. So in `app -> {A, B} -> shared -> leaf`, the
+// `shared -> leaf` edge (and `shared`'s manifest read) is emitted once, while
+// both `A -> shared` and `B -> shared` bindings are kept, in a deterministic
+// depth-first order.
+//
+// Manifest format (one `key:value` per line):
+//     dep:greet=../greet/src    (zero or more; `alias=root`, root is a src dir)
+//     link:-lcurl               (zero or more native-link requirements, ADR 0043)
+//     link:adapter.c            (a `-l`/`-L` flag as-is, or a `.c`/`.o`/`.a` file
+//                                resolved against this manifest's directory)
+//     entry:src/main.cave       (optional; defaults to src/main.cave)
+// A dependency's own manifest, if any, sits beside its source root (at
+// `<parent of root>/quarry.manifest`). A dependency without one (the open fails
+// with `ENOENT`) is a leaf. Any other open failure (e.g. a symlink loop or
+// `EACCES`) and any read failure (e.g. a directory at that path) is fatal before
+// the compiler is launched. The diagnostic names the escaped manifest path.
+// The bytes read there are the bytes the walk traverses. The project entry must
+// be a readable file: a directory is rejected before launch, while an empty
+// regular file is handed to the compiler as usual.
+// `link:` requirements are collected transitively — a dependency that needs a
+// native library adds it to any app that uses the dependency — and de-duplicated,
+// then passed to the compiler as `--link <value>`.
+//
+// Errors (all before or instead of a successful build): a missing dependency
+// source reports the declaring manifest and the resolved path; a dependency
+// cycle reports the alias chain; missing/unknown/valueless arguments print a
+// usage line. A failed build preserves any previous `quarry-out` byte-for-byte
+// (atomic `cave build -o`). Directory discovery, version solving, and registries
+// remain deferred until there is a concrete use case; explicit roots cover
+// direct, transitive, diamond, and same-named-module builds today.
+
+use args::count
+use args::get
+use fs::open_file
+use fs::open_regular_file
+use fs::read_file
+use fs::write_all
+use fs::ignore_write_signals
+use fs::realpath
+use fs::FsError
+use std::Result
+use std::Option
+use std::bytes_eq
+use proc::spawn_wait
+use proc::arg_append
+use proc::ProcResult
+
+// Outcomes of `read_manifest` and `probe_entry`. A failed open is reported as
+// its positive `errno` (`2` = `ENOENT`), so a caller can treat exactly "absent"
+// as a leaf and every other failure as fatal.
+fn read_ok() -> i32 { return 0 }
+fn read_interior_nul() -> i32 { return 0 - 1 }
+fn read_failed() -> i32 { return 0 - 2 }
+fn enoent() -> i32 { return 2 }
+// `open_regular_file` rejects a directory (EISDIR) or another non-regular object
+// such as a FIFO (ENODEV) without reading it; both map to `read_failed()`.
+fn not_regular(code: i32) -> bool { return code == 21 || code == 19 }
+fn open_status(code: i32) -> i32 {
+    if not_regular(code) {
+        return read_failed()
+    }
+    return code
+}
+
+// Read an entire file at `path` into `out` through an owning `File` (closed on
+// drop). Returns `read_ok()`, the positive `errno` of a failed open,
+// `read_interior_nul()`, or `read_failed()` if any read errors. After a read
+// failure `out` may hold a prefix, so the caller must not use it.
+fn read_manifest(path: &str, out: &mut bytes) -> i32 {
+    let opened = open_regular_file(path)
+    var status = read_ok()
+    match opened {
+        Ok(f) => {
+            let scratch = "        "
+            var chunk = to_bytes(scratch)
+            var done = false
+            while !done {
+                let n = read_file(&f, &mut chunk)
+                if n < 0 {
+                    status = read_failed()
+                    done = true
+                } else {
+                    if n == 0 {
+                        done = true
+                    } else {
+                        let c = n as i32
+                        var i = 0
+                        while i < c {
+                            push(out, chunk[i])
+                            i = i + 1
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            match e {
+                InteriorNul => {
+                    status = read_interior_nul()
+                }
+                Os(code) => {
+                    status = open_status(code)
+                }
+            }
+        }
+    }
+    return status
+}
+
+// Read an entire file at `path` into `out`. Returns false if it cannot be opened
+// or a read errors (any `read_manifest` status other than `read_ok()`).
+fn slurp(path: &str, out: &mut bytes) -> bool {
+    return read_manifest(path, &mut *out) == read_ok()
+}
+
+// Probe the project entry before compiler launch. It opens the entry through an
+// owning `File` and does one read. A directory (`EISDIR` on read) or another
+// unreadable object is rejected. An empty regular file (EOF) is accepted.
+// Returns `read_ok()`, the positive `errno` of a failed open,
+// `read_interior_nul()` (also used for non-UTF-8 bytes), or `read_failed()`.
+fn probe_entry(p: &bytes) -> i32 {
+    var pc: bytes = seq_new()
+    append_range(p, 0, len(p), &mut pc)
+    if !is_utf8(pc) {
+        return read_interior_nul()
+    }
+    let s = to_str(pc)
+    let opened = open_regular_file(&s)
+    var status = read_ok()
+    match opened {
+        Ok(f) => {
+            let scratch = "        "
+            var chunk = to_bytes(scratch)
+            let n = read_file(&f, &mut chunk)
+            if n < 0 {
+                status = read_failed()
+            }
+        }
+        Err(e) => {
+            match e {
+                InteriorNul => {
+                    status = read_interior_nul()
+                }
+                Os(code) => {
+                    status = open_status(code)
+                }
+            }
+        }
+    }
+    return status
+}
+
+// Write a non-negative decimal integer (an `errno`) to stderr.
+fn report_int(n: i32) {
+    let digits = "0123456789"
+    var rev: bytes = seq_new()
+    var v = n
+    if v < 0 {
+        v = 0
+    }
+    if v == 0 {
+        push(rev, digits[0])
+    }
+    while v > 0 {
+        push(rev, digits[v % 10])
+        v = v / 10
+    }
+    var out: bytes = seq_new()
+    var i = len(rev) - 1
+    while i >= 0 {
+        push(out, rev[i])
+        i = i - 1
+    }
+    let w = write_all(2, &out)
+}
+
+// Append `src[lo..hi)` to `out` (a leaf; it never forwards `out`).
+fn append_range(src: &bytes, lo: i32, hi: i32, out: &mut bytes) {
+    var i = lo
+    while i < hi {
+        push(out, src[i])
+        i = i + 1
+    }
+}
+
+// A parsed `dep:` value: the two owned byte buffers of an `alias=root` pair
+// (ADR 0038). Holding them in one owning struct replaces a pair of parallel
+// locals and keeps them together as a single move/drop unit.
+struct Dep {
+    alias: bytes,
+    root: bytes,
+}
+
+// Split a `dep` value `alias=root` into its two owned parts. A missing `=`
+// yields an empty root; an empty alias is rejected by the caller.
+fn split_dep(dval: &bytes) -> Dep {
+    let dvl = len(dval)
+    var eqp = 0
+    while eqp < dvl && dval[eqp] != 61 {
+        eqp = eqp + 1
+    }
+    var alias: bytes = seq_new()
+    append_range(dval, 0, eqp, &mut alias)
+    var root: bytes = seq_new()
+    if eqp < dvl {
+        append_range(dval, eqp + 1, dvl, &mut root)
+    }
+    return Dep { alias: alias, root: root }
+}
+
+// One resolved dependency-graph edge (ADR 0039 owning sequence element). It
+// extends the `Dep` pattern with the importer's source directory: the compiler
+// is handed one `--dep-edge <from> <alias> <to>` per edge, so an edge carries
+// the three owned byte buffers the argv needs. The graph between parsing and
+// `proc::spawn_wait` is an owning `[Edge]` built in place — no packed buffer.
+struct Edge {
+    from: bytes,  // importer's source dir (the key side of the edge)
+    alias: bytes, // the dependency alias
+    root: bytes,  // the dependency's resolved source root (the value side)
+}
+
+// Whether a read-only byte slice (ADR 0037) equals an owned buffer byte for
+// byte. Used to match a manifest key range directly, without copying it out.
+fn slice_eq_bytes(s: &[u8], b: &bytes) -> bool {
+    if len(s) != len(b) {
+        return false
+    }
+    var i = 0
+    while i < len(s) {
+        if s[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Whether `packed[start..end)` equals `tok` byte for byte.
+fn segment_eq(packed: &bytes, start: i32, end: i32, tok: &bytes) -> bool {
+    if end - start != len(tok) {
+        return false
+    }
+    var k = 0
+    while k < len(tok) {
+        if packed[start + k] != tok[k] {
+            return false
+        }
+        k = k + 1
+    }
+    return true
+}
+
+// Whether `id` is already on the cycle chain — a typed `[bytes]` of canonical
+// source roots (ADR 0041), inspected element by element through `&chain[k]`.
+// Replaces scanning a packed NUL-separated buffer with `contains_token`.
+fn chain_has(chain: &[bytes], id: &bytes) -> bool {
+    var k = 0
+    while k < len(chain) {
+        if bytes_eq(&chain[k], id) {
+            return true
+        }
+        k = k + 1
+    }
+    return false
+}
+
+// Resolve a native-link requirement (ADR 0043) and append it to the accumulator.
+// A value beginning with `-` is a linker flag passed through as-is (`-lcurl`,
+// `-L/opt/lib`); any other value is a link input *file* (`.c`/`.o`/`.a`) resolved
+// against the declaring manifest's directory, so a package can ship a C adapter
+// beside its sources. Values are de-duplicated at emission (see `main`), so two
+// packages that both need `-lcurl` pass it once and a shared adapter file is
+// linked once rather than causing a multiple-definition error.
+fn add_link(links: &mut [bytes], manifest_dir: &bytes, value: &bytes) {
+    var resolved: bytes = seq_new()
+    if len(value) > 0 && value[0] == 45 {
+        append_range(value, 0, len(value), &mut resolved)
+    } else {
+        append_range(manifest_dir, 0, len(manifest_dir), &mut resolved)
+        push(resolved, 47)
+        append_range(value, 0, len(value), &mut resolved)
+    }
+    push(links, resolved)
+}
+
+// Whether a NUL-separated packed buffer contains `tok` as one of its segments.
+fn contains_token(packed: &bytes, tok: &bytes) -> bool {
+    let n = len(packed)
+    var i = 0
+    var start = 0
+    while i < n {
+        if packed[i] == 0 {
+            if segment_eq(packed, start, i, tok) {
+                return true
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Whether `p`'s last path component is exactly `src`. A dependency has a
+// package manifest beside its source root only under the conventional
+// `<package>/src` layout; a flat source-root dependency (no `src`) is a leaf
+// with no transitive dependencies, so its parent is never read as a manifest.
+fn last_is_src(p: &bytes) -> bool {
+    var last = 0 - 1
+    var i = 0
+    while i < len(p) {
+        if p[i] == 47 {
+            last = i
+        }
+        i = i + 1
+    }
+    let start = last + 1
+    if len(p) - start != 3 {
+        return false
+    }
+    return p[start] == 115 && p[start + 1] == 114 && p[start + 2] == 99
+}
+
+// Resolve `path` (a directory) to its canonical, symlink-free absolute form via
+// the filesystem (`fs::realpath`, ADR 0033), so that two paths reaching the same
+// directory — including through a symlink — share one identity for cycle
+// detection. `Err(1)` if resolution fails (e.g. the directory does not exist).
+fn canonical(path: &bytes) -> Result<bytes, i32> {
+    var cpath: bytes = seq_new()
+    append_range(path, 0, len(path), &mut cpath)
+    push(cpath, 0) // NUL-terminate for the shim
+    // Pre-size the output buffer to PATH_MAX (4096 on Linux); the shim fills it.
+    var out: bytes = seq_new()
+    var i = 0
+    while i < 4096 {
+        push(out, 0)
+        i = i + 1
+    }
+    let n = realpath(&cpath, &mut out)
+    if n < 0 {
+        return Result::Err(1)
+    }
+    let cn = n as i32
+    var result: bytes = seq_new()
+    var j = 0
+    while j < cn {
+        push(result, out[j])
+        j = j + 1
+    }
+    return Result::Ok(result)
+}
+
+// The directory part of `p`: everything up to (not including) the last '/'.
+fn dir_parent(p: &bytes) -> bytes {
+    var last = 0 - 1
+    var i = 0
+    while i < len(p) {
+        if p[i] == 47 {
+            last = i
+        }
+        i = i + 1
+    }
+    var out: bytes = seq_new()
+    if last >= 0 {
+        append_range(p, 0, last, &mut out)
+    }
+    return out
+}
+
+// Whether a file exists at byte-path `p` (opened read-only, then closed).
+fn path_exists(p: &bytes) -> bool {
+    var pc: bytes = seq_new()
+    append_range(p, 0, len(p), &mut pc)
+    if !is_utf8(pc) {
+        return false
+    }
+    let s = to_str(pc)
+    let o = open_file(&s)
+    var ok = false
+    match o {
+        Ok(f) => {
+            ok = true
+        }
+        Err(e) => {
+            ok = false
+        }
+    }
+    return ok
+}
+
+// Write a diagnostic line to stderr (fd 2). Takes the message by value so a
+// string literal can be passed directly.
+fn complain(msg: str) {
+    var b = to_bytes(msg)
+    let w = write_all(2, &b)
+}
+
+fn say(fd: i32, msg: str) {
+    var b = to_bytes(msg)
+    let w = write_all(fd, &b)
+}
+
+// Report a failed spawn or wait with its errno, so the cause (ENOENT, EACCES,
+// ETXTBSY, ...) is visible: `quarry: could not run the compiler (errno 26)`.
+fn complain_errno(msg: str, er: i32) {
+    var b = to_bytes(msg)
+    let open = " (errno "
+    std::append_str(&mut b, &open)
+    std::append_i64_decimal(&mut b, er as i64)
+    push(b, 41) // ')'
+    push(b, 10)
+    let w = write_all(2, &b)
+}
+
+// Like `complain_errno`, for a child's exit status: `msg (exit status N)`.
+fn complain_status(msg: str, code: i32) {
+    var b = to_bytes(msg)
+    let open = " (exit status "
+    std::append_str(&mut b, &open)
+    std::append_i64_decimal(&mut b, code as i64)
+    push(b, 41) // ')'
+    push(b, 10)
+    let w = write_all(2, &b)
+}
+
+// Report the alias chain as `a -> b -> c`. `chain` is the typed `[bytes]` of
+// ancestor aliases (ADR 0041), root-child first; `last` is the cycling alias.
+fn report_chain(chain: &[bytes], last: &bytes) {
+    var i = 0
+    while i < len(chain) {
+        report_escaped(&chain[i])
+        complain(" -> ")
+        i = i + 1
+    }
+    report_escaped(last)
+    complain("\n")
+}
+
+// Write manifest-derived bytes to stderr on a single line: printable ASCII is
+// kept (except `\`), every other byte (NUL, newline, escapes, non-ASCII) becomes
+// `\xNN`, and `\` becomes `\\`. Emitted as one write.
+fn report_escaped(b: &bytes) {
+    let hex = "0123456789abcdef"
+    var out: bytes = seq_new()
+    var i = 0
+    while i < len(b) {
+        let c = b[i] as i32
+        if c == 92 {
+            push(out, 92)
+            push(out, 92)
+        } else {
+            if c >= 32 && c <= 126 {
+                push(out, b[i])
+            } else {
+                push(out, 92)
+                push(out, 120)
+                push(out, hex[c / 16])
+                push(out, hex[c % 16])
+            }
+        }
+        i = i + 1
+    }
+    let w = write_all(2, &out)
+}
+
+// Whether `b` can be forwarded as one compiler argument: no NUL, valid UTF-8.
+fn arg_ok(b: &bytes) -> bool {
+    var i = 0
+    while i < len(b) {
+        if b[i] == 0 {
+            return false
+        }
+        i = i + 1
+    }
+    var c: bytes = seq_new()
+    append_range(b, 0, len(b), &mut c)
+    return is_utf8(c)
+}
+
+// Whether any edge at index >= `start` already uses `name` as its alias.
+fn dup_edge_alias(edges: &[Edge], start: i32, name: &bytes) -> bool {
+    var k = start
+    while k < len(edges) {
+        let er = &edges[k]
+        if bytes_eq(&er.alias, name) {
+            return true
+        }
+        k = k + 1
+    }
+    return false
+}
+
+// The shared declaration step: turn the `dep:alias=root` lines of an already
+// read manifest into direct scoped edges `(src_dir, alias, manifest_dir/root)`,
+// appended to `edges` in manifest order. Pure with respect to the filesystem: it
+// never probes a dependency path and never reads a child manifest. Rejects an
+// empty alias and a duplicate alias within this manifest. Used by the full graph
+// walk (`collect`) and by `direct_bindings`.
+fn declare_deps(mtext: &bytes, manifest_dir: &bytes, src_dir: &bytes, edges: &mut [Edge]) -> Result<i32, i32> {
+    let start = len(edges)
+    let dk = "dep"
+    var dkb = to_bytes(dk)
+    let total = len(mtext)
+    var pos = 0
+    while pos < total {
+        var le = pos
+        while le < total && mtext[le] != 10 {
+            le = le + 1
+        }
+        var c = pos
+        while c < le && mtext[c] != 58 {
+            c = c + 1
+        }
+        if c < le {
+            if slice_eq_bytes(mtext[pos:c], &dkb) {
+                var dval: bytes = seq_new()
+                append_range(mtext, c + 1, le, &mut dval)
+                let dep = split_dep(&dval)
+                if len(dep.alias) == 0 {
+                    complain("quarry: a `dep` entry needs `alias=root`\n")
+                    return Result::Err(1)
+                }
+                if dup_edge_alias(&*edges, start, &dep.alias) {
+                    complain("quarry: duplicate dependency alias: ")
+                    report_escaped(&dep.alias)
+                    complain("\n")
+                    return Result::Err(1)
+                }
+                var efrom: bytes = seq_new()
+                append_range(src_dir, 0, len(src_dir), &mut efrom)
+                var ealias: bytes = seq_new()
+                append_range(&dep.alias, 0, len(dep.alias), &mut ealias)
+                var eroot: bytes = seq_new()
+                append_range(manifest_dir, 0, len(manifest_dir), &mut eroot)
+                push(eroot, 47)
+                append_range(&dep.root, 0, len(dep.root), &mut eroot)
+                push(edges, Edge { from: efrom, alias: ealias, root: eroot })
+            }
+        }
+        pos = le + 1
+    }
+    return Result::Ok(0)
+}
+
+// The manifest's entry path resolved against `manifest_dir` (default
+// `src/main.cave`).
+fn entry_path(mtext: &bytes, manifest_dir: &bytes) -> bytes {
+    var entry_rel: bytes = seq_new()
+    let ek = "entry"
+    var ekb = to_bytes(ek)
+    let total = len(mtext)
+    var pos = 0
+    while pos < total {
+        var le = pos
+        while le < total && mtext[le] != 10 {
+            le = le + 1
+        }
+        var c = pos
+        while c < le && mtext[c] != 58 {
+            c = c + 1
+        }
+        if c < le {
+            if slice_eq_bytes(mtext[pos:c], &ekb) {
+                append_range(mtext, c + 1, le, &mut entry_rel)
+            }
+        }
+        pos = le + 1
+    }
+    if len(entry_rel) == 0 {
+        let def = "src/main.cave"
+        var defb = to_bytes(def)
+        append_range(&defb, 0, len(defb), &mut entry_rel)
+    }
+    var entry_abs: bytes = seq_new()
+    append_range(manifest_dir, 0, len(manifest_dir), &mut entry_abs)
+    push(entry_abs, 47)
+    append_range(&entry_rel, 0, len(entry_rel), &mut entry_abs)
+    return entry_abs
+}
+
+// Direct scoped bindings declared by an already-read manifest: the entry's source
+// directory is the importer key, roots are manifest-relative. No dependency path
+// is probed and no child manifest is read; graph validation stays in `collect`.
+fn direct_bindings(mtext: &bytes, manifest_dir: &bytes, edges: &mut [Edge]) -> Result<i32, i32> {
+    let entry_abs = entry_path(mtext, manifest_dir)
+    let src_dir = dir_parent(&entry_abs)
+    return declare_deps(mtext, manifest_dir, &src_dir, &mut *edges)
+}
+
+// Append the bytes of a string literal to `out`.
+fn put(out: &mut bytes, s: str) {
+    var sb = to_bytes(s)
+    append_range(&sb, 0, len(sb), &mut *out)
+}
+
+// Append `b` as a JSON string literal. Manifest-controlled bytes are data: `"`
+// and `\` are backslash-escaped and every control byte (< 0x20) becomes
+// `\u00NN`. Other bytes pass through; callers have already required valid UTF-8
+// and no NUL (`arg_ok`), so the document is valid JSON.
+fn json_string(out: &mut bytes, b: &bytes) {
+    let hex = "0123456789abcdef"
+    push(out, 34)
+    var i = 0
+    while i < len(b) {
+        let c = b[i] as i32
+        if c == 34 || c == 92 {
+            push(out, 92)
+            push(out, b[i])
+        } else {
+            if c < 32 {
+                put(&mut *out, "\\u00")
+                push(out, hex[c / 16])
+                push(out, hex[c % 16])
+            } else {
+                push(out, b[i])
+            }
+        }
+        i = i + 1
+    }
+    push(out, 34)
+}
+
+// `quarry graph` document: the resolved entry, its source directory, and the
+// scoped edges in resolver order — exactly the tuples `build` hands the compiler
+// as `--dep-edge <from> <alias> <to>`. One line plus a trailing LF.
+fn graph_json(entry: &bytes, src_dir: &bytes, edges: &[Edge]) -> bytes {
+    var out: bytes = seq_new()
+    put(&mut out, "{\"schema_version\":1,\"kind\":\"dependency-graph\",\"entry\":")
+    json_string(&mut out, entry)
+    put(&mut out, ",\"source_dir\":")
+    json_string(&mut out, src_dir)
+    put(&mut out, ",\"edges\":[")
+    var i = 0
+    while i < len(edges) {
+        if i > 0 {
+            push(out, 44)
+        }
+        let e = &edges[i]
+        put(&mut out, "{\"from\":")
+        json_string(&mut out, &e.from)
+        put(&mut out, ",\"alias\":")
+        json_string(&mut out, &e.alias)
+        put(&mut out, ",\"to\":")
+        json_string(&mut out, &e.root)
+        push(out, 125)
+        i = i + 1
+    }
+    put(&mut out, "]}\n")
+    return out
+}
+
+// The usage text, on `fd`: stdout (1) when help was asked for, stderr (2)
+// for a usage error (ADR 0161).
+fn usage_to(fd: i32) {
+    say(fd, "usage: quarry build        --compiler <path> --manifest <path>\n")
+    say(fd, "       quarry graph        --manifest <path>\n")
+    say(fd, "       quarry capabilities --compiler <path> [--json]\n")
+    say(fd, "       quarry search      --compiler <path> [--symbol <name>] [--package <name>] <manifest.json>...\n")
+    say(fd, "       quarry check        --compiler <path> --manifest <path> [--json]\n")
+    say(fd, "       quarry analyze     --compiler <path> --manifest <path> [--explain FILE:LINE] [--compare <strategy>] [--inspect alias[::name]] [--export alias] [--context alias [--budget N]] [--from <id>] [--workspace] [--json]\n")
+    say(fd, "       quarry --version\n")
+    say(fd, "docs: docs/quarry-workflow.md in the Cave repository\n")
+}
+
+fn usage() {
+    usage_to(2)
+}
+
+// The toolchain version Quarry ships with: Quarry, the compiler and `std`
+// share one version (ADR 0169). A test keeps it equal to the compiler's
+// Cargo version; the commit is in `cave --version` and the release manifest.
+fn print_version() {
+    say(1, "quarry 0.1.0-beta.1\n")
+}
+
+// `--version`, `-V` or `version`, as `cave` accepts.
+fn is_version_word(w: &bytes) -> bool {
+    let v1 = "--version"
+    let v2 = "-V"
+    let v3 = "version"
+    let b1 = to_bytes(v1)
+    let b2 = to_bytes(v2)
+    let b3 = to_bytes(v3)
+    return bytes_eq(w, &b1) || bytes_eq(w, &b2) || bytes_eq(w, &b3)
+}
+
+// Collect the dependency edges for the package whose manifest is at
+// `manifest_path`, pushing each edge into the shared owning `[Edge]` accumulator
+// `edges` (ADR 0039). `manifest_dir` is the directory that package's relative
+// dep roots resolve against; `src_dir` is where that package's module files live
+// (the key side of each edge). `chain_ids` / `chain_aliases` are the active cycle
+// stack (ADR 0041): typed `[bytes]` holding the canonical source roots and the
+// aliases on the path from the root down to the current package. Each recursion
+// `push`es the dependency's id/alias and `pop`s them on the way out (ADR 0040),
+// so the stack shrinks as recursion unwinds. `completed` is the NUL-separated set
+// of canonical source roots whose outgoing dependencies have *already* been
+// walked — distinct from the chain: it only grows. A shared package reached
+// again on a different branch still gets its importer's binding edge, but its own
+// subtree is traversed once. `links` accumulates this package's (and, through
+// recursion, every dependency's) native-link requirements (ADR 0043). Recursion
+// threads the *same* `edges`, `completed`, and `links` through shorter mutable
+// reborrows (`&mut *edges` etc., ADR 0036), so they accumulate in place with no
+// packed edge buffer and no element removal (merging two sequences would need
+// removal by value, which stays deferred).
+// `mtext` holds the manifest bytes the caller already read completely, so the
+// decision that a manifest exists and the traversal of it use the same read.
+// `manifest_path` is used only in diagnostics.
+// Returns `Ok(0)`, or `Err(1)` after reporting a missing source, a cycle, or an
+// unreadable child manifest.
+fn collect(manifest_path: &str, mtext: &bytes, manifest_dir: &bytes, src_dir: &bytes, chain_ids: &mut [bytes], chain_aliases: &mut [bytes], edges: &mut [Edge], completed: &mut bytes, links: &mut [bytes]) -> Result<i32, i32> {
+    // The direct declarations come from the shared declaration step (pure: no
+    // filesystem probe, no child manifest). This walk then validates each one in
+    // manifest order and recurses depth-first, so the emitted edge order is the
+    // same as before the step was extracted.
+    var direct: [Edge] = seq_new()
+    declare_deps(mtext, manifest_dir, src_dir, &mut direct)?
+    var di = 0
+    let dk = "dep"
+    var dkb = to_bytes(dk)
+    let lk = "link"
+    var lkb = to_bytes(lk)
+    let total = len(mtext)
+    var pos = 0
+    while pos < total {
+        var le = pos
+        while le < total && mtext[le] != 10 {
+            le = le + 1
+        }
+        var c = pos
+        while c < le && mtext[c] != 58 {
+            c = c + 1
+        }
+        if c < le {
+            // Compare the key range `mtext[pos:c]` directly as a slice (ADR 0037)
+            // rather than copying it into a fresh buffer first.
+            if slice_eq_bytes(mtext[pos:c], &dkb) {
+                let dep = &direct[di]
+                di = di + 1
+                // Manifest-derived bytes must be representable as compiler
+                // arguments before anything is probed or forwarded.
+                if !arg_ok(&dep.from) || !arg_ok(&dep.alias) || !arg_ok(&dep.root) {
+                    complain("quarry: dependency declaration is not a valid argument (NUL or invalid UTF-8): ")
+                    report_escaped(&dep.alias)
+                    complain(" = ")
+                    report_escaped(&dep.root)
+                    complain("\n")
+                    return Result::Err(1)
+                }
+                // The dependency's resolved source root (already manifest-relative).
+                var dep_root: bytes = seq_new()
+                append_range(&dep.root, 0, len(dep.root), &mut dep_root)
+
+                // The dependency's module file must exist (`<root>/<alias>.cave`).
+                var modfile: bytes = seq_new()
+                append_range(&dep_root, 0, len(dep_root), &mut modfile)
+                push(modfile, 47)
+                append_range(&dep.alias, 0, len(dep.alias), &mut modfile)
+                let suf = ".cave"
+                var sufb = to_bytes(suf)
+                append_range(&sufb, 0, len(sufb), &mut modfile)
+                if !path_exists(&modfile) {
+                    complain("quarry: dependency '")
+                    report_escaped(&dep.alias)
+                    complain("' declared in ")
+                    var mpb: bytes = to_bytes_of_str(manifest_path)
+                    report_escaped(&mpb)
+                    // Report the exact file Quarry looked for, `<root>/<alias>.cave`,
+                    // not just the root directory (which often exists). This makes
+                    // the two common mistakes self-evident: a `dep` pointing at the
+                    // package directory instead of its `src`, and an alias that does
+                    // not match the dependency's module filename.
+                    complain(" not found (looked for ")
+                    report_escaped(&modfile)
+                    complain(")\n")
+                    return Result::Err(1)
+                }
+
+                // Record the resolved edge as an owning `[Edge]` element. Its
+                // three byte fields are fresh copies (the sources are still
+                // needed below for cycle detection and recursion), so the move
+                // into `edges` transfers them and nothing is aliased.
+                var efrom: bytes = seq_new()
+                append_range(&dep.from, 0, len(dep.from), &mut efrom)
+                var ealias: bytes = seq_new()
+                append_range(&dep.alias, 0, len(dep.alias), &mut ealias)
+                var eroot: bytes = seq_new()
+                append_range(&dep_root, 0, len(dep_root), &mut eroot)
+                push(edges, Edge { from: efrom, alias: ealias, root: eroot })
+
+                // Cycle: the *canonical identity* of this dependency's package
+                // (its filesystem-resolved source dir) is already on the path
+                // from the root — regardless of the alias used to name it, and
+                // even if it was first reached by a different path or a symlink.
+                // The declared path and alias are preserved in diagnostics.
+                var dep_id: bytes = seq_new()
+                match canonical(&dep_root) {
+                    Ok(c) => {
+                        append_range(&c, 0, len(c), &mut dep_id)
+                    }
+                    Err(ce) => {
+                        complain("quarry: could not resolve dependency '")
+                        report_escaped(&dep.alias)
+                        complain("' declared in ")
+                        var mpr: bytes = to_bytes_of_str(manifest_path)
+                        report_escaped(&mpr)
+                        complain(": ")
+                        report_escaped(&dep_root)
+                        complain("\n")
+                        return Result::Err(1)
+                    }
+                }
+                if chain_has(&*chain_ids, &dep_id) {
+                    complain("quarry: dependency cycle: ")
+                    report_chain(&*chain_aliases, &dep.alias)
+                    return Result::Err(1)
+                }
+
+                // Walk the dependency's own subtree only the first time this
+                // canonical package is reached. On a later branch of a diamond
+                // the binding edge above is still emitted (so every importer can
+                // import the shared package), but its outgoing dependencies are
+                // not re-read or re-emitted. `completed` keys on the canonical
+                // root, so two textually different relative paths that resolve to
+                // the same directory are one package.
+                if !contains_token(&*completed, &dep_id) {
+                    // Recurse into the dependency's own manifest if it is a package
+                    // (conventional `<pkg>/src` root) and has one. The manifest is
+                    // optional: only an open that fails with `ENOENT` makes the
+                    // package a leaf. Any other open failure, and any read
+                    // failure, fails closed before compiler launch. A partially
+                    // read manifest is never walked.
+                    var dep_pkg: bytes = dir_parent(&dep_root)
+                    var dep_mani: bytes = seq_new()
+                    append_range(&dep_pkg, 0, len(dep_pkg), &mut dep_mani)
+                    push(dep_mani, 47)
+                    let man = "quarry.manifest"
+                    var manb = to_bytes(man)
+                    append_range(&manb, 0, len(manb), &mut dep_mani)
+                    if last_is_src(&dep_root) {
+                        var mani_copy: bytes = seq_new()
+                        append_range(&dep_mani, 0, len(dep_mani), &mut mani_copy)
+                        if !is_utf8(mani_copy) {
+                            complain("quarry: a dependency manifest path is not valid UTF-8\n")
+                            return Result::Err(1)
+                        }
+                        let mani_str = to_str(mani_copy)
+                        var child_text: bytes = seq_new()
+                        let child_status = read_manifest(&mani_str, &mut child_text)
+                        if child_status != read_ok() && child_status != enoent() {
+                            if child_status == read_failed() {
+                                complain("quarry: cannot read dependency manifest for '")
+                                report_escaped(&dep.alias)
+                                complain("': ")
+                                report_escaped(&dep_mani)
+                                complain(" (read failed; not a regular file)\n")
+                            } else {
+                                complain("quarry: cannot open dependency manifest for '")
+                                report_escaped(&dep.alias)
+                                complain("': ")
+                                report_escaped(&dep_mani)
+                                if child_status > 0 {
+                                    complain(" (open failed, errno ")
+                                    report_int(child_status)
+                                    complain(")\n")
+                                } else {
+                                    complain(" (open failed)\n")
+                                }
+                            }
+                            return Result::Err(1)
+                        }
+                        if child_status == read_ok() {
+                            // Push this package onto the typed cycle stack
+                            // (`[bytes]`), recurse into the same accumulators
+                            // (reborrows) with the bytes just read, then `pop` the
+                            // stack back (ADR 0040/0041). The stack holds the path
+                            // from the root; popping after the subtree keeps a
+                            // sibling from seeing this branch as an ancestor.
+                            var id_copy: bytes = seq_new()
+                            append_range(&dep_id, 0, len(dep_id), &mut id_copy)
+                            push(chain_ids, id_copy)
+                            var alias_copy: bytes = seq_new()
+                            append_range(&dep.alias, 0, len(dep.alias), &mut alias_copy)
+                            push(chain_aliases, alias_copy)
+                            let rc = collect(&mani_str, &child_text, &dep_pkg, &dep_root, &mut *chain_ids, &mut *chain_aliases, &mut *edges, &mut *completed, &mut *links)?
+                            let _pi = pop(chain_ids)
+                            let _pa = pop(chain_aliases)
+                        }
+                    }
+                    // This package's subtree is now fully emitted; record its
+                    // canonical root so a later branch skips the re-walk.
+                    append_range(&dep_id, 0, len(dep_id), &mut *completed)
+                    push(completed, 0)
+                }
+            } else {
+                // A `link:` entry records a native-link requirement (ADR 0043): a
+                // linker flag or an adapter file this package needs. Collected
+                // transitively, so a dependency's native requirements reach the
+                // final link line of any app that uses it.
+                if slice_eq_bytes(mtext[pos:c], &lkb) {
+                    var lval: bytes = seq_new()
+                    append_range(mtext, c + 1, le, &mut lval)
+                    if len(lval) == 0 {
+                        complain("quarry: a `link` entry needs a value (a `-l<lib>`/`-L<dir>` flag or a file path)\n")
+                        return Result::Err(1)
+                    }
+                    if !arg_ok(&lval) || !arg_ok(manifest_dir) {
+                        complain("quarry: link requirement is not a valid argument (NUL or invalid UTF-8): ")
+                        report_escaped(&lval)
+                        complain("\n")
+                        return Result::Err(1)
+                    }
+                    add_link(&mut *links, manifest_dir, &lval)
+                }
+            }
+        }
+        pos = le + 1
+    }
+    return Result::Ok(0)
+}
+
+// Copy a `&str`'s bytes into an owned buffer (for diagnostics).
+fn to_bytes_of_str(s: &str) -> bytes {
+    var b: bytes = seq_new()
+    var i = 0
+    while i < len(s) {
+        push(b, s[i])
+        i = i + 1
+    }
+    return b
+}
+
+// Append one argument to a packed argv buffer. The caller holds the buffer by
+// `&mut bytes`; this passes a shorter mutable *reborrow* (`&mut *argv`) to
+// `arg_append`, then reads the buffer again after the call returns — so after
+// `push_arg` returns, the caller's `&mut argv` is usable as before. Returns
+// whether the argument was appended (a successful append leaves argv non-empty).
+fn push_arg(argv: &mut bytes, arg: &bytes) -> bool {
+    let ok = arg_append(&mut *argv, arg)
+    return ok && len(*argv) > 0
+}
+
+// Checked append for manifest-backed commands: rejects NUL / invalid UTF-8 and
+// any failed append, so a malformed value can never reach the compiler as a
+// truncated or shifted argument.
+fn pack(argv: &mut bytes, arg: &bytes) -> bool {
+    if !arg_ok(arg) {
+        return false
+    }
+    return push_arg(&mut *argv, arg)
+}
+
+// Report a failed argv pack (the compiler is not spawned) and return the exit code.
+fn pack_failed() -> i32 {
+    complain("quarry: could not pack compiler arguments; compiler not run\n")
+    return 1
+}
+
+// `quarry search --compiler <cave> [--symbol s] [--package p] <manifest>...`:
+// forward every argument except `--compiler <path>` to `cave search`, which does the
+// offline search over the given exported manifests (ADR 0089). No project manifest.
+fn run_search(argc: i32) -> i32 {
+    let cflag = "--compiler"
+    var cflagb = to_bytes(cflag)
+    var compiler: bytes = seq_new()
+    var have_c = false
+    var argv: bytes = seq_new()
+    let x0 = "cave"
+    var x0b = to_bytes(x0)
+    let r0 = push_arg(&mut argv, &x0b)
+    let skw = "search"
+    var skwb = to_bytes(skw)
+    let rs = push_arg(&mut argv, &skwb)
+    var k = 2
+    while k < argc {
+        var a: bytes = seq_new()
+        let ga = get(k, &mut a)
+        if bytes_eq(&a, &cflagb) {
+            if k + 1 >= argc {
+                usage()
+                return 2
+            }
+            let gv = get(k + 1, &mut compiler)
+            have_c = true
+            k = k + 2
+        } else {
+            let rf = push_arg(&mut argv, &a)
+            k = k + 1
+        }
+    }
+    if !have_c {
+        usage()
+        return 2
+    }
+    let cstr = to_str(compiler)
+    let res = spawn_wait(&cstr, &argv)
+    match res {
+        Exited(code) => {
+            return code
+        }
+        Signaled(s) => {
+            complain("quarry: compiler was killed by a signal\n")
+            return 1
+        }
+        SpawnError(er) => {
+            complain_errno("quarry: could not run the compiler", er)
+            return 1
+        }
+        WaitError(er) => {
+            complain_errno("quarry: waiting for the compiler failed", er)
+            return 1
+        }
+    }
+}
+
+// `quarry capabilities --compiler <cave> [--json]`: forward to `cave capabilities`,
+// which reports the agent-facing queries and their schema versions. No manifest and
+// no package graph — it describes the tool, not a project (ADR 0087).
+fn run_capabilities(argc: i32) -> i32 {
+    let cflag = "--compiler"
+    var cflagb = to_bytes(cflag)
+    let jflag = "--json"
+    var jflagb = to_bytes(jflag)
+    var compiler: bytes = seq_new()
+    var have_c = false
+    var want_json = false
+    var k = 2
+    while k < argc {
+        var flag: bytes = seq_new()
+        let gf = get(k, &mut flag)
+        if bytes_eq(&flag, &cflagb) {
+            if k + 1 >= argc {
+                usage()
+                return 2
+            }
+            let gv = get(k + 1, &mut compiler)
+            have_c = true
+            k = k + 2
+        } else {
+            if bytes_eq(&flag, &jflagb) {
+                want_json = true
+                k = k + 1
+            } else {
+                usage()
+                return 2
+            }
+        }
+    }
+    if !have_c {
+        usage()
+        return 2
+    }
+    var argv: bytes = seq_new()
+    let x0 = "cave"
+    var x0b = to_bytes(x0)
+    let r0 = push_arg(&mut argv, &x0b)
+    let ckw = "capabilities"
+    var ckwb = to_bytes(ckw)
+    let ra = push_arg(&mut argv, &ckwb)
+    if want_json {
+        let jkw = "--json"
+        var jkwb = to_bytes(jkw)
+        let rj = push_arg(&mut argv, &jkwb)
+    }
+    let cstr = to_str(compiler)
+    let res = spawn_wait(&cstr, &argv)
+    match res {
+        Exited(code) => {
+            return code
+        }
+        Signaled(s) => {
+            complain("quarry: compiler was killed by a signal\n")
+            return 1
+        }
+        SpawnError(er) => {
+            complain_errno("quarry: could not run the compiler", er)
+            return 1
+        }
+        WaitError(er) => {
+            complain_errno("quarry: waiting for the compiler failed", er)
+            return 1
+        }
+    }
+}
+
+// `--help` or `-h`; with `bare`, also the word `help`.
+fn is_help_word(w: &bytes, bare: bool) -> bool {
+    let h1 = "--help"
+    let h2 = "-h"
+    let h3 = "help"
+    let b1 = to_bytes(h1)
+    let b2 = to_bytes(h2)
+    let b3 = to_bytes(h3)
+    return bytes_eq(w, &b1) || bytes_eq(w, &b2) || (bare && bytes_eq(w, &b3))
+}
+
+// One of Quarry's subcommands.
+fn is_command(w: &bytes) -> bool {
+    let c1 = "build"
+    let c2 = "graph"
+    let c3 = "capabilities"
+    let c4 = "search"
+    let c5 = "check"
+    let c6 = "analyze"
+    let b1 = to_bytes(c1)
+    let b2 = to_bytes(c2)
+    let b3 = to_bytes(c3)
+    let b4 = to_bytes(c4)
+    let b5 = to_bytes(c5)
+    let b6 = to_bytes(c6)
+    return bytes_eq(w, &b1) || bytes_eq(w, &b2) || bytes_eq(w, &b3) || bytes_eq(w, &b4) || bytes_eq(w, &b5) || bytes_eq(w, &b6)
+}
+
+fn main() -> i32 {
+    let argc = count()
+
+    if argc < 2 {
+        usage()
+        return 2
+    }
+    var sub: bytes = seq_new()
+    let gs = get(1, &mut sub)
+    // Requested help goes to stdout with exit 0 (ADR 0161, as ADR 0158 for
+    // `cave`): `quarry --help`, `-h` or `help`, and `quarry <command> --help`
+    // or `-h` for a known command. A bare `quarry` stays a usage error.
+    if is_help_word(&sub, true) {
+        usage_to(1)
+        return 0
+    }
+    if is_version_word(&sub) {
+        print_version()
+        return 0
+    }
+    if argc >= 3 && is_command(&sub) {
+        var second: bytes = seq_new()
+        let g2 = get(2, &mut second)
+        if is_help_word(&second, false) {
+            usage_to(1)
+            return 0
+        }
+    }
+    let capkw = "capabilities"
+    var capkwb = to_bytes(capkw)
+    if bytes_eq(&sub, &capkwb) {
+        return run_capabilities(argc)
+    }
+    let searchkw = "search"
+    var searchkwb = to_bytes(searchkw)
+    if bytes_eq(&sub, &searchkwb) {
+        return run_search(argc)
+    }
+    let buildkw = "build"
+    var buildkwb = to_bytes(buildkw)
+    let analyzekw = "analyze"
+    var analyzekwb = to_bytes(analyzekw)
+    let checkkw = "check"
+    var checkkwb = to_bytes(checkkw)
+    let graphkw = "graph"
+    var graphkwb = to_bytes(graphkw)
+    var is_analyze = false
+    var is_check = false
+    var is_graph = false
+    if bytes_eq(&sub, &analyzekwb) {
+        is_analyze = true
+    } else {
+        if bytes_eq(&sub, &checkkwb) {
+            is_check = true
+        } else {
+            if bytes_eq(&sub, &graphkwb) {
+                is_graph = true
+            } else {
+                if !bytes_eq(&sub, &buildkwb) {
+                    usage()
+                    return 2
+                }
+            }
+        }
+    }
+
+    let cflag = "--compiler"
+    var cflagb = to_bytes(cflag)
+    let mflag = "--manifest"
+    var mflagb = to_bytes(mflag)
+    let jflag = "--json"
+    var jflagb = to_bytes(jflag)
+    let xflag = "--explain"
+    var xflagb = to_bytes(xflag)
+    let pflag = "--compare"
+    var pflagb = to_bytes(pflag)
+    let iflag = "--inspect"
+    var iflagb = to_bytes(iflag)
+    let xpflag = "--export"
+    var xpflagb = to_bytes(xpflag)
+    let ctflag = "--context"
+    var ctflagb = to_bytes(ctflag)
+    let bgflag = "--budget"
+    var bgflagb = to_bytes(bgflag)
+    let skflag = "--skip"
+    var skflagb = to_bytes(skflag)
+    let wsflag = "--workspace"
+    var wsflagb = to_bytes(wsflag)
+    let frflag = "--from"
+    var frflagb = to_bytes(frflag)
+    var compiler: bytes = seq_new()
+    var manifest: bytes = seq_new()
+    // Flags forwarded verbatim to `cave analyze` (analyze only): `--json` and the
+    // value-flags `--explain <value>` / `--compare <value>`, each already split
+    // into its own argv token.
+    var fwd: [bytes] = seq_new()
+    var have_c = false
+    var have_m = false
+    var k = 2
+    while k < argc {
+        var flag: bytes = seq_new()
+        let gf = get(k, &mut flag)
+        if bytes_eq(&flag, &cflagb) {
+            if k + 1 >= argc {
+                usage()
+                return 2
+            }
+            let gv = get(k + 1, &mut compiler)
+            have_c = true
+            k = k + 2
+        } else {
+            if bytes_eq(&flag, &mflagb) {
+                if k + 1 >= argc {
+                    usage()
+                    return 2
+                }
+                let gv = get(k + 1, &mut manifest)
+                have_m = true
+                k = k + 2
+            } else {
+                if ((is_analyze || is_check) && bytes_eq(&flag, &jflagb)) || (is_analyze && bytes_eq(&flag, &wsflagb)) {
+                    // A forwarded flag without a value: `--json`, or
+                    // `--workspace` (analyze only).
+                    var jtok: bytes = seq_new()
+                    append_range(&flag, 0, len(flag), &mut jtok)
+                    push(fwd, jtok)
+                    k = k + 1
+                } else {
+                    // A forwarded value-flag: `--explain <v>` or `--compare <v>`.
+                    var is_valflag = false
+                    if is_analyze && bytes_eq(&flag, &xflagb) {
+                        is_valflag = true
+                    }
+                    if is_analyze && bytes_eq(&flag, &pflagb) {
+                        is_valflag = true
+                    }
+                    if is_analyze && bytes_eq(&flag, &iflagb) {
+                        is_valflag = true
+                    }
+                    if is_analyze && bytes_eq(&flag, &xpflagb) {
+                        is_valflag = true
+                    }
+                    if is_analyze && bytes_eq(&flag, &ctflagb) {
+                        is_valflag = true
+                    }
+                    if is_analyze && bytes_eq(&flag, &bgflagb) {
+                        is_valflag = true
+                    }
+                    if is_analyze && bytes_eq(&flag, &skflagb) {
+                        is_valflag = true
+                    }
+                    if is_analyze && bytes_eq(&flag, &frflagb) {
+                        is_valflag = true
+                    }
+                    if is_valflag {
+                        if k + 1 >= argc {
+                            usage()
+                            return 2
+                        }
+                        var ftok: bytes = seq_new()
+                        append_range(&flag, 0, len(flag), &mut ftok)
+                        push(fwd, ftok)
+                        var fval: bytes = seq_new()
+                        let gx = get(k + 1, &mut fval)
+                        push(fwd, fval)
+                        k = k + 2
+                    } else {
+                        usage()
+                        return 2
+                    }
+                }
+            }
+        }
+    }
+    // `graph` never runs a compiler: `--compiler` is optional there (ignored).
+    if !have_c && !is_graph {
+        usage()
+        return 2
+    }
+    if !have_m {
+        usage()
+        return 2
+    }
+    if !is_utf8(compiler) {
+        complain("quarry: --compiler path is not valid UTF-8\n")
+        return 2
+    }
+    if !is_utf8(manifest) {
+        complain("quarry: --manifest path is not valid UTF-8\n")
+        return 2
+    }
+
+    // The manifest's directory = everything up to (not including) its last '/'.
+    var mdir: bytes = seq_new()
+    append_range(&manifest, 0, len(manifest), &mut mdir)
+    var manifest_dir: bytes = dir_parent(&mdir)
+    // A nonempty, slashless operand is opened relative to the working directory,
+    // so its directory is "." (an empty base would join as the filesystem root).
+    if len(manifest_dir) == 0 {
+        if len(mdir) > 0 {
+            var has_slash = false
+            var k = 0
+            while k < len(mdir) {
+                if mdir[k] == 47 {
+                    has_slash = true
+                }
+                k = k + 1
+            }
+            if !has_slash {
+                push(manifest_dir, 46)
+            }
+        }
+    }
+
+    // Read the manifest for its `entry` (deps are handled by `collect`).
+    var mcopy: bytes = seq_new()
+    append_range(&manifest, 0, len(manifest), &mut mcopy)
+    let mstr = to_str(mcopy)
+    var mtext: bytes = seq_new()
+    if read_manifest(&mstr, &mut mtext) != read_ok() {
+        complain("quarry: cannot open manifest\n")
+        return 1
+    }
+    // Resolve the entry path and its source directory (the root edge key).
+    var entry_abs: bytes = entry_path(&mtext, &manifest_dir)
+    var src_dir: bytes = dir_parent(&entry_abs)
+
+    // Verify the entry exists, reporting the resolved path if not.
+    if !arg_ok(&entry_abs) {
+        complain("quarry: resolved entry path is not a valid argument (NUL or invalid UTF-8): ")
+        report_escaped(&entry_abs)
+        complain("\n")
+        return 1
+    }
+    // The entry must be a readable file. A missing entry keeps its established
+    // diagnostic. A directory (which opens but fails to read) or any other open
+    // failure is rejected here, before the compiler is launched.
+    let entry_status = probe_entry(&entry_abs)
+    if entry_status != read_ok() {
+        if entry_status == enoent() {
+            complain("quarry: entry file not found: ")
+            report_escaped(&entry_abs)
+            complain("\n")
+        } else {
+            if entry_status == read_failed() {
+                complain("quarry: cannot read entry file: ")
+                report_escaped(&entry_abs)
+                complain(" (read failed; not a regular file)\n")
+            } else {
+                complain("quarry: cannot open entry file: ")
+                report_escaped(&entry_abs)
+                if entry_status > 0 {
+                    complain(" (open failed, errno ")
+                    report_int(entry_status)
+                    complain(")\n")
+                } else {
+                    complain(" (open failed)\n")
+                }
+            }
+        }
+        return 1
+    }
+
+    // Build the output path beside the manifest.
+    var out_abs: bytes = seq_new()
+    append_range(&manifest_dir, 0, len(manifest_dir), &mut out_abs)
+    push(out_abs, 47)
+    let outname = "quarry-out"
+    var outb = to_bytes(outname)
+    append_range(&outb, 0, len(outb), &mut out_abs)
+
+    // Build the dependency graph (transitive), collecting package-scoped edges.
+    // The root's canonical identity seeds the typed cycle stack (`[bytes]`, ADR
+    // 0041); its alias stack starts empty (the root is not reached via an alias).
+    var chain_ids: [bytes] = seq_new()
+    match canonical(&src_dir) {
+        Ok(c) => {
+            var root_id: bytes = seq_new()
+            append_range(&c, 0, len(c), &mut root_id)
+            push(chain_ids, root_id)
+        }
+        Err(e) => {
+            complain("quarry: could not resolve the entry's source directory\n")
+            return 1
+        }
+    }
+    var chain_aliases: [bytes] = seq_new()
+    // The dependency graph is an owning `[Edge]` sequence (ADR 0039), filled in
+    // place by `collect`; it replaces the former packed NUL-separated edge buffer.
+    // `completed` starts empty: no package's subtree has been walked yet.
+    var edges: [Edge] = seq_new()
+    var completed: bytes = seq_new()
+    // Native-link requirements (ADR 0043), collected transitively across the graph
+    // and de-duplicated; each is passed to the compiler as `--link <value>`.
+    var links: [bytes] = seq_new()
+    let graph = collect(&mstr, &mtext, &manifest_dir, &src_dir, &mut chain_ids, &mut chain_aliases, &mut edges, &mut completed, &mut links)
+    match graph {
+        Ok(z) => {
+        }
+        Err(code) => {
+            return code
+        }
+    }
+
+    // `graph`: read-only export of the resolved graph, after successful collection
+    // and before any compiler argv is built or a process is spawned.
+    if is_graph {
+        let doc = graph_json(&entry_abs, &src_dir, &edges)
+        // Opt in to error returns for a closed pipe (SIGPIPE) or an exceeded
+        // file-size limit (SIGXFSZ); otherwise those signals kill the process
+        // before the documented exit code and diagnostic.
+        let sig = ignore_write_signals()
+        if sig != 0 {
+            complain("quarry: could not prepare stdout for checked writes\n")
+            return 1
+        }
+        if !write_all(1, &doc) {
+            complain("quarry: could not write the dependency graph to stdout\n")
+            return 1
+        }
+        return 0
+    }
+
+    // Build argv: cave build <entry> (--dep-edge <from> <alias> <to>)... -o <out>.
+    var argv: bytes = seq_new()
+    let x0 = "cave"
+    var x0b = to_bytes(x0)
+    if !pack(&mut argv, &x0b) {
+        return pack_failed()
+    }
+    // The subcommand: `analyze` reuses the identical graph but emits no object.
+    var x1b: bytes = seq_new()
+    if is_analyze {
+        let akw = "analyze"
+        var ab = to_bytes(akw)
+        append_range(&ab, 0, len(ab), &mut x1b)
+    } else {
+        if is_check {
+            let ckw = "check"
+            var cb = to_bytes(ckw)
+            append_range(&cb, 0, len(cb), &mut x1b)
+        } else {
+            let bkw = "build"
+            var bb = to_bytes(bkw)
+            append_range(&bb, 0, len(bb), &mut x1b)
+        }
+    }
+    if !pack(&mut argv, &x1b) {
+        return pack_failed()
+    }
+    if !pack(&mut argv, &entry_abs) {
+        return pack_failed()
+    }
+    let eflag = "--dep-edge"
+    var eflagb = to_bytes(eflag)
+    // Pack each edge into argv at the `proc::spawn_wait` boundary (its argv API
+    // requires the packed form). Each `[Edge]` element is inspected by reference
+    // (`&edges[ei]`, ADR 0039) and its fields are appended in declared order.
+    let en = len(edges)
+    var ei = 0
+    while ei < en {
+        let e = &edges[ei]
+        // One complete group or nothing: every field is checked before spawn.
+        if !pack(&mut argv, &eflagb) || !pack(&mut argv, &e.from) || !pack(&mut argv, &e.alias) || !pack(&mut argv, &e.root) {
+            return pack_failed()
+        }
+        ei = ei + 1
+    }
+    if is_analyze || is_check {
+        // Analyze/check: forward `--json` (and analyze's value-flags) verbatim. No
+        // `--link` and no `-o`, so the compiler reports facts/diagnostics and writes
+        // no object — any existing `quarry-out` is left exactly as it was.
+        let fn2 = len(fwd)
+        var fi = 0
+        while fi < fn2 {
+            if !pack(&mut argv, &fwd[fi]) {
+                return pack_failed()
+            }
+            fi = fi + 1
+        }
+    } else {
+        // Native-link requirements as `--link <value>` (ADR 0043), in collection
+        // order. Each element is inspected by reference (`&links[li]`).
+        let lflag = "--link"
+        var lflagb = to_bytes(lflag)
+        let ln = len(links)
+        var li = 0
+        while li < ln {
+            // De-duplicate at the link line: skip a value already emitted, so a
+            // flag two packages both need is passed once and a shared adapter file
+            // is not linked twice (which would be a multiple-definition error).
+            var seen = false
+            var lk2 = 0
+            while lk2 < li {
+                if bytes_eq(&links[lk2], &links[li]) {
+                    seen = true
+                }
+                lk2 = lk2 + 1
+            }
+            if !seen {
+                if !pack(&mut argv, &lflagb) || !pack(&mut argv, &links[li]) {
+                    return pack_failed()
+                }
+            }
+            li = li + 1
+        }
+        let x5 = "-o"
+        var x5b = to_bytes(x5)
+        if !pack(&mut argv, &x5b) || !pack(&mut argv, &out_abs) {
+            return pack_failed()
+        }
+    }
+
+    // Invoke the compiler. `cave build -o` publishes atomically, so a failed
+    // build (including the linker) leaves any previous `quarry-out` intact.
+    // `analyze` writes no output at all.
+    let cstr = to_str(compiler)
+    let res = spawn_wait(&cstr, &argv)
+    match res {
+        Exited(code) => {
+            if code == 0 {
+                return 0
+            }
+            // `cave check`/`analyze` exit 1 for errors in the program and 2 for
+            // anything else (a usage error, an unreadable file, an internal
+            // compiler error), so only status 1 means "errors in your code".
+            // A source file that is not UTF-8 is status 1 too (E0007, ADR 0159).
+            if (is_analyze || is_check) && code != 1 {
+                complain_status("quarry: the compiler failed without reporting errors in the code; see its message above", code)
+                return code
+            }
+            if is_analyze {
+                complain("quarry: analysis reported errors\n")
+                return code
+            }
+            if is_check {
+                complain("quarry: check reported errors\n")
+                return code
+            }
+            complain("quarry: build failed (previous quarry-out, if any, is unchanged)\n")
+            return code
+        }
+        Signaled(s) => {
+            complain("quarry: compiler was killed by a signal\n")
+            return 1
+        }
+        SpawnError(er) => {
+            complain_errno("quarry: could not run the compiler", er)
+            return 1
+        }
+        WaitError(er) => {
+            complain_errno("quarry: waiting for the compiler failed", er)
+            return 1
+        }
+    }
+}

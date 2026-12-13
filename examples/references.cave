@@ -1,0 +1,33 @@
+// Shared (`&T`) and exclusive (`&mut T`) references (M2.3).
+//
+// References are checked by a conservative, lexical borrow checker: at most one
+// exclusive borrow, or any number of shared borrows, of overlapping storage at
+// a time; a borrowed place may not be mutated directly while the borrow is
+// live. Borrows of disjoint struct fields are allowed because the checker
+// proves they do not overlap.
+
+struct Vec2 {
+    x: i32,
+    y: i32,
+}
+
+// Exclusive reference: scales the pointee in place.
+fn scale(v: &mut i32, factor: i32) {
+    *v = *v * factor
+}
+
+// Shared reference: reads without copying the whole value.
+fn sum(v: &Vec2) -> i32 {
+    return v.x + v.y
+}
+
+fn main() -> i32 {
+    var p = Vec2 { x: 3, y: 4 }
+
+    // Borrow two disjoint fields exclusively at once — allowed.
+    scale(&mut p.x, 10)
+    scale(&mut p.y, 100)
+
+    print(sum(&p)) // 30 + 400 = 430
+    return 0
+}

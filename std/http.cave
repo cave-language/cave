@@ -1,0 +1,69 @@
+// Built-in `http` transport module (ADR 0044): a thin, synchronous HTTP/HTTPS
+// transport over libcurl. It is deliberately NARROW — method, URL, packed
+// headers, and a byte body in; an HTTP status and an owned byte body out — so
+// higher-level HTTP semantics (a request/response API, typed errors, headers as a
+// list) live in packages written in Cave, such as Cave Fetch, not here.
+//
+// libcurl is linked only when a program uses this module: the driver adds
+// `-lcurl` to the link line exactly when `http` is referenced (and appends the C
+// shim, std/http_shim.c). An ordinary Cave program that never uses `http` builds
+// with no libcurl present.
+//
+// `perform` runs the request and, on success, writes the status and body length
+// into `out_meta` (>= 8 bytes: [0..4) status LE i32, [4..8) body length LE i32),
+// buffering the body on the C side (bounded, 8 MiB). `take_body` then copies that
+// body into a Cave buffer sized to the reported length and frees it. The two-call
+// shape avoids pre-sizing a limit buffer and is single-threaded by contract.
+//
+//   method:       0 = GET, 1 = POST
+//   url:          the request URL
+//   hdrs:         NUL-separated "Key: Value" request-header lines (may be empty)
+//   body:         the request body (used for POST)
+//   out_meta:     >= 12 bytes: [0..4) status LE i32, [4..8) body length LE i32,
+//                 [8..12) captured header-block length LE i32 (0 if not requested)
+//   timeout_ms:   a total timeout in ms (0 = none)
+//   ca:           a CA-bundle path for TLS (empty = the system trust store)
+//   insecure:     1 = skip TLS verification (testing against a self-signed cert)
+//   want_headers: 1 = capture the final response's headers (bounded separately,
+//                 64 KiB; exceeding it is the too-large error); 0 = do not capture
+// Returns 0 on success, else a negative error: -1 transport, -2 timeout,
+// -3 too-large, -4 could-not-start. Rejected with -4 before any I/O: a URL or CA
+// path containing a 0 byte, and a header line containing CR, LF, another control
+// byte other than HTAB, or DEL (libcurl would otherwise send it verbatim; CR/LF
+// would inject extra headers). Also -4 before any I/O: a URL whose scheme is
+// not http or https or that cannot be parsed, `out_meta` shorter than 12
+// bytes, libcurl failing to start, out of memory while building the request
+// (the URL, a header line or the CA path), and a CA path libcurl refuses to
+// set, so a request is never sent without a header or with the system trust
+// store in place of `ca`. An https request whose CA file does not exist fails
+// while connecting (-1). During I/O, out of memory
+// for the response body is -4, and for captured headers -3 (too large).
+pub extern "C" fn perform(method: i32, url: &bytes, hdrs: &bytes, body: &bytes, out_meta: &mut bytes, timeout_ms: i64, ca: &bytes, insecure: i32, want_headers: i32) -> i64 = "cave_http_perform"
+
+// Copy the body buffered by the last successful `perform` into `out` (which the
+// caller sized to the reported length), freeing it. Returns the bytes copied.
+pub extern "C" fn take_body(out: &mut bytes) -> i64 = "cave_http_take_body"
+
+// Copy the captured header block of the last successful `perform` into `out`
+// (sized to the reported header-block length), freeing it. The block is packed as
+// `name\0value\0` pairs in order. Returns the bytes copied.
+pub extern "C" fn take_headers(out: &mut bytes) -> i64 = "cave_http_take_headers"
+
+// ----- URL resolution + clock: narrow capabilities for redirect policy -------
+// The redirect policy (hop count, same-origin, timeout budget) lives in a package
+// (Cave Fetch); these are the primitives `std` provides for it.
+
+// Resolve `location` (possibly relative) against the base URL `base`, writing the
+// absolute URL to `out`. Returns its length, -1 on a bad URL (including one that
+// contains a 0 byte), or -2 on overflow.
+pub extern "C" fn url_resolve(base: &bytes, location: &bytes, out: &mut bytes) -> i64 = "cave_url_resolve"
+
+// Write the origin (`scheme://host:port`, default port filled in) of `url` to
+// `out`. Returns its length, -1 on a bad URL (including one that contains a 0
+// byte), or -2 on overflow. Two URLs are
+// same-origin iff their origins are byte-equal.
+pub extern "C" fn url_origin(url: &bytes, out: &mut bytes) -> i64 = "cave_url_origin"
+
+// A monotonic clock in milliseconds, for measuring a redirect chain's elapsed
+// time against a single timeout budget.
+pub extern "C" fn now_ms() -> i64 = "cave_now_ms"

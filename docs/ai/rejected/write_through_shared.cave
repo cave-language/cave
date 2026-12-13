@@ -1,0 +1,7 @@
+// expect: E0404
+fn main() -> i32 {
+    var x = 0
+    let r = &x
+    *r = 9
+    return 0
+}

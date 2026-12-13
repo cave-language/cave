@@ -1,0 +1,21 @@
+[package]
+name = "cave-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "cave"
+path = "src/main.rs"
+
+[dependencies]
+cave-diagnostics = { path = "../cave-diagnostics" }
+cave-syntax = { path = "../cave-syntax" }
+cave-sema = { path = "../cave-sema" }
+cave-ir = { path = "../cave-ir" }
+cave-codegen-c = { path = "../cave-codegen-c" }
+
+[lints]
+workspace = true

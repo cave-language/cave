@@ -1,0 +1,17 @@
+[package]
+name = "cave-ir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+cave-diagnostics = { path = "../cave-diagnostics" }
+cave-sema = { path = "../cave-sema" }
+
+[dev-dependencies]
+cave-syntax = { path = "../cave-syntax" }
+
+[lints]
+workspace = true

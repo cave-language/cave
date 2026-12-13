@@ -1,0 +1,24 @@
+// Tagged unions (ADR 0018): variants with and without payloads, constructed as
+// `Enum::Variant(...)`, consumed with an exhaustive `match`.
+enum Shape {
+    Unit,            // no payload
+    Circle(i32),     // one payload field
+    Rect(i32, i32),  // two positional payload fields
+}
+
+fn area(s: Shape) -> i32 {
+    // Every variant must be covered exactly once; each arm binds the variant's
+    // payload fields positionally.
+    match s {
+        Unit => { return 0 }
+        Circle(r) => { return r * r * 3 }
+        Rect(w, h) => { return w * h }
+    }
+}
+
+fn main() -> i32 {
+    print(area(Shape::Circle(2))) // 12
+    print(area(Shape::Rect(3, 4))) // 12
+    print(area(Shape::Unit))       // 0
+    return 0
+}

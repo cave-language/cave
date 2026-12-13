@@ -1,0 +1,4 @@
+entry:src/main.cave
+dep:dashboard=../src
+dep:maillog=../../maillog/src
+dep:granite=../../granite/src

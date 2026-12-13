@@ -1,0 +1,341 @@
+use std::bytes_eq_str
+// A deliberately small loopback-only Granite application.
+use std::Result
+use args::count
+use args::get
+use fs::create_file
+use fs::write_file
+use fs::into_fd
+use fs::close_fd
+use fs::truncate_fd
+use fs::ignore_write_signals
+use fs::write_all
+use sqlite::Db
+use sqlite::open
+use sqlite::close
+use sqlite::exec
+use sqlite::prepare
+use sqlite::bind_text
+use sqlite::step
+use sqlite::finalize
+use sqlite::column_text
+use sqlite::ok
+use sqlite::done
+use sqlite::row
+use granite::listen
+use granite::port_of
+use granite::accept_conn
+use granite::close_conn
+use granite::conn_plain
+use granite::Route
+use granite::Request
+use granite::add_route
+use granite::read_typed_request
+use granite::request_route
+use granite::request_form
+use granite::form_required
+use granite::request_keep
+use granite::new_response
+use granite::send_response
+use granite::send_failure_response
+use granite::failure_code
+use granite::append_str
+use granite::append_decimal
+use quartz::append_html_text_element
+use quartz::append_json_string
+
+fn publish_port(path: &str, port: i32) -> bool {
+    var b: bytes = seq_new()
+    append_decimal(&mut b, port as i64)
+    push(b, 10)
+    match create_file(path) {
+        Ok(f) => {
+            var off = 0
+            var ok = true
+            while ok && off < len(b) {
+                var rest: bytes = seq_new()
+                var i = off
+                while i < len(b) {
+                    push(rest, b[i])
+                    i = i + 1
+                }
+                let n = write_file(&f, &rest)
+                if n <= 0 { ok = false } else { off = off + (n as i32) }
+            }
+            let fd = into_fd(f)
+            if !ok { let _t = truncate_fd(fd, 0) }
+            if close_fd(fd) != 0 { ok = false }
+            return ok
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn diagnostic(message: &str) {
+    var b: bytes = seq_new()
+    append_str(&mut b, message)
+    let _w = write_all(2, &b)
+}
+
+
+// Refuse databases SQLite reports as having no backing file.
+fn db_is_file_backed(db: &Db) -> bool {
+    let q = "PRAGMA database_list"
+    let main_n = "main"
+    var ok = false
+    match prepare(db, &q) {
+        Ok(st) => {
+            var going = true
+            while going {
+                if step(&st) != row() {
+                    going = false
+                } else {
+                    // Columns: seq, name, file.
+                    match column_text(&st, 1) {
+                        Ok(o) => {
+                            match o {
+                                Some(nm) => {
+                                    let nb = to_bytes(nm)
+                                    if bytes_eq_str(&nb, &main_n) {
+                                        going = false
+                                        match column_text(&st, 2) {
+                                            Ok(fo) => {
+                                                match fo {
+                                                    Some(f) => {
+                                                        ok = len(f) > 0
+                                                    }
+                                                    None => {}
+                                                }
+                                            }
+                                            Err(e) => {}
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        Err(e) => {
+                            going = false
+                        }
+                    }
+                }
+            }
+            if finalize(st) != ok() { ok = false }
+        }
+        Err(e) => {}
+    }
+    return ok
+}
+
+// A single fixed key; only the initial value is supplied by the caller.
+fn load_note(path: &str, initial: &str) -> Result<str, i32> {
+    match open(path) {
+        Err(e) => { return Result::Err(1) }
+        Ok(db) => {
+            if !db_is_file_backed(&db) {
+                let _c = close(db)
+                return Result::Err(2)
+            }
+            let schema = "CREATE TABLE IF NOT EXISTS starter_note (id INTEGER PRIMARY KEY CHECK (id = 1), body TEXT NOT NULL)"
+            if exec(&db, &schema) != ok() {
+                let _c = close(db)
+                return Result::Err(1)
+            }
+            let insert = "INSERT OR IGNORE INTO starter_note (id, body) VALUES (1, ?)"
+            match prepare(&db, &insert) {
+                Err(e) => { let _c = close(db) return Result::Err(1) }
+                Ok(st) => {
+                    var success = bind_text(&st, 1, initial) == ok()
+                    if success { success = step(&st) == done() }
+                    if finalize(st) != ok() { success = false }
+                    if !success { let _c = close(db) return Result::Err(1) }
+                }
+            }
+            let query = "SELECT body FROM starter_note WHERE id = 1"
+            match prepare(&db, &query) {
+                Err(e) => { let _c = close(db) return Result::Err(1) }
+                Ok(st) => {
+                    if step(&st) != row() {
+                        let _f = finalize(st)
+                        let _c = close(db)
+                        return Result::Err(1)
+                    }
+                    match column_text(&st, 0) {
+                        Err(e) => { let _f = finalize(st) let _c = close(db) return Result::Err(1) }
+                        Ok(value) => {
+                            match value {
+                                None => { let _f = finalize(st) let _c = close(db) return Result::Err(1) }
+                                Some(note) => {
+                                    let f = finalize(st)
+                                    let c = close(db)
+                                    if f != ok() || c != ok() { return Result::Err(1) }
+                                    return Result::Ok(note)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Update only after the complete form has been validated.
+fn save_note(path: &str, note: &str) -> bool {
+    match open(path) {
+        Err(e) => { return false }
+        Ok(db) => {
+            let sql = "UPDATE starter_note SET body = ? WHERE id = 1"
+            var success = false
+            match prepare(&db, &sql) {
+                Err(e) => {}
+                Ok(st) => {
+                    success = bind_text(&st, 1, note) == ok()
+                    if success { success = step(&st) == done() }
+                    if finalize(st) != ok() { success = false }
+                }
+            }
+            if close(db) != ok() { success = false }
+            return success
+        }
+    }
+}
+
+fn submitted_note(req: &Request, path: &str) -> Result<str, i32> {
+    match request_form(req, 1, 512) {
+        Rejected(e) => { return Result::Err(400) }
+        Parsed(form) => {
+            let key = "note"
+            match form_required(&form, &key) {
+                Err(e) => { return Result::Err(400) }
+                Ok(value) => {
+                    if !save_note(path, &value) { return Result::Err(500) }
+                    return Result::Ok(value)
+                }
+            }
+        }
+    }
+}
+
+fn main() -> i32 {
+    if count() != 4 {
+        let message = "usage: granite-starter <port-file> <database> <initial-note>\n"
+        diagnostic(&message)
+        return 2
+    }
+    var path: bytes = seq_new()
+    var dbpath: bytes = seq_new()
+    var initial: bytes = seq_new()
+    if !get(1, &mut path) || !is_utf8(path) || len(path) == 0 || !get(2, &mut dbpath) || !is_utf8(dbpath) || len(dbpath) == 0 || !get(3, &mut initial) || !is_utf8(initial) {
+        let message = "granite-starter: invalid path or note (expected UTF-8 and nonempty paths)\n"
+        diagnostic(&message)
+        return 2
+    }
+    let dbname = to_str(dbpath)
+    let initial_note = to_str(initial)
+    var note = ""
+    match load_note(&dbname, &initial_note) {
+        Err(e) => {
+            if e == 2 {
+                let message = "granite-starter: database must be backed by a named file\n"
+                diagnostic(&message)
+            } else {
+                let message = "granite-starter: could not open, initialize, or read database\n"
+                diagnostic(&message)
+            }
+            return 1
+        }
+        Ok(value) => { note = value }
+    }
+    if ignore_write_signals() != 0 { return 1 }
+    let lfd = listen(0)
+    if lfd < 0 { return 1 }
+    let portfile = to_str(path)
+    if !publish_port(&portfile, port_of(lfd)) {
+        let _c = close_conn(lfd)
+        return 1
+    }
+    var routes: [Route] = seq_new()
+    let method = "GET"
+    let target = "/"
+    add_route(&mut routes, &method, &target, 1)
+    let post = "POST"
+    add_route(&mut routes, &post, &target, 2)
+    let json_target = "/note.json"
+    add_route(&mut routes, &method, &json_target, 3)
+    var running = true
+    while running {
+        let fd = accept_conn(lfd)
+        if fd < 0 {
+            running = false
+        } else {
+            let conn = conn_plain(fd)
+            var carry: bytes = seq_new()
+            var reading = true
+            var first = true
+            while reading {
+                match read_typed_request(&conn, 5000, 5000, first, 4096, &mut carry, &routes) {
+                    Ready(req) => {
+                        var body: bytes = seq_new()
+                        var status = 404
+                        var ct = "text/html; charset=utf-8"
+                        match request_route(&req) {
+                            Matched(id) => {
+                                if id == 2 {
+                                    match submitted_note(&req, &dbname) {
+                                        Err(code) => { status = code }
+                                        Ok(value) => { note = value status = 200 }
+                                    }
+                                } else {
+                                    status = 200
+                                }
+                                if status == 200 && id == 3 {
+                                    ct = "application/json; charset=utf-8"
+                                    let prefix = "{\"note\":"
+                                    append_str(&mut body, &prefix)
+                                    append_json_string(&mut body, &note)
+                                    let end = "}\n"
+                                    append_str(&mut body, &end)
+                                } else if status == 200 {
+                                    let open = "<!doctype html><h1>"
+                                    append_str(&mut body, &open)
+                                    let tag = "span"
+                                    let _rendered = append_html_text_element(&mut body, &tag, &note)
+                                    let end = "</h1>\n<form method=\"post\" action=\"/\"><label>Note <input name=\"note\" maxlength=\"512\"></label><button>Save</button></form>\n"
+                                    append_str(&mut body, &end)
+                                } else {
+                                    let message = "Update rejected\n"
+                                    append_str(&mut body, &message)
+                                }
+                            }
+                            NoMatch => {
+                                let message = "Not found\n"
+                                append_str(&mut body, &message)
+                            }
+                        }
+                        let response = new_response(status, &ct, body)
+                        let keep = request_keep(&req)
+                        let w = send_response(&conn, 5000, &req, &response)
+                        reading = keep && w == 0
+                    }
+                    Failed(f) => {
+                        reading = false
+                        let code = failure_code(&f)
+                        if code != 0 {
+                            var body: bytes = seq_new()
+                            let message = "Request rejected\n"
+                            append_str(&mut body, &message)
+                            let ct = "text/plain; charset=utf-8"
+                            let response = new_response(code, &ct, body)
+                            let _w = send_failure_response(&conn, 5000, &f, &response)
+                        }
+                    }
+                }
+                first = false
+            }
+            let _c = close_conn(fd)
+        }
+    }
+    let _c = close_conn(lfd)
+    return 0
+}

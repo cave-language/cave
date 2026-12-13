@@ -1,0 +1,41 @@
+// The built-in `term` module (ADR 0055): narrow terminal primitives for a TUI —
+// enter/leave raw mode, query the terminal size, read a key with a timeout, and
+// write raw bytes to stdout. It is deliberately NARROW: just the platform syscalls
+// (termios, ioctl TIOCGWINSZ, poll, read, write). ALL rendering and interaction —
+// escape sequences, layout, key handling — live in the TUI package, in Cave; this
+// module is only the platform binding.
+//
+// Like `net`, `term` links no external library (libc termios/ioctl/poll), so using
+// it adds no `-l` flag. It is routed through the header-checked C shim
+// std/term_shim.c (ADR 0026). The binding is single-threaded by contract and acts
+// on the process's standard input (fd 0) and output (fd 1).
+//
+// Raw mode is saved once on `raw_enable` and restored by `raw_restore`; a program
+// MUST call `raw_restore` before exit (including on its quit path) so the terminal
+// is left usable.
+
+/// Put the terminal into raw mode (no echo, no line buffering, no signal/flow
+/// translation), saving the previous settings for `raw_restore`. Returns 0 on
+/// success or `-errno`. Acts on standard input (fd 0).
+pub extern "C" fn raw_enable() -> i32 = "cave_term_raw_enable"
+
+/// Restore the terminal settings saved by the last `raw_enable`. Idempotent and
+/// safe to call even if `raw_enable` was never called (returns 0 then). Returns 0
+/// on success or `-errno`.
+pub extern "C" fn raw_restore() -> i32 = "cave_term_raw_restore"
+
+/// The terminal size, packed as `rows * 65536 + cols` (query via ioctl
+/// `TIOCGWINSZ` on fd 1), or `-1` if the size is unavailable (e.g. not a tty).
+/// Unpack with `rows = v / 65536`, `cols = v % 65536`.
+pub extern "C" fn size() -> i64 = "cave_term_size"
+
+/// Wait up to `timeout_ms` for a key on standard input and return it: a byte value
+/// `0..255`, `-1` on timeout (no key within the budget), `-2` on end-of-input (the
+/// input closed), or `-3` on error. `timeout_ms` of 0 polls without blocking; a
+/// negative `timeout_ms` blocks until a key or end-of-input.
+pub extern "C" fn read_key(timeout_ms: i32) -> i32 = "cave_term_read_key"
+
+/// Write every byte of `buf` to standard output (looping over partial writes).
+/// Returns 0 on success or `-1` on a write error. The caller builds the full frame
+/// (escape sequences and text) in `buf` and flushes it with one call.
+pub extern "C" fn write_out(buf: &bytes) -> i32 = "cave_term_write"

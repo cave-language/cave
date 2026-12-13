@@ -1,0 +1,32 @@
+// W2: a short-lived dynamic sequence rebuilt every inner iteration. Its length
+// (1..7) varies at runtime and its contents depend on the running accumulator,
+// so the allocation cannot be scalar-replaced or precomputed — a genuine
+// reclaimed loop temporary. 2000 x 1000 iterations.
+fn main() -> i32 {
+    var acc: i32 = 0
+    var i = 0
+    while i < 2000 {
+        var j = 0
+        while j < 1000 {
+            var t: [i32] = seq_new()
+            var m = (j % 7) + 1
+            var k = 0
+            while k < m {
+                push(t, acc + k)
+                k = k + 1
+            }
+            var s = 0
+            var p = 0
+            var ln = len(t)
+            while p < ln {
+                s = s + t[p]
+                p = p + 1
+            }
+            acc = acc + s
+            j = j + 1
+        }
+        i = i + 1
+    }
+    print(acc)
+    return 0
+}

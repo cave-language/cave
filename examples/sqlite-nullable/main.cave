@@ -1,0 +1,99 @@
+// Pass a fresh database path. Each SQLite result is checked before continuing.
+use std::Result
+use std::Option
+use sqlite::Db
+use sqlite::Stmt
+
+fn insert_values(db: &Db) -> bool {
+    let sql = "INSERT INTO nullable_example(value) VALUES (?1)"
+    match sqlite::prepare(db, &sql) {
+        Err(e) => { return false }
+        Ok(st) => {
+            var good = sqlite::bind_null(&st, 1) == sqlite::ok()
+            if good { good = sqlite::step(&st) == sqlite::done() }
+            if good { good = sqlite::reset(&st) == sqlite::ok() }
+            let empty = ""
+            if good { good = sqlite::bind_text(&st, 1, &empty) == sqlite::ok() }
+            if good { good = sqlite::step(&st) == sqlite::done() }
+            if good { good = sqlite::reset(&st) == sqlite::ok() }
+            var blob: bytes = seq_new()
+            if good { good = sqlite::bind_bytes(&st, 1, &blob) == sqlite::ok() }
+            if good { good = sqlite::step(&st) == sqlite::done() }
+            if good { good = sqlite::reset(&st) == sqlite::ok() }
+            // Reset retains the empty BLOB binding; clearing it makes it NULL.
+            if good { good = sqlite::clear_bindings(&st) == sqlite::ok() }
+            if good { good = sqlite::step(&st) == sqlite::done() }
+            if sqlite::finalize(st) != sqlite::ok() { good = false }
+            return good
+        }
+    }
+}
+
+fn is_null(st: &Stmt, expected: bool) -> bool {
+    match sqlite::column_is_null(st, 0) {
+        Err(e) => { return false }
+        Ok(value) => { return value == expected }
+    }
+}
+
+fn read_values(db: &Db) -> bool {
+    let sql = "SELECT value FROM nullable_example ORDER BY rowid"
+    match sqlite::prepare(db, &sql) {
+        Err(e) => { return false }
+        Ok(st) => {
+            var good = sqlite::step(&st) == sqlite::row()
+            if good { good = is_null(&st, true) }
+            if good { print(1) }
+            if good { good = sqlite::step(&st) == sqlite::row() }
+            if good { good = is_null(&st, false) }
+            if good {
+                match sqlite::column_text(&st, 0) {
+                    Err(e) => { good = false }
+                    Ok(value) => { match value {
+                        None => { good = false }
+                        Some(text) => { good = len(text) == 0 }
+                    } }
+                }
+            }
+            if good { print(2) }
+            if good { good = sqlite::step(&st) == sqlite::row() }
+            if good { good = is_null(&st, false) }
+            if good {
+                match sqlite::column_bytes(&st, 0) {
+                    Err(e) => { good = false }
+                    Ok(value) => { match value {
+                        None => { good = false }
+                        Some(bytes) => { good = len(bytes) == 0 }
+                    } }
+                }
+            }
+            if good { print(3) }
+            if good { good = sqlite::step(&st) == sqlite::row() }
+            if good { good = is_null(&st, true) }
+            if good { print(4) }
+            if good { good = sqlite::step(&st) == sqlite::done() }
+            if sqlite::finalize(st) != sqlite::ok() { good = false }
+            return good
+        }
+    }
+}
+
+fn main() -> i32 {
+    if args::count() != 2 { return 1 }
+    var path_bytes: bytes = seq_new()
+    if !args::get(1, &mut path_bytes) { return 1 }
+    if !is_utf8(path_bytes) { return 1 }
+    let path = to_str(path_bytes)
+    match sqlite::open(&path) {
+        Err(e) => { return 1 }
+        Ok(db) => {
+            let schema = "CREATE TABLE nullable_example(value)"
+            var good = sqlite::exec(&db, &schema) == sqlite::ok()
+            if good { good = insert_values(&db) }
+            if good { good = read_values(&db) }
+            if sqlite::close(db) != sqlite::ok() { good = false }
+            if good { return 0 }
+            return 1
+        }
+    }
+}

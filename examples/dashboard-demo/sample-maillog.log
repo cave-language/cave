@@ -1,0 +1,10 @@
+Nov 27 10:00:00 mail postfix/smtpd[900]: connect from relay.example.com[203.0.113.9]
+Nov 27 10:00:01 mail postfix/qmgr[901]: A1: from=<s@example.com>, size=2048, nrcpt=1 (queue active)
+Nov 27 10:00:01 mail postfix/smtp[1001]: A1: to=<u1@example.com>, relay=mx1.example.net[198.51.100.1]:25, delay=0.42, status=sent (250 2.0.0 OK)
+Nov 27 10:00:02 mail postfix/smtp[1002]: A2: to=<u2@example.com>, relay=mx1.example.net[198.51.100.1]:25, delay=0.55, status=sent (250 2.0.0 OK: queued as 7F3A1)
+Nov 27 10:00:03 mail postfix/smtp[1003]: A3: to=<u3@example.com>, relay=mx2.example.net[198.51.100.2]:25, delay=1.10, status=deferred (connect to mx2.example.net[198.51.100.2]:25: Connection timed out)
+Nov 27 10:00:05 mail postfix/smtp[1004]: A4: to=<u4@example.com>, relay=mx2.example.net[198.51.100.2]:25, delay=2.00, status=deferred (host mx2.example.net[198.51.100.2] refused to talk to me)
+Nov 27 10:00:06 mail postfix/smtp[1005]: A5: to=<u5@example.com>, relay=mx3.example.net[198.51.100.3]:25, delay=0.31, status=sent (250 2.0.0 OK)
+Nov 27 10:00:07 mail postfix/smtp[1006]: A6: to=<u6@example.com>, relay=none, delay=0.08, status=bounced (host mx.example.org said: 550 5.1.1 <u6@example.com>: no such user)
+Nov 27 10:00:08 mail postfix/smtp[1007]: A7: to=<u7@example.com>, relay=mx1.example.net[198.51.100.1]:25, delay=1.70, status=expired (message expired after 5 days)
+Nov 27 10:00:09 mail postfix/smtp[1008]: A8: to=<u8@example.com>, relay=mx1.example.net[198.51.100.1]:25, delay=0.44, status=

@@ -1,0 +1,40 @@
+// Read-only byte slices (ADR 0037): a borrowed `(ptr, len)` view over a
+// half-open range of a `bytes` buffer. Forming a slice borrows the owner
+// shared, so the owner cannot be mutated or moved while the slice is live.
+
+// A read-only slice parameter is written `&[u8]` (distinct from the whole-buffer
+// reference `&bytes`). The borrow is call-scoped: the caller's buffer is free
+// again once this returns.
+fn slice_sum(s: &[u8]) -> i32 {
+    var i = 0
+    var acc = 0
+    while i < len(s) {
+        acc = acc + (s[i] as i32)
+        i = i + 1
+    }
+    return acc
+}
+
+// Sum a byte buffer from `start` to the end by slicing the remainder — the shape
+// `fs::write_all` uses to walk a buffer without copying.
+fn sum_from(buf: &bytes, start: i32) -> i32 {
+    return slice_sum(buf[start:len(buf)])
+}
+
+fn main() -> i32 {
+    var b: bytes = seq_new()
+    push(b, 10)
+    push(b, 20)
+    push(b, 30)
+    push(b, 40)
+
+    let mid = b[1:3] // {20, 30}
+    print(len(mid)) // 2
+    print(mid[0]) // 20
+
+    let empty = b[2:2] // valid empty slice
+    print(len(empty)) // 0
+
+    print(sum_from(&b, 2)) // 30 + 40 = 70
+    return 0
+}

@@ -1,0 +1,41 @@
+// Process execution (ADR 0030): run an external program synchronously with
+// `proc::spawn_wait`, inheriting the standard streams and waiting for the child.
+//
+// The argument vector is a caller-owned, NUL-separated packed buffer built with
+// `arg_append` (each argument, possibly empty, is validated for interior NULs
+// and terminated with a `0`). The packed list is the whole argv, INCLUDING
+// argv[0]; the executed file is the separate `path`, so argv[0] and the
+// executable may differ. Arguments reach the child verbatim — no shell, so
+// spaces and metacharacters are literal.
+//
+// This spawns `/bin/true` and prints its exit code (0 on success). It returns 0
+// regardless of the outcome so it stays environment-robust.
+
+use proc::spawn_wait
+use proc::arg_append
+use proc::ProcResult
+
+fn main() -> i32 {
+    var argv: bytes = seq_new()
+    let a0 = "true"
+    var a0b = to_bytes(a0)
+    let appended = arg_append(&mut argv, &a0b)
+
+    let path = "/bin/true"
+    let result = spawn_wait(&path, &argv)
+    match result {
+        Exited(code) => {
+            print(code)
+        }
+        Signaled(sig) => {
+            print(0 - 1)
+        }
+        SpawnError(errno) => {
+            print(0 - 2)
+        }
+        WaitError(errno) => {
+            print(0 - 3)
+        }
+    }
+    return 0
+}

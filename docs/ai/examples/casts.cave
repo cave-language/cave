@@ -1,0 +1,30 @@
+// Explicit integer conversions (ADR 0029): `expr as T` converts between the
+// integer types `u8`, `i32`, and `i64`. A value that fits carries through
+// exactly; a value outside the destination range traps (checked, never
+// truncated). Implicit conversions stay disabled — every width change is an
+// explicit `as`. This example stays in range, so it runs cleanly to exit 0.
+
+fn main() -> i32 {
+    // Widening is always representable.
+    let b: u8 = 200
+    print(b as i32) // 200
+    print(b as i64 as i32) // 200 (widen, then narrow back in range)
+
+    // In-range narrowing of a wider value.
+    let big: i64 = 1000
+    print(big as i32) // 1000
+
+    // Byte widening in arithmetic: summing bytes as `i32` avoids the `u8`
+    // wraparound that plain byte arithmetic would suffer past 255.
+    let name = "cave"
+    var buf = to_bytes(name)
+    var sum = 0
+    var i = 0
+    while i < len(buf) {
+        sum = sum + buf[i] as i32
+        i = i + 1
+    }
+    print(sum) // 99 + 97 + 118 + 101 = 415
+
+    return 0
+}

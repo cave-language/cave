@@ -1,0 +1,11 @@
+// String literals (ADR 0015): `"..."` is an owning, UTF-8-validated `str`.
+// Escapes: \n \t \r \0 \\ \" \xHH. A str is byte-indexed (s[i] is a u8).
+fn main() -> i32 {
+    var greeting: str = "Hello, Cave!\n"
+    print(len(greeting)) // 13 bytes
+    print(greeting[0])   // 72 ('H')
+    // Convert to raw bytes to inspect or process as binary.
+    var raw: bytes = to_bytes(greeting)
+    print(len(raw))      // 13
+    return 0
+}

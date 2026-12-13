@@ -1,0 +1,132 @@
+{
+  "schema_version": 1,
+  "language_version": "0.2",
+  "note": "Machine-readable index of IMPLEMENTED Cave features. Diagnostic codes are authoritative via `cave explain --json`. Anything not listed here is not implemented. Read-only byte slices are shared non-escaping checked-range views (`slice_basic_runs`, `slice_parameter_borrow_is_call_scoped`, `rejects_slice_return_type`, `slice_out_of_bounds_traps`, `rejects_mutate_owner_while_slice_live`). Structs can own sequences and move as a whole; owning field transfers, including nested and intrinsic transfers, are E0503 at the field (`owning_field_transfers_are_rejected_at_the_field`); borrowing and copyable field reads remain legal (`owning_fields_can_be_borrowed_read_and_copyable_fields_copied`, `owning_struct_moves_and_drops_runs`). Owning struct and buffer sequence elements can be pushed and borrowed (`owning_seq_push_borrow_grow_drop_runs`, `bytes_seq_push_grow_pop_drop_runs`, `nested_int_seq_runs`); an element loan prevents growth E0402 (`rejects_grow_while_element_borrowed`), and owning value reads by index are E0315 (`rejects_value_read_of_owning_element`). pop returns Option (`pop_reverse_order_and_empty_none`, `pop_owning_record_outlives_sequence`, `rejects_pop_while_element_borrowed`). Indexed replacement drops the old element and moves the new one (`seq_elem_replace_runs`); its out-of-bounds case traps (`seq_elem_replace_out_of_bounds_traps`), and replacement during a loan is E0402 (`rejects_replace_while_element_borrowed`). Fixed-array owning elements and File sequence elements are E0506 (`rejects_owning_seq_in_array`, `rejects_file_sequence_element`).",
+  "diagnostics_command": "cave explain --json",
+  "commands": ["check", "build", "run", "ir", "analyze", "explain"],
+  "features": {
+    "modules": {
+      "model": "one file = one module (ADR 0017)",
+      "visibility": "private by default; `pub` exports",
+      "import": "use module::item",
+      "qualified_reference": "module::item (no use needed)",
+      "type_identity": "includes defining module (geometry::Point != physics::Point)",
+      "package_identity": "A module's identity is its canonical package root (its directory, symlink-resolved) plus its name within the package, not the importer's alias and not the canonical source file (ADR 0034). The same package reached under two aliases or via a symlinked directory is ONE module and one nominal type (a diamond's shared leaf type is unified); two distinct packages that both expose a module named `util` stay distinct types/symbols even though both read `util::Thing`; and one source file symlinked into two distinct roots stays two modules, each resolving its own bindings. Diagnostics show the source-level alias.",
+      "source_root": "entry file's directory; `cave build --dep name=dir` binds a dependency root",
+      "scoped_dependencies": "`cave build --dep-edge <importer-src-dir> <alias> <root>` (ADR 0032) binds a dependency scoped to the importing module's source directory; resolution order built-in -> scoped edge -> global --dep -> same-dir sibling. An alias that does not resolve in the importer's scope (an undeclared dependency) is caught as E0600/E0601 (ADR 0034 retired the earlier E0605 visibility check). Quarry supplies these from a transitive manifest graph; global --dep stays for direct builds.",
+      "not_implemented": ["glob imports (use m::*)", "re-exports (pub use)", "nested inline modules", "package manager (Quarry, M8)"]
+    },
+    "types": {
+      "i32": true,
+      "i64": true,
+      "u8": true,
+      "bool": true,
+      "fixed_array": true,
+      "owning_sequence": true,
+      "bytes": "alias for [u8]; owning raw byte buffer, no UTF-8 invariant",
+      "str": "owning UTF-8-validated string; same storage as bytes; byte-indexed, not growable, bytes not assignable",
+      "string_literals": "\"...\" -> owning str; escapes \\n \\t \\r \\0 \\\\ \\\" \\xHH; validated UTF-8 at compile time; heap-materialized (static-storage path is future)",
+      "struct": true,
+      "enum": "tagged union (ADR 0018/0022); variants with/without positional payload fields; payloads may be owning/move-only (`Option<str>`, `Option<[i32]>`) — construction moves the payload in, a by-value `match` moves the active payload to the arm binder, and an unmatched enum drops only its active payload; references are not valid payloads; a directly embedded owning enum is rejected as a struct field or sequence element (E0506; `move_only_enum_in_struct_rejected`, `rejects_move_only_enum_sequence_element`); type identity includes defining module; `pub enum` exports type and all variants",
+      "shared_ref": true,
+      "exclusive_ref": true
+    },
+    "pattern_matching": {
+      "match": "statement; exhaustive over an enum's variants (every variant exactly once, no wildcard); positional payload binders scoped to the arm; a match whose arms all return satisfies the function return obligation; consumes a move-only enum subject by value and moves the active payload to the binders (ADR 0022)",
+      "construction": "Enum::Variant or Enum::Variant(args...) (always enum-qualified); an owning payload is moved into the enum",
+      "diagnostics": { "non_enum_subject": "E0700", "non_exhaustive": "E0701", "unknown_variant": "E0702", "duplicate_arm": "E0703", "wrong_arity": "E0704" },
+      "not_implemented": ["match expression", "wildcard/nested patterns"]
+    },
+    "generics": {
+      "model": "monomorphization (ADR 0019); no runtime cost, no type erasure",
+      "generic_enum": "enum Name<T, ...> { ... }; Option<T>/Result<T,E> are library enums, not built-ins",
+      "generic_fn": "fn name<T, ...>(...) -> ...; checked and lowered per concrete instantiation",
+      "applied_type": "Name<Arg, ...> in type position, nestable",
+      "explicit_type_args": "turbofish on a function call: f::<T, ...>(...)",
+      "inference": "function type args inferred from argument types (not the result/expected type); enum type args from payload args or, for payload-free variants, the expected type",
+      "diagnostics": { "ambiguous_type_arg": "E0705", "conflicting_type_arg": "E0706", "wrong_type_arg_count_or_non_generic": "E0707" },
+      "restrictions": "generic enum AND function type arguments may be owning/move-only (so `Option<str>` and `identity<str>` both work, ADR 0022/0023); no trait/where bounds",
+      "return_type_inference": "a generic function's type arguments are inferred from value arguments only; the expected/return type never drives them, so a type parameter that appears only in the return type (e.g. `fn none<T>() -> Option<T>`) is ambiguous (E0705) and needs turbofish: `none::<i32>()`",
+      "not_implemented": ["turbofish on construction", "generic structs", "bounds/where-clauses", "automatic prelude import"]
+    },
+    "stdlib": {
+      "model": "built-in modules compiled into the driver and injected when referenced; imported explicitly (no automatic prelude yet)",
+      "Option": "pub enum Option<T> { None, Some(T) } in module `std` (ADR 0020)",
+      "Result": "pub enum Result<T, E> { Ok(T), Err(E) } in module `std` (ADR 0020)",
+      "bytes_eq": "pub fn bytes_eq(a: &bytes, b: &bytes) -> bool in module `std` — compares two borrowed byte buffers by length then content (exact match, not prefix); operates over borrowed data so neither is consumed",
+      "identity": "`std::Option`/`std::Result` are ordinary generic enums with module-qualified identity; the same type passes across module boundaries",
+      "fs": "built-in `fs` module (ADR 0024/0025/0026/0027/0028): ordinary-Cave over libc via a header-checked C shim (cave_fs_*; links automatically, no --link). Descriptor ops: close_fd, dup_fd, sync_fd, truncate_fd, seek_fd (+ seek_set/seek_cur/seek_end), is_terminal; read(fd, &mut bytes)->i64 / write(fd, &bytes)->i64 over descriptors (partial transfers; EOF=0; error=-1). write_all(fd, &bytes)->bool loops over short writes to emit a whole buffer (false on error/zero-progress) — used for diagnostics to stderr (fd 2). realpath(path: &bytes, out: &mut bytes)->i64 (ADR 0033) resolves path to its canonical symlink-free absolute form into pre-sized out, returning the length (>=0) or -errno; used for package identity. Open by path: open(path: &str)->i32 (read-only; fd>=0, -1 OS error, -2 interior-NUL). Typed (ADR 0027): enum FsError { InteriorNul, Os(i32-errno) }; try_open(path)->Result<i32,FsError> and create_new(path)->Result<i32,FsError> (O_WRONLY|O_CREAT|O_EXCL, mode 0644; Err(Os(EEXIST)) if the file exists, contents intact). errno captured in the shim right after a failed open, sign-encoded in one i32 return (fd>=0, else -errno). Owning handles (ADR 0028): `File` is a built-in move-only, needs-drop type that owns one descriptor and closes it exactly once on scope exit (no retry). open_file(path)/create_file(path)->Result<File,FsError>. Normal I/O borrows the handle: read_file(&f, &mut buf)->i64 / write_file(&f, &buf)->i64 (no raw fd exposed). close(f)->i32 consumes+closes+reports; into_fd(f)->i32 is the explicit consuming ownership transfer (caller then owns the fd). There is no borrowing fd accessor (a copyable descriptor would outlive the borrow; removed in ADR 0029 — use read_file/write_file or into_fd). The primitive intrinsics (file_adopt/file_release) are gated to the fs module (E0200 elsewhere). Moving a File transfers the close; reuse after move/close is E0500; File may be a struct field but not a sequence element (E0506; `owning_fields_can_be_borrowed_read_and_copyable_fields_copied`, `rejects_file_sequence_element`). The raw descriptor APIs stay for callers who manage their own descriptors. The shim functions are weak (overridable for mocking/counting).",
+      "proc": "built-in `proc` module (ADR 0030): synchronous process execution. spawn_wait(path: &str, argv: &bytes) -> ProcResult runs the executable at `path` with a packed argv buffer, inherits stdin/stdout/stderr, and waits (posix_spawn + waitpid via a header-checked shim; execv-style, no PATH search, no shell, args verbatim). argv is a caller-owned NUL-separated packed buffer (each arg, possibly empty, followed by 0; argv[i] points in place), the whole argv INCLUDING argv[0] (so argv[0] and the executed path may differ). arg_append(buf: &mut bytes, arg: &bytes) -> bool builds it (rejects interior NUL, preserves empty args; a helper holding &mut bytes can pass a shorter reborrow &mut *buf per call, ADR 0036). enum ProcResult { Exited(i32), Signaled(i32), SpawnError(i32-errno), WaitError(i32-errno) } keeps a launch failure separate from exit code/terminating signal; the shim encodes outcome as tag*1000+payload decoded with / and %. Native-only (the interpreter traps on the foreign call).",
+      "args": "built-in `args` module (ADR 0031): command-line arguments. count() -> i32 is argc (incl. the program name); get(i: i32, out: &mut bytes) -> bool COPIES argument i's raw bytes into a caller-owned buffer (false if out of range). Arguments are raw bytes (argv need not be UTF-8); to use one as a str path, validate with is_utf8 then to_str (report, do not trap, on non-UTF-8). When a program uses args the C backend emits main(int argc, char**argv) and publishes them into globals the shim reads; native-only (the interpreter traps).",
+      "not_implemented": ["automatic prelude", "nested module paths (std::fs)", "open creation flags/modes", "foreign buffer ownership (allocator pairing)", "symbolic errno constants", "other std types/functions"]
+    },
+    "ffi": {
+      "model": "C FFI — integer (ADR 0024) + borrowed buffers (ADR 0025) + open-by-path/shims/link-names (ADR 0026)",
+      "declaration": "extern \"C\" fn name(p: ty, ...) [-> ty] [= \"symbol\"]  — no body; `pub` exports it; the declared (unqualified) name is the raw C link symbol unless an `= \"symbol\"` link-name clause overrides it (decoupling the link symbol from the Cave name, e.g. a Cave `read` binding -> shim symbol `cave_fs_read`)",
+      "abi": "only `extern \"C\"`; any other ABI is E0712",
+      "types": "parameters/returns: fixed-width integers (i32->int32_t, i64->int64_t, u8->uint8_t, omitted return->void), identity mapping, no marshalling. Parameters may also be a borrowed byte buffer: &bytes/&str -> (const uint8_t*, size_t), &mut bytes -> (uint8_t*, size_t) — one Cave ref expands to a pointer+length C pair, read off the buffer header. &mut str, non-u8 buffers, and buffer returns are rejected (E0713/E0412). Any other type is E0713",
+      "buffer_safety": "a buffer argument is an ordinary Cave borrow: &mut buf excludes any other live borrow of buf, so f(&buf, &mut buf) is E0401; the owner stays live for the call and the ref cannot escape. Empty buffer crosses as (NULL, 0). Foreign side must respect the length and not retain the pointer past return",
+      "target_guarantee": "a program with any extern \"C\" includes <sys/types.h> and statically asserts sizeof(size_t)==sizeof(ssize_t)==sizeof(off_t)==8 (LP64); a non-LP64 target fails to compile rather than miscompiling the i64<->off_t/ssize_t boundary",
+      "libc_shims": "Cave never emits its own prototype for a libc symbol: built-in modules route libc calls through a C shim (e.g. std/fs_shim.c) that includes the real headers and calls libc through its actual declaration (crucial for variadic `open`), exposing fixed-width cave_* symbols. The shim is embedded and appended to the generated C (single self-contained TU; no --link). Any extern-C program emits `#define _POSIX_C_SOURCE 200809L` as its first line. A user's own --link C is unaffected (Cave's prototype is the contract its separately-compiled C must meet).",
+      "linking": "`cave build`/`run --link <file|flag>` passes a .c/.o/.a or -l/-L flag to the C toolchain; libc is linked automatically",
+      "interpreter": "the reference interpreter has no FFI; reaching a foreign call (including a buffer call) traps with a clear message naming the symbol",
+      "diagnostics": { "unsupported_abi": "E0712", "unsupported_type": "E0713", "conflicting_buffer_borrow": "E0401", "reference_return": "E0412" },
+      "not_implemented": ["foreign ownership / allocator pairing", "open creation flags/modes", "non-u8 borrowed buffers", "bool/enum/struct marshalling", "callbacks", "varargs", "errno/Result error reporting"]
+    },
+    "error_propagation": {
+      "operator": "postfix `?` on a `std::Result` or `std::Option` (ADR 0020/0021); binds like `.field`/`[i]`",
+      "result_semantics": "evaluates the operand once; `Ok(v)` yields `v`, `Err(e)` returns `Result::Err(e)` early from the enclosing function (which must return `std::Result<_, E>` with the same error type E)",
+      "option_semantics": "evaluates the operand once; `Some(v)` yields `v`, `None` returns `Option::None` early from the enclosing function (which must return `std::Option<_>`); no error type, so the operand and return payload types may differ (`Option<i32>?` in a function returning `Option<bool>`)",
+      "cleanup": "the early return runs destructors for live owning locals exactly once (drop elaboration), on both the Err and None paths",
+      "diagnostics": { "result_not_in_result_fn": "E0708", "error_type_mismatch": "E0709", "operand_not_result_or_option": "E0710", "option_not_in_option_fn": "E0711" },
+      "not_implemented": ["automatic prelude import", "From-style error conversion"]
+    },
+    "bindings": { "let": true, "var": true, "type_annotation": true },
+    "control_flow": { "if_else": true, "while": true, "return": true, "recursion": true },
+    "operators": {
+      "arithmetic": ["+", "-", "*", "/", "%"],
+      "comparison": ["==", "!=", "<", "<=", ">", ">="],
+      "logical": ["&&", "||", "!"],
+      "unary": ["-", "!", "&", "&mut", "*"],
+      "postfix": [".field", "[index]"],
+      "cast": ["as"],
+      "cast_note": "expr as T converts between integer types u8/i32/i64 (ADR 0029); binds looser than unary, tighter than * / %; value-preserving or traps on out-of-range (incl. negative -> u8); non-integer operand/target is E0714"
+    },
+    "semantics": {
+      "integer_overflow": "wrapping_twos_complement",
+      "div_rem_by_zero": "trap_exit_134",
+      "array_index_out_of_bounds": "trap_exit_134",
+      "implicit_int_width_conversion": false,
+      "explicit_int_conversion": "as (u8/i32/i64); exact or trap_exit_134 on out-of-range narrowing (ADR 0029)",
+      "value_copy_aggregates": true,
+      "statement_termination": "automatic_newline"
+    },
+    "memory": {
+      "references": "lexical_nonescaping",
+      "borrow_checker": true,
+      "move_only_types": ["&mut T", "[T]"],
+      "needs_drop_types": ["[T]"],
+      "drop_elaboration": "scope_based_reject_conditional",
+      "relocation_effect": "may_invalidate",
+      "placement_strategies": ["native_stack", "owned_heap", "data_stack"],
+      "placement_note": "Sequence backing is placement-independent: [T] has identical semantics under heap or data-stack, chosen statically with no runtime dispatch and no source syntax. `--experimental-placement` selects the strategy: `heap` (default), `data-stack` (M4.1 adaptive cost model: data-stack for reclaimed loop temporaries, heap otherwise, based on time/RSS/alloc-call measurements), or `data-stack-all` (force eligible->data-stack, for measurement). Eligibility = non-escaping, non-&mut-borrowed, frame-local-origin. A sequence moved into a locally-matched enum and back out (`Option::Some(seq)` built and consumed in the same frame, never escaping) stays eligible via local enum round-trip recognition (ADR 0035); a sequence moved by value into a call does not. `cave analyze` reports per-site eligibility and the selection rationale."
+    },
+    "builtins": {
+      "print": "i32|i64|u8",
+      "seq_new": "() -> [T]",
+      "push": "([T], T)",
+      "len": "([T]|bytes|str) -> i32",
+      "is_utf8": "(bytes) -> bool  (non-trapping validation)",
+      "to_str": "(bytes) -> str  (moves; traps on invalid UTF-8)",
+      "to_bytes": "(str) -> bytes  (moves)"
+    }
+  },
+  "not_implemented": [
+    "for", "automatic_prelude", "error_conversion",
+    "f32", "pow_exp_log_trig", "codepoint_iteration", "unicode_normalization", "closures",
+    "traits", "bool_casts", "stdlib", "attributes",
+    "glob_imports", "re_exports", "quarry_package_manager"
+  ],
+  "examples_dir": "docs/ai/examples",
+  "rejected_examples_dir": "docs/ai/rejected"
+}

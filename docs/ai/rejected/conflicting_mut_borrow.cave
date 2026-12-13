@@ -1,0 +1,7 @@
+// expect: E0401
+fn two(a: &mut i32, b: &mut i32) {}
+fn main() -> i32 {
+    var x = 0
+    two(&mut x, &mut x)
+    return 0
+}

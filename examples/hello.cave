@@ -1,0 +1,12 @@
+// The smallest useful Cave program: sum 0..10 and print the result.
+// Build and run with:  cave run examples/hello.cave
+fn main() -> i32 {
+    var i = 0
+    var sum = 0
+    while i < 10 {
+        sum += i
+        i += 1
+    }
+    print(sum) // prints 45
+    return 0
+}

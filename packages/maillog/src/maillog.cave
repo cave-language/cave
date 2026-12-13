@@ -1,0 +1,341 @@
+// Cave Mail-Log Analyzer — a read-only Postfix delivery-event counter.
+//
+// Slice 1 (hardened): given a log file path, read it in chunks and count
+// delivery EVENTS by status — `sent`, `deferred`, `bounced` — plus records whose
+// delivery-status field is present but unreadable (`malformed`), plus lines too
+// long to buffer (`oversized`). Counts are events, not messages: a delivery
+// deferred twice and then sent is two `deferred` and one `sent`.
+//
+// Classification is per record, and a record is one line. The delivery status is
+// recognized ONLY as the record's own status field, anchored on the Postfix
+// field separator `, status=` and (for a tracked status) the following ` (`
+// that begins the reason text — `..., status=sent (250 ...)`. So a `status=`
+// token inside an unrelated message or inside a delivery's free-text reason is
+// NOT miscounted; only the real field is. By field value:
+//   * `sent` / `deferred` / `bounced` followed by ` (` -> that event is counted.
+//   * no letter after `, status=` (e.g. a line truncated at the field)
+//     -> counted as `malformed` (the field is broken).
+//   * a tracked word not followed by ` (`, or an untracked word (e.g. `expired`)
+//     -> ignored (not a well-formed tracked delivery field).
+//   * no `, status=` field -> unrelated, ignored. Empty lines -> ignored.
+//
+// Line buffering: a line that spans read-chunk boundaries is held in a `carry`
+// buffer, which is bounded by `max_line()` bytes. A line longer than that is
+// reported once as `oversized`, skipped to the next newline, and counting then
+// resumes — so a single pathological line cannot grow memory without bound. A
+// final line with no trailing newline is still classified.
+//
+// Transport filter (opt-in): by default every transport is counted. When a
+// transport name is supplied (e.g. `smtp`), a record counts only if its Postfix
+// program field `postfix/<transport>[` names exactly that transport — the token
+// after the first `postfix/` in the line, so a transport name appearing in a
+// free-text reason does not match. The filter selects transport EVENTS; it does
+// not change the status rules above.
+//
+// This slice is read-only and offline: it never writes, and it touches neither
+// mail delivery nor queue state.
+
+use std::Option
+use std::append_byte_slice
+use fs::open_file
+use fs::read
+use fs::into_fd
+use fs::close_fd
+
+/// Running tallies of delivery events (and unreadable/oversized records). The
+/// fields are event counts, not message counts.
+pub struct Counts {
+    sent: i64,
+    deferred: i64,
+    bounced: i64,
+    malformed: i64,
+    oversized: i64,
+}
+
+/// A fresh zeroed tally.
+pub fn empty_counts() -> Counts {
+    return Counts { sent: 0, deferred: 0, bounced: 0, malformed: 0, oversized: 0 }
+}
+
+/// The maximum length, in bytes, of one line the carry buffer will hold. A line
+/// longer than this is counted `oversized` and skipped. Postfix log lines are a
+/// few hundred bytes; 64 KiB is far above any real record while bounding memory.
+pub fn max_line() -> i32 {
+    return 65536
+}
+
+// The classification of one record.
+enum Cat {
+    Unrelated,
+    Sent,
+    Deferred,
+    Bounced,
+    Malformed,
+}
+
+// Empty a buffer in place (no `clear` builtin yet; `pop` yields an Option<u8>).
+fn clear(b: &mut bytes) {
+    while len(b) > 0 {
+        let _discard = pop(b)
+    }
+}
+
+// Whether `line[i..i+9)` is the ASCII bytes ", status=" (the Postfix delivery
+// field separator and name). Caller ensures `i + 9 <= hi`.
+fn anchor_at(line: &bytes, i: i32) -> bool {
+    return line[i] == 44 && line[i + 1] == 32 && line[i + 2] == 115 && line[i + 3] == 116 && line[i + 4] == 97 && line[i + 5] == 116 && line[i + 6] == 117 && line[i + 7] == 115 && line[i + 8] == 61
+}
+
+// Whether `line[lo..hi)` equals the bytes of `w`.
+fn word_is(line: &bytes, lo: i32, hi: i32, w: &bytes) -> bool {
+    if hi - lo != len(w) {
+        return false
+    }
+    var k = 0
+    while k < len(w) {
+        if line[lo + k] != w[k] {
+            return false
+        }
+        k = k + 1
+    }
+    return true
+}
+
+// Whether `line[wend]` and `line[wend+1]` are ` (` — the space-paren that begins
+// the reason text of a real Postfix delivery status field.
+fn reason_follows(line: &bytes, wend: i32, hi: i32) -> bool {
+    return wend + 1 < hi && line[wend] == 32 && line[wend + 1] == 40
+}
+
+// Whether `line[i..i+8)` is the ASCII bytes "postfix/". Caller ensures i+8 <= hi.
+fn is_postfix_at(line: &bytes, i: i32) -> bool {
+    return line[i] == 112 && line[i + 1] == 111 && line[i + 2] == 115 && line[i + 3] == 116 && line[i + 4] == 102 && line[i + 5] == 105 && line[i + 6] == 120 && line[i + 7] == 47
+}
+
+// Whether the record's Postfix program field names exactly the transport `want`.
+// The program appears in the prefix as `<host> postfix/<transport>[<pid>]:`; the
+// transport is the token after the FIRST `postfix/` in the line (the prefix
+// precedes any free text, so a `postfix/...` mentioned in a reason cannot match),
+// read up to the first of `[`, `/`, `:`, or space. Returns false when the line
+// has no `postfix/` program field or its transport does not equal `want`.
+fn transport_matches(line: &bytes, lo: i32, hi: i32, want: &bytes) -> bool {
+    var i = lo
+    var p = 0 - 1
+    while i + 8 <= hi {
+        if is_postfix_at(line, i) {
+            p = i + 8
+            i = hi
+        } else {
+            i = i + 1
+        }
+    }
+    if p < 0 {
+        return false
+    }
+    var e = p
+    var stopped = false
+    while e < hi && !stopped {
+        let ch = line[e]
+        if ch == 91 || ch == 47 || ch == 58 || ch == 32 {
+            stopped = true
+        } else {
+            e = e + 1
+        }
+    }
+    return word_is(line, p, e, want)
+}
+
+// Classify one record `line[lo..hi)`. When `want` is non-empty, it is an opt-in
+// transport filter: a record counts only if its program field names exactly that
+// transport (see `transport_matches`); otherwise every transport is considered.
+fn classify(line: &bytes, lo: i32, hi: i32, want: &bytes) -> Cat {
+    // Opt-in transport filter: restrict to the selected program's records.
+    if len(want) > 0 {
+        if !transport_matches(line, lo, hi, want) {
+            return Cat::Unrelated
+        }
+    }
+    // Find the first ", status=" delivery field.
+    var i = lo
+    var vstart = 0 - 1
+    while i + 9 <= hi {
+        if anchor_at(line, i) {
+            vstart = i + 9
+            i = hi
+        } else {
+            i = i + 1
+        }
+    }
+    if vstart < 0 {
+        return Cat::Unrelated
+    }
+    // Read the run of lowercase ASCII letters that form the status value.
+    var j = vstart
+    while j < hi && line[j] >= 97 && line[j] <= 122 {
+        j = j + 1
+    }
+    if j == vstart {
+        // Nothing letter-shaped after `, status=`: the field is broken.
+        return Cat::Malformed
+    }
+    // A tracked status counts only in the full field shape `status=WORD (`.
+    let w_sent = "sent"
+    var b_sent = to_bytes(w_sent)
+    if word_is(line, vstart, j, &b_sent) {
+        if reason_follows(line, j, hi) {
+            return Cat::Sent
+        }
+        return Cat::Unrelated
+    }
+    let w_deferred = "deferred"
+    var b_deferred = to_bytes(w_deferred)
+    if word_is(line, vstart, j, &b_deferred) {
+        if reason_follows(line, j, hi) {
+            return Cat::Deferred
+        }
+        return Cat::Unrelated
+    }
+    let w_bounced = "bounced"
+    var b_bounced = to_bytes(w_bounced)
+    if word_is(line, vstart, j, &b_bounced) {
+        if reason_follows(line, j, hi) {
+            return Cat::Bounced
+        }
+        return Cat::Unrelated
+    }
+    // A known-shape but untracked status (e.g. `expired`): ignored.
+    return Cat::Unrelated
+}
+
+// Add one classified record to the tallies.
+fn tally(c: &mut Counts, cat: Cat) {
+    match cat {
+        Sent => {
+            c.sent = c.sent + 1
+        }
+        Deferred => {
+            c.deferred = c.deferred + 1
+        }
+        Bounced => {
+            c.bounced = c.bounced + 1
+        }
+        Malformed => {
+            c.malformed = c.malformed + 1
+        }
+        Unrelated => {}
+    }
+}
+
+// Feed one read chunk `chunk[0..n)` into the running state. `carry` holds the
+// bytes of a line that began in an earlier chunk and has not yet reached a
+// newline (bounded by `max_line()`); `skipping` is true while discarding the
+// tail of a line already counted `oversized`.
+fn feed(c: &mut Counts, carry: &mut bytes, skipping: bool, chunk: &bytes, n: i32, want: &bytes) -> bool {
+    let cap = max_line()
+    var sk = skipping
+    var start = 0
+    var i = 0
+    while i < n {
+        if chunk[i] == 10 {
+            if sk {
+                // The oversized line ends here; it was already counted once.
+                sk = false
+            } else {
+                let seglen = i - start
+                if len(carry) + seglen > cap {
+                    // The completed line is too long to classify: count once.
+                    c.oversized = c.oversized + 1
+                    clear(&mut *carry)
+                } else {
+                    if len(carry) == 0 {
+                        tally(&mut *c, classify(chunk, start, i, want))
+                    } else {
+                        append_byte_slice(&mut *carry, chunk[start:i])
+                        tally(&mut *c, classify(&*carry, 0, len(carry), want))
+                        clear(&mut *carry)
+                    }
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    // Whatever follows the last newline is an unfinished line.
+    if start < n {
+        if sk {
+            // Still discarding an oversized line's tail: drop it.
+        } else {
+            let seglen = n - start
+            if len(carry) + seglen > cap {
+                // This in-progress line just crossed the bound: count once and
+                // skip the rest until the next newline.
+                c.oversized = c.oversized + 1
+                clear(&mut *carry)
+                sk = true
+            } else {
+                append_byte_slice(&mut *carry, chunk[start:n])
+            }
+        }
+    }
+    return sk
+}
+
+// After the last read, classify any final line that had no trailing newline.
+// An unterminated oversized line was already counted while `skipping` was set.
+fn finish(c: &mut Counts, carry: &bytes, skipping: bool, want: &bytes) {
+    if !skipping {
+        if len(carry) > 0 {
+            tally(&mut *c, classify(carry, 0, len(carry), want))
+        }
+    }
+}
+
+/// Count from a borrowed descriptor without closing it. `chunk_size` must be at
+/// least 1. Returns 0 at EOF or -2 on a read error. Counts accumulate into `c`,
+/// including records processed (and the pending final fragment) on read error.
+/// The read buffer is `chunk_size` bytes; only the carry is bounded by max_line.
+pub fn count_fd(fd: i32, chunk_size: i32, transport: &bytes, c: &mut Counts) -> i32 {
+    var chunk: bytes = seq_new()
+    var z = 0
+    while z < chunk_size {
+        push(chunk, 0)
+        z = z + 1
+    }
+    var carry: bytes = seq_new()
+    var skipping = false
+    var rc = 0
+    var done = false
+    while !done {
+        let n = read(fd, &mut chunk)
+        if n < 0 {
+            rc = 0 - 2
+            done = true
+        } else {
+            if n == 0 {
+                done = true
+            } else {
+                skipping = feed(&mut *c, &mut carry, skipping, &chunk, n as i32, transport)
+            }
+        }
+    }
+    finish(&mut *c, &carry, skipping, transport)
+    return rc
+}
+
+/// Count delivery events in `path`, accumulating into `c` with the same filter
+/// and partial-count behavior as count_fd. Returns 0 on success, -1 on open
+/// failure, or -2 on read error. `chunk_size` must be at least 1.
+pub fn count_path(path: &str, chunk_size: i32, transport: &bytes, c: &mut Counts) -> i32 {
+    let opened = open_file(path)
+    match opened {
+        Ok(f) => {
+            let fd = into_fd(f)
+            let rc = count_fd(fd, chunk_size, transport, &mut *c)
+            let _closed = close_fd(fd)
+            return rc
+        }
+        Err(e) => {
+            return 0 - 1
+        }
+    }
+}

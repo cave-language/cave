@@ -1,0 +1,223 @@
+use std::bytes_eq_str
+use std::Option
+use std::parse_nonnegative_i64
+// `echo` — a tiny loopback HTTP app that echoes request bodies, the first consumer
+// of Granite's bounded fixed-length POST bodies (ADR 0054). It exists so the body-
+// reading path has a consumer without making the read-only dashboard accept bodies.
+//
+//   echo serve <portfile> [timeout_ms] [max_body] [max_reqs] [idle_ms]
+//       Listen on 127.0.0.1 (an OS-assigned ephemeral port written to <portfile>)
+//       and serve until killed. A request with a single valid `Content-Length`
+//       within <max_body> is read and its body echoed back verbatim (200,
+//       application/octet-stream). A bodyless GET echoes an empty body. Oversized
+//       bodies get 413, invalid/ambiguous framing or chunked bodies get 400, a
+//       timed-out header/body gets 408, and a truncated body closes the connection
+//       without a response. Keep-alive is bounded by <max_reqs> (default 1) and
+//       <idle_ms> (default 5000); <timeout_ms> (default 5000) bounds the whole
+//       header read and the whole body read and the whole response write; <max_body>
+//       defaults to 65536.
+//
+// Exit status: 0 on success, 2 on a usage error.
+
+use args::count
+use args::get
+use fs::create_file
+use fs::write_file
+use granite::listen
+use granite::port_of
+use granite::accept_conn
+use granite::close_conn
+use granite::close_conn_graceful
+use granite::read_request_body
+use granite::respond
+use granite::append_str
+use granite::append_decimal
+use granite::Conn
+use granite::conn_plain
+use granite::conn_fd
+
+// Parse a non-negative decimal, or `dflt` if empty/non-digit/too long.
+fn parse_uint(b: &bytes, dflt: i64) -> i64 {
+    if len(b) > 18 {
+        return dflt
+    }
+    match parse_nonnegative_i64(b) {
+        Some(value) => { return value }
+        None => { return dflt }
+    }
+}
+
+// Write the decimal of `port` to a fresh file, so a client can learn the
+// OS-assigned port the server bound.
+fn write_port_file(path: &str, port: i32) {
+    var b: bytes = seq_new()
+    append_decimal(&mut b, port as i64)
+    let opened = create_file(path)
+    match opened {
+        Ok(f) => {
+            let _w = write_file(&f, &b)
+        }
+        Err(e) => {}
+    }
+}
+
+// Echo the request body back verbatim (empty for a bodyless request).
+fn send_echo(conn: &Conn, timeout_ms: i32, body: &bytes, keep: bool) -> i32 {
+    let reason = "OK"
+    let ct = "application/octet-stream"
+    return respond(conn, timeout_ms, 200, &reason, &ct, body, keep)
+}
+
+// Send a short plain-text response; errors always close.
+fn send_plain(conn: &Conn, timeout_ms: i32, status: i32, reason: &str, text: &str) -> i32 {
+    var body: bytes = seq_new()
+    append_str(&mut body, text)
+    push(body, 10)
+    let ct = "text/plain"
+    return respond(conn, timeout_ms, status, reason, &ct, &body, false)
+}
+
+// Map a non-2xx read status to its response.
+fn send_error(conn: &Conn, timeout_ms: i32, st: i32) -> i32 {
+    if st == 413 {
+        let r = "Payload Too Large"
+        let t = "body too large"
+        return send_plain(conn, timeout_ms, 413, &r, &t)
+    }
+    if st == 431 {
+        let r = "Request Header Fields Too Large"
+        let t = "header too large"
+        return send_plain(conn, timeout_ms, 431, &r, &t)
+    }
+    if st == 408 {
+        let r = "Request Timeout"
+        let t = "request timeout"
+        return send_plain(conn, timeout_ms, 408, &r, &t)
+    }
+    let r = "Bad Request"
+    let t = "bad request"
+    return send_plain(conn, timeout_ms, 400, &r, &t)
+}
+
+// Serve one connection with bounded keep-alive. Reads up to `max_reqs` requests,
+// each with a body of at most `max_body` bytes. A clean, keepable request under the
+// budget keeps the socket open; an error, a must-close request (205/207), or
+// reaching `max_reqs` closes it. A truncated body (status 0) closes with no reply.
+fn serve_conn(conn: &Conn, timeout_ms: i32, idle_ms: i32, max_body: i32, max_reqs: i32) {
+    var carry: bytes = seq_new()
+    var served = 0
+    var open_c = true
+    while open_c {
+        var method: bytes = seq_new()
+        var target: bytes = seq_new()
+        var body: bytes = seq_new()
+        let first = served == 0
+        let st = read_request_body(conn, timeout_ms, idle_ms, first, max_body, &mut carry, &mut method, &mut target, &mut body)
+        if st == 0 {
+            open_c = false
+        } else {
+            served = served + 1
+            var keep = false
+            if st == 200 || st == 205 || st == 206 || st == 207 {
+                keep = (st == 200 || st == 206) && served < max_reqs
+                let _r = send_echo(conn, timeout_ms, &body, keep)
+            } else {
+                let _e = send_error(conn, timeout_ms, st)
+            }
+            if !keep {
+                open_c = false
+            }
+        }
+    }
+    let _c = close_conn_graceful(conn_fd(conn), 1000)   // ADR 0157
+}
+
+fn accept_loop(lfd: i32, timeout_ms: i32, idle_ms: i32, max_body: i32, max_reqs: i32) -> i32 {
+    var running = true
+    while running {
+        let fd = accept_conn(lfd)
+        if fd < 0 {
+            running = false
+        } else {
+            let conn = conn_plain(fd)
+            serve_conn(&conn, timeout_ms, idle_ms, max_body, max_reqs)
+        }
+    }
+    let _cl = close_conn(lfd)
+    return 0
+}
+
+fn run_server(portfile: &str, timeout_ms: i32, max_body: i32, max_reqs: i32, idle_ms: i32) -> i32 {
+    let lfd = listen(0)
+    if lfd < 0 {
+        return 1
+    }
+    let port = port_of(lfd)
+    write_port_file(portfile, port)
+    return accept_loop(lfd, timeout_ms, idle_ms, max_body, max_reqs)
+}
+
+
+fn main() -> i32 {
+    let argc = count()
+    if argc < 3 {
+        return 2
+    }
+    var vb: bytes = seq_new()
+    let gv = get(1, &mut vb)
+    if !gv {
+        return 2
+    }
+    let serve = "serve"
+    if !bytes_eq_str(&vb, &serve) {
+        return 2
+    }
+    var pfb: bytes = seq_new()
+    let g2 = get(2, &mut pfb)
+    if !g2 || !is_utf8(pfb) {
+        return 2
+    }
+    let pf = to_str(pfb)
+    var timeout_ms = 5000
+    if argc >= 4 {
+        var tb: bytes = seq_new()
+        let gt = get(3, &mut tb)
+        if gt {
+            timeout_ms = parse_uint(&tb, 5000) as i32
+        }
+    }
+    if timeout_ms < 1 {
+        timeout_ms = 1
+    }
+    var max_body = 65536
+    if argc >= 5 {
+        var mbb: bytes = seq_new()
+        let gm = get(4, &mut mbb)
+        if gm {
+            max_body = parse_uint(&mbb, 65536) as i32
+        }
+    }
+    if max_body < 0 {
+        max_body = 0
+    }
+    var max_reqs = 1
+    if argc >= 6 {
+        var mrb: bytes = seq_new()
+        let gr = get(5, &mut mrb)
+        if gr {
+            max_reqs = parse_uint(&mrb, 1) as i32
+        }
+    }
+    if max_reqs < 1 {
+        max_reqs = 1
+    }
+    var idle_ms = 5000
+    if argc >= 7 {
+        var ib: bytes = seq_new()
+        let gi = get(6, &mut ib)
+        if gi {
+            idle_ms = parse_uint(&ib, 5000) as i32
+        }
+    }
+    return run_server(&pf, timeout_ms, max_body, max_reqs, idle_ms)
+}

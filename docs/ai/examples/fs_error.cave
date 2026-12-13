@@ -1,0 +1,60 @@
+// Typed filesystem errors over the C FFI (ADR 0027). `fs::try_open` returns
+// `Result<i32, FsError>`: `Ok(fd)` with a descriptor to close with `close_fd`,
+// or `Err(InteriorNul)` / `Err(Os(errno))`. The shim captures `errno` right
+// after a failed `open` and carries it back in the same call.
+//
+// This example performs only read-only / error-path operations on stable paths
+// (no file creation), so it is idempotent and part of the sanitizer sweep under
+// both placements. The create → write → reopen → read round trip (which needs a
+// fresh writable path) is covered by the end-to-end tests.
+
+use fs::try_open
+use fs::read
+use fs::close_fd
+use fs::FsError
+use std::Result
+
+// Print a buffer's end-of-file read count (0) and return the close result.
+fn read_and_close(fd: i32) -> i32 {
+    let z = "    "
+    var buf = to_bytes(z)
+    print(read(fd, &mut buf)) // /dev/null is at EOF -> 0
+    return close_fd(fd)
+}
+
+fn main() -> i32 {
+    // A missing path yields a typed OS error carrying `errno` (ENOENT).
+    let missing = "/nonexistent/cave/path"
+    let r1 = try_open(&missing)
+    match r1 {
+        Ok(fd) => { return 1 } // not expected
+        Err(e) => {
+            match e {
+                InteriorNul => { return 1 } // not expected
+                Os(code) => { print(0 - code) } // -errno, a negative marker
+            }
+        }
+    }
+
+    // An interior NUL is rejected in Cave, before any syscall.
+    let bad = "a\0b"
+    let r2 = try_open(&bad)
+    match r2 {
+        Ok(fd) => { return 1 } // not expected
+        Err(e) => {
+            match e {
+                InteriorNul => { print(-100) }
+                Os(code) => { return 1 } // not expected
+            }
+        }
+    }
+
+    // A real read-only open of /dev/null (always present on Linux) succeeds;
+    // the descriptor is the caller's to close.
+    let devnull = "/dev/null"
+    let r3 = try_open(&devnull)
+    match r3 {
+        Ok(fd) => { return read_and_close(fd) }
+        Err(e) => { return 1 }
+    }
+}

@@ -1,0 +1,79 @@
+// The built-in `digest` module (ADR 0099): SHA-256 and HMAC-SHA-256 from
+// OpenSSL libcrypto, through the header-checked shim std/digest_shim.c
+// (ADR 0026). It implements no hash itself (CLAUDE.md §8). Using it links
+// `-lcrypto`. Uses include storing a session id as `sha256(id)` and signing a
+// value with `hmac_sha256(key, value)` (ADR 0098).
+//
+// To compare a computed MAC with one received from a client, use
+// `crypto::equal`, never `std::bytes_eq`.
+
+use std::Result
+
+/// Why a `digest` operation failed. `Failed`: OpenSSL reported an error, such
+/// as an allocation failure. No partial digest is ever returned.
+pub enum DigestError {
+    Failed,
+}
+
+// --- shim bindings (private) ------------------------------------------------
+extern "C" fn cave_digest_sha256(data: &bytes, out: &mut bytes) -> i32
+extern "C" fn cave_digest_hmac_sha256(key: &bytes, data: &bytes, out: &mut bytes) -> i32
+
+fn zeroed(n: i32) -> bytes {
+    var out: bytes = seq_new()
+    var i = 0
+    while i < n {
+        push(out, 0 as u8)
+        i = i + 1
+    }
+    return out
+}
+
+/// The SHA-256 digest of `data`: 32 bytes. Allocates one 32-byte buffer.
+pub fn sha256(data: &bytes) -> Result<bytes, DigestError> {
+    var out = zeroed(32)
+    if cave_digest_sha256(data, &mut out) != 0 {
+        return Result::Err(DigestError::Failed)
+    }
+    return Result::Ok(out)
+}
+
+/// The HMAC-SHA-256 (RFC 2104) of `data` under `key`: 32 bytes. Any key length
+/// is accepted, including empty; use at least 32 random bytes
+/// (`crypto::random_bytes(32)`) for a signing key. Allocates one 32-byte buffer.
+pub fn hmac_sha256(key: &bytes, data: &bytes) -> Result<bytes, DigestError> {
+    var out = zeroed(32)
+    if cave_digest_hmac_sha256(key, data, &mut out) != 0 {
+        return Result::Err(DigestError::Failed)
+    }
+    return Result::Ok(out)
+}
+
+/// `data` as lowercase hexadecimal text: two characters per byte. Allocates
+/// one buffer of `2 * len(data)` bytes.
+pub fn to_hex(data: &bytes) -> str {
+    var out: bytes = seq_new()
+    var i = 0
+    while i < len(data) {
+        let b = data[i] as i32
+        push(out, hex_digit(b / 16))
+        push(out, hex_digit(b % 16))
+        i = i + 1
+    }
+    match std::try_to_str(out) {
+        Ok(s) => {
+            return s
+        }
+        Err(_) => {
+            // Unreachable: hex digits are ASCII, hence valid UTF-8.
+            return ""
+        }
+    }
+}
+
+fn hex_digit(v: i32) -> u8 {
+    if v < 10 {
+        return (48 + v) as u8
+    }
+    return (87 + v) as u8
+}

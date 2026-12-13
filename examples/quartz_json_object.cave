@@ -1,0 +1,33 @@
+// A standalone JSON object assembled from Quartz tokens and trusted punctuation.
+use quartz::append_json_string
+use quartz::append_json_member_name
+use quartz::append_json_i64
+use quartz::append_json_bool
+use quartz::append_json_null
+use fs::write_all
+
+fn main() -> i32 {
+    var out: bytes = seq_new()
+    push(out, 123 as u8) // {
+    let name = "name\n"
+    append_json_member_name(&mut out, &name)
+    let value = "café ☃\n\x00\"\\"
+    append_json_string(&mut out, &value)
+    push(out, 44 as u8) // ,
+    let count = "count"
+    append_json_member_name(&mut out, &count)
+    append_json_i64(&mut out, 0 - 42)
+    push(out, 44 as u8)
+    let active = "active"
+    append_json_member_name(&mut out, &active)
+    append_json_bool(&mut out, true)
+    push(out, 44 as u8)
+    let missing = "missing"
+    append_json_member_name(&mut out, &missing)
+    append_json_null(&mut out)
+    push(out, 125 as u8) // }
+    if !write_all(1, &out) {
+        return 1
+    }
+    return 0
+}

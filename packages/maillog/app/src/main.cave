@@ -1,0 +1,256 @@
+// `maillog` CLI — count Postfix delivery events in a log file.
+//
+//   maillog <logfile> [chunk_size_bytes] [--transport <name>]
+//   maillog --stdin [chunk_size_bytes] [--transport <name>]
+//   maillog --aggregate [--chunk-size N] [--transport name] -- FILE FILE [FILE ...]
+//
+// Reads the file in chunks (default 65536 bytes; a smaller value is useful for
+// exercising the across-reads line reassembly) and prints five counts, one per
+// line, in this order: sent, deferred, bounced, malformed, oversized.
+//
+// `--transport <name>` (e.g. `--transport smtp`) is an opt-in filter: only
+// records whose Postfix program field names exactly that transport are counted.
+// By default every transport is counted. In legacy forms the flag may appear
+// anywhere; the first
+// non-flag argument is the path, the second is the chunk size.
+//
+// Exit status: 0 on success, 1 if the file cannot be read, 2 on a usage error.
+
+use args::count
+use args::get
+use maillog::empty_counts
+use maillog::count_path
+use maillog::count_fd
+
+// Parse a non-negative decimal from `b`, or return `dflt` if it is empty, has a
+// non-digit, or is too long (bounded to avoid overflow).
+fn parse_uint(b: &bytes, dflt: i32) -> i32 {
+    let n = len(b)
+    if n == 0 || n > 9 {
+        return dflt
+    }
+    var v = 0
+    var i = 0
+    while i < n {
+        let ch = b[i]
+        if ch < 48 || ch > 57 {
+            return dflt
+        }
+        v = v * 10 + ((ch - 48) as i32)
+        i = i + 1
+    }
+    return v
+}
+
+// Whether byte buffers `a` and `b` are equal.
+fn bytes_eq(a: &bytes, b: &bytes) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    var k = 0
+    while k < len(a) {
+        if a[k] != b[k] {
+            return false
+        }
+        k = k + 1
+    }
+    return true
+}
+
+// Append every byte of `src` onto `dst` (used to keep a positional argument's
+// bytes without moving the loop-local buffer, so each argument drops uniformly).
+fn copy_into(src: &bytes, dst: &mut bytes) {
+    var k = 0
+    while k < len(src) {
+        push(dst, src[k])
+        k = k + 1
+    }
+}
+
+// Strict aggregate chunk size; zero means invalid. Bound before multiplication.
+fn aggregate_chunk(b: &bytes) -> i32 {
+    if len(b) == 0 { return 0 }
+    var value = 0
+    var i = 0
+    while i < len(b) {
+        let ch = b[i]
+        if ch < 48 || ch > 57 { return 0 }
+        let digit = (ch - 48) as i32
+        if value > 6553 || (value == 6553 && digit > 6) { return 0 }
+        value = value * 10 + digit
+        i = i + 1
+    }
+    return value
+}
+
+fn aggregate(argc: i32) -> i32 {
+    let end_name = "--"
+    var end = to_bytes(end_name)
+    let chunk_flag_name = "--chunk-size"
+    var chunk_flag = to_bytes(chunk_flag_name)
+    let transport_flag_name = "--transport"
+    var transport_flag = to_bytes(transport_flag_name)
+    var transport: bytes = seq_new()
+    var chunk = 65536
+    var chunk_set = false
+    var transport_set = false
+    var i = 2
+    var terminated = false
+    while i < argc && !terminated {
+        var arg: bytes = seq_new()
+        if !get(i, &mut arg) { return 2 }
+        if bytes_eq(&arg, &end) {
+            terminated = true
+            i = i + 1
+        } else {
+            let is_chunk = bytes_eq(&arg, &chunk_flag)
+            let is_transport = bytes_eq(&arg, &transport_flag)
+            if !is_chunk && !is_transport { return 2 }
+            if (is_chunk && chunk_set) || (is_transport && transport_set) { return 2 }
+            i = i + 1
+            if i >= argc { return 2 }
+            var value: bytes = seq_new()
+            if !get(i, &mut value) || len(value) == 0 { return 2 }
+            if is_chunk {
+                chunk = aggregate_chunk(&value)
+                if chunk == 0 { return 2 }
+                chunk_set = true
+            } else {
+                copy_into(&value, &mut transport)
+                transport_set = true
+            }
+            i = i + 1
+        }
+    }
+    if !terminated || argc - i < 2 { return 2 }
+    let first = i
+    while i < argc {
+        var path: bytes = seq_new()
+        if !get(i, &mut path) || !is_utf8(path) { return 2 }
+        i = i + 1
+    }
+    var total = empty_counts()
+    i = first
+    while i < argc {
+        var pathb: bytes = seq_new()
+        if !get(i, &mut pathb) { return 2 }
+        let path = to_str(pathb)
+        var c = empty_counts()
+        if count_path(&path, chunk, &transport, &mut c) < 0 { return 1 }
+        let max: i64 = 9223372036854775807
+        if c.sent > max - total.sent || c.deferred > max - total.deferred || c.bounced > max - total.bounced || c.malformed > max - total.malformed || c.oversized > max - total.oversized { return 1 }
+        total.sent = total.sent + c.sent
+        total.deferred = total.deferred + c.deferred
+        total.bounced = total.bounced + c.bounced
+        total.malformed = total.malformed + c.malformed
+        total.oversized = total.oversized + c.oversized
+        i = i + 1
+    }
+    print(total.sent)
+    print(total.deferred)
+    print(total.bounced)
+    print(total.malformed)
+    print(total.oversized)
+    return 0
+}
+
+fn main() -> i32 {
+    let argc = count()
+    if argc < 2 {
+        return 2
+    }
+    if argc >= 3 {
+        var first: bytes = seq_new()
+        var second: bytes = seq_new()
+        if !get(1, &mut first) || !get(2, &mut second) { return 2 }
+        let aggregate_flag_name = "--aggregate"
+        var aggregate_flag = to_bytes(aggregate_flag_name)
+        let end_flag_name = "--"
+        var end_flag = to_bytes(end_flag_name)
+        let chunk_flag_name = "--chunk-size"
+        var chunk_flag = to_bytes(chunk_flag_name)
+        let transport_flag_name = "--transport"
+        var transport_flag = to_bytes(transport_flag_name)
+        if bytes_eq(&first, &aggregate_flag) && (bytes_eq(&second, &end_flag) || bytes_eq(&second, &chunk_flag) || bytes_eq(&second, &transport_flag)) {
+            return aggregate(argc)
+        }
+    }
+    let flagname = "--transport"
+    var flagb = to_bytes(flagname)
+    let stdinname = "--stdin"
+    var stdinb = to_bytes(stdinname)
+
+    var pathb: bytes = seq_new()
+    var path_set = false
+    var csb: bytes = seq_new()
+    var cs_set = false
+    var transport: bytes = seq_new()
+    var transport_set = false
+
+    var i = 1
+    while i < argc {
+        var a: bytes = seq_new()
+        let got = get(i, &mut a)
+        if !got {
+            return 2
+        }
+        if bytes_eq(&a, &flagb) {
+            i = i + 1
+            if i >= argc {
+                return 2
+            }
+            if !transport_set {
+                let gotv = get(i, &mut transport)
+                if !gotv {
+                    return 2
+                }
+                transport_set = true
+            }
+        } else {
+            if !path_set {
+                copy_into(&a, &mut pathb)
+                path_set = true
+            } else {
+                if !cs_set {
+                    copy_into(&a, &mut csb)
+                    cs_set = true
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    if !path_set {
+        return 2
+    }
+    if !is_utf8(pathb) {
+        return 2
+    }
+    let stdin_mode = bytes_eq(&pathb, &stdinb)
+    let path = to_str(pathb)
+
+    var chunk_size = 65536
+    if cs_set {
+        chunk_size = parse_uint(&csb, 65536)
+    }
+    if chunk_size < 1 {
+        chunk_size = 1
+    }
+
+    var c = empty_counts()
+    var rc = 0
+    if stdin_mode {
+        rc = count_fd(0, chunk_size, &transport, &mut c)
+    } else {
+        rc = count_path(&path, chunk_size, &transport, &mut c)
+    }
+    if rc < 0 {
+        return 1
+    }
+    print(c.sent)
+    print(c.deferred)
+    print(c.bounced)
+    print(c.malformed)
+    print(c.oversized)
+    return 0
+}

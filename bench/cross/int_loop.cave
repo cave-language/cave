@@ -1,0 +1,13 @@
+// W1: tight integer loop. A serial multiplicative recurrence
+// (acc = acc*1000003 + i + 7) — each step depends on the previous, so it cannot
+// be vectorized or closed-form-eliminated. 32-bit wrapping (Cave i32 semantics).
+fn main() -> i32 {
+    var acc: i32 = 1
+    var i: i32 = 0
+    while i < 120000000 {
+        acc = acc * 1000003 + i + 7
+        i = i + 1
+    }
+    print(acc)
+    return 0
+}

@@ -1,0 +1,9 @@
+Linux runtime dependency inventory
+
+The staged native executables use the host ELF loader and C runtime; their exact
+shared-library dependencies are determined by the build host and can be inspected
+with ldd bin/maillog bin/dashboard bin/counts-tui. Dashboard uses SQLite and
+OpenSSL; counts-tui uses libcurl and its transitive libraries. Libraries are not
+bundled. run.sh requires bash, ldd, openssl (with req -addext), mktemp, cat,
+sleep, rm and loopback networking. It creates a temporary database, certificate,
+private key and port file. assets/sample-maillog.log is the required input fixture.

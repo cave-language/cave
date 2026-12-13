@@ -1,0 +1,66 @@
+// Run with no arguments for the bounded query, or any argument to demonstrate
+// a missing parameter. The database exists only for this process.
+use std::Result
+use args::count
+use sqlite::Db
+
+fn query(db: &Db, missing: bool) -> i32 {
+    let sql = "SELECT id FROM items WHERE category = :category ORDER BY id LIMIT :limit"
+    match sqlite::prepare(db, &sql) {
+        Err(e) => { return 1 }
+        Ok(st) => {
+            let category_name = ":category"
+            let category = "tea' OR 1=1 --"
+            let limit_name = ":limit"
+            let absent_name = ":missing"
+            var good = false
+            var missing_parameter = false
+            match sqlite::bind_named_text(&st, &category_name, &category) {
+                Ok(code) => { good = code == sqlite::ok() }
+                Err(e) => {}
+            }
+            if good {
+                if missing {
+                    // Unknown names return SQLITE_RANGE (25); do not step the query.
+                    match sqlite::bind_named_int(&st, &absent_name, 2) {
+                        Ok(code) => { missing_parameter = code == 25 good = false }
+                        Err(e) => { good = false }
+                    }
+                } else {
+                    match sqlite::bind_named_int(&st, &limit_name, 2) {
+                        Ok(code) => { good = code == sqlite::ok() }
+                        Err(e) => { good = false }
+                    }
+                }
+            }
+            if good {
+                var rc = sqlite::step(&st)
+                while rc == sqlite::row() {
+                    print(sqlite::column_int(&st, 0))
+                    rc = sqlite::step(&st)
+                }
+                if rc != sqlite::done() { good = false }
+            }
+            if sqlite::finalize(st) != sqlite::ok() { good = false missing_parameter = false }
+            if good { return 0 }
+            if missing_parameter { return 2 }
+            return 1
+        }
+    }
+}
+
+fn main() -> i32 {
+    let path = ":memory:"
+    match sqlite::open(&path) {
+        Err(e) => { return 1 }
+        Ok(db) => {
+            let schema = "CREATE TABLE items(id INTEGER, category TEXT); INSERT INTO items VALUES (1, 'tea'' OR 1=1 --'), (2, 'other'), (3, 'tea'' OR 1=1 --'), (4, 'tea'' OR 1=1 --')"
+            var result = 1
+            if sqlite::exec(&db, &schema) == sqlite::ok() {
+                result = query(&db, count() > 1)
+            }
+            if sqlite::close(db) != sqlite::ok() { result = 1 }
+            return result
+        }
+    }
+}

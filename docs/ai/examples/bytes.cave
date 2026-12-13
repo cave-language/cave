@@ -1,0 +1,19 @@
+// Raw binary buffers (ADR 0015): `bytes` is an alias for the owning sequence
+// `[u8]`, so it reuses all the sequence machinery and placement strategies.
+// `u8` is an unsigned 8-bit integer with wrapping arithmetic; no implicit
+// conversion to/from i32/i64. Bytes carry no UTF-8 obligation.
+fn main() -> i32 {
+    var buf: bytes = seq_new()
+    push(buf, 72)  // 'H'
+    push(buf, 105) // 'i'
+    var i = 0
+    var sum: u8 = 0
+    while i < len(buf) {
+        sum = sum + buf[i]
+        i = i + 1
+    }
+    print(buf[0])  // 72
+    print(sum)     // 177
+    print(len(buf)) // 2
+    return 0
+}

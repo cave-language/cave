@@ -1,0 +1,12 @@
+// A module (ADR 0017): one file is one module named `geometry`. Only `pub`
+// declarations are visible to other modules.
+pub struct Point { x: i32, y: i32 }
+
+pub fn mag2(p: Point) -> i32 {
+    return p.x * p.x + p.y * p.y
+}
+
+// Private to this module; other modules cannot name it.
+fn helper() -> i32 {
+    return 0
+}

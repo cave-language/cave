@@ -1,0 +1,32 @@
+// Open-by-path over the C FFI (ADR 0026). `fs::open` validates the path in
+// ordinary Cave (rejecting an interior NUL), NUL-terminates a fresh owned
+// buffer, borrows it for the call, and routes through a header-checked C shim.
+// The returned descriptor is closed with `close_fd`.
+//
+// This example opens `/dev/null` read-only (always present on Linux, the
+// supported target), reads it (immediate end-of-file -> 0 bytes), and closes
+// it — so it is deterministic and part of the sanitizer sweep, under both
+// placements, with no `--link` (the fs shim is embedded and libc auto-links).
+
+use fs::open
+use fs::read
+use fs::close_fd
+
+fn main() -> i32 {
+    let path = "/dev/null"
+    let fd = open(&path)
+    if fd < 0 {
+        return 1
+    }
+
+    // Read into an owned buffer borrowed exclusively for the call; /dev/null is
+    // at end-of-file immediately, so this transfers 0 bytes.
+    let z = "    "
+    var buf = to_bytes(z)
+    let n = read(fd, &mut buf)
+    if n < 0 {
+        return 1
+    }
+
+    return close_fd(fd)
+}

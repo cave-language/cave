@@ -1,0 +1,65 @@
+// Nested owning-buffer elements (ADR 0041): a sequence may hold owning buffers —
+// `[bytes]`, `[str]`, or a nested sequence like `[[i32]]`. `push` moves each
+// inner buffer in; growing the outer sequence preserves every inner buffer;
+// `pop` moves one out so it outlives the outer sequence; and dropping the outer
+// sequence frees every inner buffer still inside it. An owning element is
+// inspected by reference (`&s[i]`), never read out by value.
+
+use std::Option
+
+fn mkbuf(n: u8) -> bytes {
+    var b: bytes = seq_new()
+    var i: u8 = 0
+    while i < n {
+        push(b, 7)
+        i = i + 1
+    }
+    return b // escapes this frame, so its backing is heap (placement can't prove
+            // the inner buffer's lifetime once it is pushed into another sequence)
+}
+
+// `len` is a builtin that takes a place, so an owning element is inspected
+// through a small helper that borrows it (`&bufs[j]`), not by reading it out.
+fn blen(b: &bytes) -> i32 {
+    return len(b)
+}
+
+// Build `count` buffers, then pop the last one out. The outer sequence is dropped
+// when this function returns (its remaining buffers freed), but the popped buffer
+// owns its storage independently, so it is returned intact.
+fn last_buffer(count: i32) -> Option<bytes> {
+    var bufs: [bytes] = seq_new()
+    var i = 0
+    while i < count {
+        push(bufs, mkbuf((i + 1) as u8)) // buffer i has length i+1, moved in
+        i = i + 1
+    }
+    return pop(bufs)
+}
+
+fn main() -> i32 {
+    var bufs: [bytes] = seq_new()
+    var i = 0
+    while i < 6 { // grows past the initial capacity, forcing a reallocation
+        push(bufs, mkbuf((i + 1) as u8))
+        i = i + 1
+    }
+
+    var total = 0
+    var j = 0
+    while j < len(bufs) {
+        total = total + blen(&bufs[j]) // borrow inner buffer j to read its length
+        j = j + 1
+    }
+    print(len(bufs)) // 6
+    print(total)     // 1 + 2 + 3 + 4 + 5 + 6 = 21
+
+    // Pop the last buffer and use it after the outer sequence is gone.
+    var sz = 0
+    match last_buffer(6) {
+        Some(b) => { sz = len(b) } // 6
+        None => { sz = 0 - 1 }
+    }
+    print(sz) // 6
+    return 0  // `bufs` drops here: every inner buffer still inside it is freed
+}

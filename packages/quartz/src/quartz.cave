@@ -1,0 +1,1573 @@
+// Quartz — a small structural JSON reader written in Cave (ADR 0058). It records
+// top-level nonnegative integers, numbers as `f64` (ADR 0202), strictly decoded
+// top-level strings (ADR 0203), boolean/null literals, and each top-level
+// member's kind, array and object included (`kind`, ADR 0207). `parse` checks every
+// string strictly (ADR 0206) but decodes only top-level ones; see the README for
+// the reader's limits.
+
+use std::Result
+use std::Option
+use std::append_i64_decimal
+use std::append_f64
+use std::parse_f64
+use std::index_order
+use std::sort_order_by_bytes
+use std::clone_bytes
+
+/// A parsed JSON document: the top-level object's member keys (in order) and, in
+/// parallel, each member's value as a nonnegative integer — or `-1` when the member
+/// is present but not a usable nonnegative integer (a string, object, array, bool,
+/// null, negative, fractional, or exponent number). Build it with `parse`; query it
+/// with `get_u63`, `lookup_u63`, `lookup_f64`, `lookup_str` and `get_literal`. The parallel
+/// sequences are populated together. `floats` holds each member's number as
+/// an `f64` (ADR 0202): NaN for a member that is not a number, and `inf` for
+/// a number too large to be finite. `strings` holds each string member's
+/// strictly decoded value (ADR 0203), empty otherwise; `string_errors` the
+/// offset where strict decoding failed, or -1.
+pub struct Doc {
+    names: [bytes],
+    values: [i64],
+    literals: [i32],
+    floats: [f64],
+    strings: [bytes],
+    string_errors: [i32],
+}
+
+/// The JSON kind of a top-level member (ADR 0207), so one lookup can route a
+/// value to `lookup_f64`, `lookup_str` or `get_literal`, or reject an array
+/// or object.
+///   `Missing` — no top-level member has the name;
+///   `Null`, `Bool(b)` — `null`, `true`/`false`;
+///   `Number` — any number, including one too large to be finite (read it
+///              with `lookup_f64`, which gives `TooLarge` for that);
+///   `String`, `Array`, `Object` — the other JSON kinds.
+pub enum Kind {
+    Missing,
+    Null,
+    Bool(bool),
+    Number,
+    String,
+    Array,
+    Object,
+}
+
+/// Result of looking up a top-level boolean or null literal.
+pub enum Literal {
+    True,
+    False,
+    Null,
+    Missing,
+    Other,
+}
+
+/// Result of looking up a top-level stored nonnegative integer.
+///   `Value`   — the member is present with this exact nonnegative integer;
+///   `Missing` — no top-level member has the name;
+///   `Other`   — the member is present with any other kind of value.
+pub enum U63Lookup {
+    Value(i64),
+    Missing,
+    Other,
+}
+
+/// Result of looking up a top-level member as a JSON number (ADR 0202).
+///   `Value`    — the member is a number; this is the nearest `f64` (any
+///                sign, fraction or exponent: `-2.5`, `1e-3`, `7`);
+///   `Missing`  — no top-level member has the name;
+///   `Other`    — the member is present with a non-number value;
+///   `TooLarge` — the member is a number too large to be a finite `f64`
+///                (`1e400`). A tiny one (`1e-400`) is `Value(0.0)`.
+pub enum F64Lookup {
+    Value(f64),
+    Missing,
+    Other,
+    TooLarge,
+}
+
+/// Result of looking up a top-level member as a JSON string (ADR 0203).
+///   `Value`   — the member is a string; this is a copy of its decoded text
+///               (escapes and surrogate pairs decoded, valid UTF-8);
+///   `Missing` — no top-level member has the name;
+///   `Other`   — the member is present with a non-string value;
+///   `Invalid` — not produced for a `Doc` from `parse`, which rejects an
+///               invalid string as `Syntax` (ADR 0206); kept so existing
+///               matches compile.
+pub enum StrLookup {
+    Value(str),
+    Missing,
+    Other,
+    Invalid(i32),
+}
+
+/// Why a document did not parse. Each variant carries the BYTE OFFSET in the source
+/// where the problem was detected.
+///   `NotObject`  — the top-level value is not an object;
+///   `Syntax`     — malformed JSON (bad token, missing `:`/`,`, unterminated string,
+///                  invalid number, or unexpected end), or a string anywhere that
+///                  is not strict RFC 8259 (ADR 0206), at the offending byte;
+///   `Overflow`   — no longer produced (ADR 0205: an integer of more than 18
+///                  digits parses, and `lookup_u63` reports it as `Other`); kept
+///                  so existing matches compile;
+///   `Duplicate`  — a top-level key appears more than once;
+///   `Trailing`   — non-whitespace follows the top-level value;
+///   `TooDeep`    — nesting exceeds `max_depth()` (the offset is the container that
+///                  would have exceeded it);
+///   `EscapedKey` — a top-level member name contains `\` and is not a strict
+///                  RFC 8259 string (a bad escape, an unpaired surrogate, a raw
+///                  control byte or invalid UTF-8 anywhere in it). A strict name
+///                  is decoded, and the decoded name is the key (ADR 0204). A
+///                  name without `\` is taken as its raw bytes.
+pub enum ParseError {
+    NotObject(i32),
+    Syntax(i32),
+    Overflow(i32),
+    Duplicate(i32),
+    Trailing(i32),
+    TooDeep(i32),
+    EscapedKey(i32),
+}
+
+/// The maximum nesting depth of containers Quartz will parse, counting the top-level
+/// object as depth 1 (so a flat `{...}` is depth 1, `{"x":[...]}` is depth 2). A
+/// document nested deeper is rejected with `TooDeep` BEFORE the parser recurses, so a
+/// small input packed with nested arrays or objects cannot exhaust the stack.
+pub fn max_depth() -> i32 {
+    return 64
+}
+
+/// The byte offset carried by a `ParseError` (for diagnostics/tests). Takes the
+/// error by value (the variants carry only an `i32`, so it is cheap to pass).
+pub fn error_offset(e: ParseError) -> i32 {
+    match e {
+        NotObject(o) => {
+            return o
+        }
+        Syntax(o) => {
+            return o
+        }
+        Overflow(o) => {
+            return o
+        }
+        Duplicate(o) => {
+            return o
+        }
+        Trailing(o) => {
+            return o
+        }
+        TooDeep(o) => {
+            return o
+        }
+        EscapedKey(o) => {
+            return o
+        }
+    }
+}
+
+/// A stable small code for a `ParseError`'s kind (for diagnostics/tests): `1`
+/// NotObject, `2` Syntax, `3` Overflow, `4` Duplicate, `5` Trailing, `6` TooDeep,
+/// `7` EscapedKey.
+pub fn error_kind(e: ParseError) -> i32 {
+    match e {
+        NotObject(o) => {
+            return 1
+        }
+        Syntax(o) => {
+            return 2
+        }
+        Overflow(o) => {
+            return 3
+        }
+        Duplicate(o) => {
+            return 4
+        }
+        Trailing(o) => {
+            return 5
+        }
+        TooDeep(o) => {
+            return 6
+        }
+        EscapedKey(o) => {
+            return 7
+        }
+    }
+}
+
+fn is_ws(b: u8) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn skip_ws(src: &bytes, i: i32) -> i32 {
+    var j = i
+    let n = len(src)
+    while j < n && is_ws(src[j]) {
+        j = j + 1
+    }
+    return j
+}
+
+fn bytes_eq(a: &bytes, b: &bytes) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    var i = 0
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn bytes_eq_str(b: &bytes, s: &str) -> bool {
+    if len(b) != len(s) {
+        return false
+    }
+    var i = 0
+    while i < len(b) {
+        if b[i] != s[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// The byte offset of the first top-level key, in document order, that repeats
+// an earlier key, or -1 if none does. A stable sort of the names puts equal
+// names next to each other in document order, so every name but the first of
+// each run is a repeat, and the smallest such index is the repeat a
+// left-to-right scan meets first. O(n log n) comparisons, where a check of
+// each key against all earlier keys was O(n^2): 100,000 members took over a
+// minute (review X).
+fn first_duplicate(names: &[bytes], offsets: &[i32]) -> i32 {
+    var order = index_order(len(names))
+    sort_order_by_bytes(&mut order, names, false)
+    var best = 0 - 1
+    var k = 1
+    while k < len(order) {
+        if bytes_eq(&names[order[k]], &names[order[k - 1]]) {
+            if best < 0 || order[k] < best {
+                best = order[k]
+            }
+        }
+        k = k + 1
+    }
+    if best < 0 {
+        return 0 - 1
+    }
+    return offsets[best]
+}
+
+// Scan a string starting at `i` (where `src[i]` is the opening `"`), checking it
+// is a strict RFC 8259 string (ADR 0206) without decoding it. Returns the
+// position just past the closing `"`. An unterminated string is a `Syntax` error
+// at the opening quote when nothing before the end is wrong; any other failure (a bad escape, an unpaired surrogate, a
+// raw control byte, invalid UTF-8) is a `Syntax` error at the offending byte.
+fn scan_string(src: &bytes, i: i32) -> Result<i32, ParseError> {
+    var none: bytes = seq_new()
+    match json_string_core(src, i, 0, &mut none, false) {
+        Ok(e) => {
+            return Result::Ok(e)
+        }
+        Err(er) => {
+            match er {
+                Unterminated(o) => {
+                    return Result::Err(ParseError::Syntax(i))
+                }
+                Start(o) => {
+                    return Result::Err(ParseError::Syntax(i))
+                }
+                Limit(o) => {
+                    return Result::Err(ParseError::Syntax(o))
+                }
+                Escape(o) => {
+                    return Result::Err(ParseError::Syntax(o))
+                }
+                Hex(o) => {
+                    return Result::Err(ParseError::Syntax(o))
+                }
+                Surrogate(o) => {
+                    return Result::Err(ParseError::Syntax(o))
+                }
+                Control(o) => {
+                    return Result::Err(ParseError::Syntax(o))
+                }
+                Utf8(o) => {
+                    return Result::Err(ParseError::Syntax(o))
+                }
+            }
+        }
+    }
+}
+
+// Find the end of a string starting at `i` without checking its contents: a `\`
+// escapes the next byte. Used for a top-level name, whose contents are checked
+// afterwards so that a name with a `\` can report `EscapedKey` (ADR 0204). An
+// unterminated string is a `Syntax` error at the opening quote.
+fn scan_string_raw(src: &bytes, i: i32) -> Result<i32, ParseError> {
+    let n = len(src)
+    var j = i + 1
+    while j < n {
+        let c = src[j]
+        if c == 34 {
+            return Result::Ok(j + 1)
+        }
+        if c == 92 {
+            j = j + 2
+        } else {
+            j = j + 1
+        }
+    }
+    return Result::Err(ParseError::Syntax(i))
+}
+
+// Scan a JSON number starting at `i`, validating its grammar
+// (`-? int frac? exp?`). Returns the position just past it, or a `Syntax` error.
+fn scan_number(src: &bytes, i: i32) -> Result<i32, ParseError> {
+    let n = len(src)
+    var j = i
+    if j < n && src[j] == 45 {
+        j = j + 1
+    }
+    if j >= n || src[j] < 48 || src[j] > 57 {
+        return Result::Err(ParseError::Syntax(i))
+    }
+    if src[j] == 48 {
+        j = j + 1
+    } else {
+        while j < n && src[j] >= 48 && src[j] <= 57 {
+            j = j + 1
+        }
+    }
+    if j < n && src[j] == 46 {
+        j = j + 1
+        if j >= n || src[j] < 48 || src[j] > 57 {
+            return Result::Err(ParseError::Syntax(i))
+        }
+        while j < n && src[j] >= 48 && src[j] <= 57 {
+            j = j + 1
+        }
+    }
+    if j < n && (src[j] == 101 || src[j] == 69) {
+        j = j + 1
+        if j < n && (src[j] == 43 || src[j] == 45) {
+            j = j + 1
+        }
+        if j >= n || src[j] < 48 || src[j] > 57 {
+            return Result::Err(ParseError::Syntax(i))
+        }
+        while j < n && src[j] >= 48 && src[j] <= 57 {
+            j = j + 1
+        }
+    }
+    return Result::Ok(j)
+}
+
+// Interpret the number `src[start..end)` (already syntax-validated) as a nonnegative
+// integer value: the value if it is a nonnegative integer within range; `-1` if it
+// is negative, fractional, or has an exponent (not a usable counter); `-2` if it is
+// a nonnegative integer of more than 18 digits (`parse` records it as -1, so
+// `lookup_u63` reports it as `Other`; ADR 0205).
+fn number_value(src: &bytes, start: i32, end: i32) -> i64 {
+    if start < end && src[start] == 45 {
+        return 0 - 1
+    }
+    var k = start
+    while k < end {
+        let c = src[k]
+        if c == 46 || c == 101 || c == 69 {
+            return 0 - 1
+        }
+        k = k + 1
+    }
+    // A nonnegative integer with no sign/dot/exponent: its digit count is end-start.
+    // 19+ digits can exceed i64, so mark them; <= 18 digits accumulate without overflow.
+    if (end - start) > 18 {
+        return 0 - 2
+    }
+    var v: i64 = 0
+    var p = start
+    while p < end {
+        v = v * 10 + ((src[p] - 48) as i64)
+        p = p + 1
+    }
+    return v
+}
+
+// Match the literal `word` at `i` (e.g. `true`/`false`/`null`). Returns the position
+// just past it, or a `Syntax` error.
+fn scan_literal(src: &bytes, i: i32, word: &str) -> Result<i32, ParseError> {
+    let n = len(src)
+    let m = len(word)
+    if i + m > n {
+        return Result::Err(ParseError::Syntax(i))
+    }
+    var k = 0
+    while k < m {
+        if src[i + k] != word[k] {
+            return Result::Err(ParseError::Syntax(i))
+        }
+        k = k + 1
+    }
+    return Result::Ok(i + m)
+}
+
+// Skip (validate) any JSON value starting at `i`, at nesting `depth` (the number of
+// containers already open). Returns the position just past the value. Entering a
+// container deeper than `max_depth()` is rejected with `TooDeep` before recursing.
+fn skip_value(src: &bytes, i: i32, depth: i32) -> Result<i32, ParseError> {
+    let j = skip_ws(src, i)
+    let n = len(src)
+    if j >= n {
+        return Result::Err(ParseError::Syntax(j))
+    }
+    let c = src[j]
+    if c == 123 {
+        let nd = depth + 1
+        if nd > max_depth() {
+            return Result::Err(ParseError::TooDeep(j))
+        }
+        return skip_object(src, j, nd)
+    }
+    if c == 91 {
+        let nd = depth + 1
+        if nd > max_depth() {
+            return Result::Err(ParseError::TooDeep(j))
+        }
+        return skip_array(src, j, nd)
+    }
+    if c == 34 {
+        return scan_string(src, j)
+    }
+    if c == 116 {
+        let w = "true"
+        return scan_literal(src, j, &w)
+    }
+    if c == 102 {
+        let w = "false"
+        return scan_literal(src, j, &w)
+    }
+    if c == 110 {
+        let w = "null"
+        return scan_literal(src, j, &w)
+    }
+    if c == 45 || (c >= 48 && c <= 57) {
+        return scan_number(src, j)
+    }
+    return Result::Err(ParseError::Syntax(j))
+}
+
+// Skip (validate) an object starting at `i` (where `src[i]` is `{`), at nesting
+// `depth` (this object counts, so its member values are parsed at the same `depth`).
+fn skip_object(src: &bytes, i: i32, depth: i32) -> Result<i32, ParseError> {
+    let n = len(src)
+    var j = skip_ws(src, i + 1)
+    if j < n && src[j] == 125 {
+        return Result::Ok(j + 1)
+    }
+    var running = true
+    while running {
+        if j >= n || src[j] != 34 {
+            return Result::Err(ParseError::Syntax(j))
+        }
+        match scan_string(src, j) {
+            Ok(e) => {
+                j = e
+            }
+            Err(er) => {
+                return Result::Err(er)
+            }
+        }
+        j = skip_ws(src, j)
+        if j >= n || src[j] != 58 {
+            return Result::Err(ParseError::Syntax(j))
+        }
+        match skip_value(src, j + 1, depth) {
+            Ok(e) => {
+                j = e
+            }
+            Err(er) => {
+                return Result::Err(er)
+            }
+        }
+        j = skip_ws(src, j)
+        if j < n && src[j] == 44 {
+            j = skip_ws(src, j + 1)
+        } else {
+            if j < n && src[j] == 125 {
+                return Result::Ok(j + 1)
+            }
+            return Result::Err(ParseError::Syntax(j))
+        }
+    }
+    return Result::Err(ParseError::Syntax(j))
+}
+
+// Skip (validate) an array starting at `i` (where `src[i]` is `[`), at nesting
+// `depth` (this array counts, so its elements are parsed at the same `depth`).
+fn skip_array(src: &bytes, i: i32, depth: i32) -> Result<i32, ParseError> {
+    let n = len(src)
+    var j = skip_ws(src, i + 1)
+    if j < n && src[j] == 93 {
+        return Result::Ok(j + 1)
+    }
+    var running = true
+    while running {
+        match skip_value(src, j, depth) {
+            Ok(e) => {
+                j = e
+            }
+            Err(er) => {
+                return Result::Err(er)
+            }
+        }
+        j = skip_ws(src, j)
+        if j < n && src[j] == 44 {
+            j = j + 1
+        } else {
+            if j < n && src[j] == 93 {
+                return Result::Ok(j + 1)
+            }
+            return Result::Err(ParseError::Syntax(j))
+        }
+    }
+    return Result::Err(ParseError::Syntax(j))
+}
+
+// Parse the TOP-LEVEL object starting at `i` (where `src[i]` is `{`), recording each
+// member's key (with its offset), its nonnegative-integer value (or `-1` sentinel),
+// its literal classification, its `f64`, and for a string member its strictly
+// decoded text or decoding error offset. Returns
+// the position just past the object. Each key is recorded where a duplicate would
+// be detected, before its value is parsed; `parse` then reports the first repeated
+// key ahead of any later error, exactly as a check at that point would. The whole
+// object is parsed before that check, so a repeat early in a large document no
+// longer stops the parse there (review Y).
+fn parse_top_object(src: &bytes, i: i32, names: &mut [bytes], offsets: &mut [i32], values: &mut [i64], literals: &mut [i32], floats: &mut [f64], strings: &mut [bytes], string_errors: &mut [i32]) -> Result<i32, ParseError> {
+    let n = len(src)
+    var j = skip_ws(src, i + 1)
+    if j < n && src[j] == 125 {
+        return Result::Ok(j + 1)
+    }
+    var running = true
+    while running {
+        if j >= n || src[j] != 34 {
+            return Result::Err(ParseError::Syntax(j))
+        }
+        let keystart = j
+        var keyend = 0
+        match scan_string_raw(src, j) {
+            Ok(e) => {
+                keyend = e
+            }
+            Err(er) => {
+                return Result::Err(er)
+            }
+        }
+        var key: bytes = seq_new()
+        var has_escape = false
+        var p = keystart + 1
+        while p < keyend - 1 {
+            if src[p] == 92 {
+                has_escape = true
+            }
+            push(key, src[p])
+            p = p + 1
+        }
+        // A name with a `\` escape is decoded strictly (ADR 0204), so an escaped
+        // spelling such as "\u0073ent" is the name `sent` and duplicate detection
+        // compares decoded names. A name that does not decode strictly (a bad
+        // escape, an unpaired surrogate) is rejected as `EscapedKey`.
+        if has_escape {
+            var decoded: bytes = seq_new()
+            match decode_json_string_into(src, keystart, len(src), &mut decoded) {
+                Ok(end) => {
+                    key = decoded
+                }
+                Err(er) => {
+                    return Result::Err(ParseError::EscapedKey(keystart))
+                }
+            }
+        } else {
+            // A name with no `\` is its raw bytes, which must still be a
+            // strict string: no raw control byte, valid UTF-8 (ADR 0206).
+            match scan_string(src, keystart) {
+                Ok(e) => {}
+                Err(er) => {
+                    return Result::Err(er)
+                }
+            }
+        }
+        push(names, key)
+        push(offsets, keystart)
+        j = skip_ws(src, keyend)
+        if j >= n || src[j] != 58 {
+            return Result::Err(ParseError::Syntax(j))
+        }
+        j = skip_ws(src, j + 1)
+        if j >= n {
+            return Result::Err(ParseError::Syntax(j))
+        }
+        var rec: i64 = 0 - 1
+        var literal = 0
+        let zero = 0.0
+        var float = zero / zero
+        var text: bytes = seq_new()
+        var text_error = 0 - 1
+        let c = src[j]
+        if c == 45 || (c >= 48 && c <= 57) {
+            var vend = 0
+            match scan_number(src, j) {
+                Ok(e) => {
+                    vend = e
+                }
+                Err(er) => {
+                    return Result::Err(er)
+                }
+            }
+            let v = number_value(src, j, vend)
+            // An integer of more than 18 digits (`v` is the -2 marker) is
+            // kept as a number (ADR 0205): `lookup_u63` reports it as
+            // `Other`, and `lookup_f64` gives its nearest `f64`.
+            if v >= 0 {
+                rec = v
+            }
+            // The JSON number grammar is a subset of `parse_f64`'s, so `None`
+            // here means only "too large to be finite".
+            match parse_f64(src[j:vend]) {
+                Some(x) => {
+                    float = x
+                }
+                None => {
+                    float = 1.0 / zero
+                }
+            }
+            j = vend
+        } else {
+            // A non-number top-level value. The top-level object is depth 1, so its
+            // member values are parsed at depth 1 (a container value then becomes
+            // depth 2).
+            let value_start = j
+            match skip_value(src, j, 1) {
+                Ok(e) => {
+                    j = e
+                    if c == 116 { literal = 1 }
+                    if c == 102 { literal = 2 }
+                    if c == 110 { literal = 3 }
+                    if c == 91 { literal = 5 }
+                    if c == 123 { literal = 6 }
+                }
+                Err(er) => {
+                    return Result::Err(er)
+                }
+            }
+            rec = 0 - 1
+            // A string member is decoded strictly (ADR 0203). `skip_value`
+            // has already checked it (ADR 0206), so decoding cannot fail
+            // here; the error branch is kept for safety.
+            if c == 34 {
+                literal = 4
+                match decode_json_string_into(src, value_start, len(src), &mut text) {
+                    Ok(end) => {}
+                    Err(er) => {
+                        text_error = json_string_error_offset(er)
+                        text = seq_new()
+                    }
+                }
+            }
+        }
+        push(values, rec)
+        push(strings, text)
+        push(string_errors, text_error)
+        push(literals, literal)
+        push(floats, float)
+        j = skip_ws(src, j)
+        if j < n && src[j] == 44 {
+            j = skip_ws(src, j + 1)
+        } else {
+            if j < n && src[j] == 125 {
+                return Result::Ok(j + 1)
+            }
+            return Result::Err(ParseError::Syntax(j))
+        }
+    }
+    return Result::Err(ParseError::Syntax(j))
+}
+
+/// Parse a whole JSON document whose top-level value is an object. Validates the
+/// entire input (rejecting trailing garbage), records the top-level members, and
+/// rejects duplicate top-level keys. An integer of any length parses (ADR 0205).
+/// Returns the
+/// `Doc` for lookup, or a typed `ParseError` with a byte offset.
+pub fn parse(src: &bytes) -> Result<Doc, ParseError> {
+    var names: [bytes] = seq_new()
+    var values: [i64] = seq_new()
+    var literals: [i32] = seq_new()
+    var floats: [f64] = seq_new()
+    var offsets: [i32] = seq_new()
+    var strings: [bytes] = seq_new()
+    var string_errors: [i32] = seq_new()
+    let n = len(src)
+    let i = skip_ws(src, 0)
+    if i >= n || src[i] != 123 {
+        return Result::Err(ParseError::NotObject(i))
+    }
+    var endp = 0
+    let parsed = parse_top_object(src, i, &mut names, &mut offsets, &mut values, &mut literals, &mut floats, &mut strings, &mut string_errors)
+    // A repeated key comes before every error that follows it in the document.
+    let dup = first_duplicate(&names, &offsets)
+    if dup >= 0 {
+        return Result::Err(ParseError::Duplicate(dup))
+    }
+    match parsed {
+        Ok(e) => {
+            endp = e
+        }
+        Err(er) => {
+            return Result::Err(er)
+        }
+    }
+    let t = skip_ws(src, endp)
+    if t != n {
+        return Result::Err(ParseError::Trailing(t))
+    }
+    return Result::Ok(Doc { names: names, values: values, literals: literals, floats: floats, strings: strings, string_errors: string_errors })
+}
+
+/// Retrieve a top-level member `name` as a nonnegative integer. Returns the value
+/// (>= 0), or `-1` if the key is absent at the top level or its value is not a
+/// nonnegative integer. (Named after an unsigned 63-bit range: a nonnegative i64.)
+pub fn get_u63(doc: &Doc, name: &str) -> i64 {
+    var i = 0
+    while i < len(doc.names) {
+        if bytes_eq_str(&doc.names[i], name) {
+            return doc.values[i]
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+/// Look up a top-level member `name`, distinguishing a stored nonnegative integer
+/// (`Value`) from an absent name (`Missing`) and a present member of any other kind
+/// (`Other`: string, boolean, null, array, object, a negative, fractional, or
+/// exponent number, or an integer of more than 18 digits, ADR 0205). Borrows both
+/// inputs and neither allocates nor mutates; it scans the stored top-level names
+/// once. The largest `Value` is 999999999999999999.
+pub fn lookup_u63(doc: &Doc, name: &str) -> U63Lookup {
+    var i = 0
+    while i < len(doc.names) {
+        if bytes_eq_str(&doc.names[i], name) {
+            let v = doc.values[i]
+            if v < 0 { return U63Lookup::Other }
+            return U63Lookup::Value(v)
+        }
+        i = i + 1
+    }
+    return U63Lookup::Missing
+}
+
+/// Look up a top-level member `name` as any JSON number (ADR 0202): its
+/// nearest `f64` (`Value`), an absent name (`Missing`), a non-number value
+/// (`Other`), or a number too large to be finite (`TooLarge`). An integer of
+/// any length is a `Value` (ADR 0205), rounded to nearest. Borrows both inputs; scans the names once.
+pub fn lookup_f64(doc: &Doc, name: &str) -> F64Lookup {
+    var i = 0
+    while i < len(doc.names) {
+        if bytes_eq_str(&doc.names[i], name) {
+            let v = doc.floats[i]
+            if v != v { return F64Lookup::Other }
+            if v - v != 0.0 { return F64Lookup::TooLarge }
+            return F64Lookup::Value(v)
+        }
+        i = i + 1
+    }
+    return F64Lookup::Missing
+}
+
+/// Look up a top-level member `name` as a JSON string (ADR 0203): `Value`
+/// with a copy of its decoded text, `Missing`, `Other` (not a string), or
+/// `Invalid(offset)`, which a `Doc` from `parse` never gives (ADR 0206). The
+/// copy costs one allocation of the
+/// decoded length. Scans the names once.
+pub fn lookup_str(doc: &Doc, name: &str) -> StrLookup {
+    var i = 0
+    while i < len(doc.names) {
+        if bytes_eq_str(&doc.names[i], name) {
+            if doc.literals[i] != 4 { return StrLookup::Other }
+            let at = doc.string_errors[i]
+            if at >= 0 { return StrLookup::Invalid(at) }
+            // Strict decoding produced valid UTF-8, so `to_str` cannot trap.
+            let copy = clone_bytes(&doc.strings[i])
+            return StrLookup::Value(to_str(copy))
+        }
+        i = i + 1
+    }
+    return StrLookup::Missing
+}
+
+/// The JSON kind of top-level member `name` (ADR 0207). Borrows both inputs
+/// and neither allocates nor mutates; scans the names once.
+pub fn kind(doc: &Doc, name: &str) -> Kind {
+    var i = 0
+    while i < len(doc.names) {
+        if bytes_eq_str(&doc.names[i], name) {
+            let l = doc.literals[i]
+            if l == 1 { return Kind::Bool(true) }
+            if l == 2 { return Kind::Bool(false) }
+            if l == 3 { return Kind::Null }
+            if l == 4 { return Kind::String }
+            if l == 5 { return Kind::Array }
+            if l == 6 { return Kind::Object }
+            return Kind::Number
+        }
+        i = i + 1
+    }
+    return Kind::Missing
+}
+
+/// Look up a literal top-level name as true, false, null, missing, or another type.
+pub fn get_literal(doc: &Doc, name: &str) -> Literal {
+    var i = 0
+    while i < len(doc.names) {
+        if bytes_eq_str(&doc.names[i], name) {
+            if doc.literals[i] == 1 { return Literal::True }
+            if doc.literals[i] == 2 { return Literal::False }
+            if doc.literals[i] == 3 { return Literal::Null }
+            return Literal::Other
+        }
+        i = i + 1
+    }
+    return Literal::Missing
+}
+
+// ---------------------------------------------------------------------------
+// Output escaping (experimental A3 building block). JSON and HTML text have
+// separate output contexts. Each appends to a CALLER-OWNED `bytes` buffer through the caller's single
+// exclusive borrow, keeps every existing byte, scans its `&str` input once in
+// order with length-bounded, checked indexing (embedded NUL is data), and writes
+// at most a fixed number of bytes per input byte. The unbounded forms impose no size limit:
+// the caller bounds the input and the total output. Output growth is ordinary
+// sequence growth (ADR 0013), so an allocation or capacity failure is the
+// existing defined trap (exit 134), not a recoverable error.
+// ---------------------------------------------------------------------------
+
+// Append every byte of `s` to `out` (used for the fixed ASCII escape spellings).
+fn append_lit(out: &mut bytes, s: &str) {
+    let n = len(s)
+    var i = 0
+    while i < n {
+        push(out, s[i])
+        i = i + 1
+    }
+}
+
+/// Append `{` after existing bytes. The caller manages object structure and
+/// keeps the final output length at most i32::MAX; sequence growth can trap.
+pub fn append_json_object_start(out: &mut bytes) {
+    push(out, 123 as u8)
+}
+
+/// Append `,` after existing bytes. The caller places it between members and
+/// keeps the final output length at most i32::MAX; sequence growth can trap.
+pub fn append_json_object_separator(out: &mut bytes) {
+    push(out, 44 as u8)
+}
+
+/// Append `}` after existing bytes. The caller manages object structure and
+/// keeps the final output length at most i32::MAX; sequence growth can trap.
+pub fn append_json_object_end(out: &mut bytes) {
+    push(out, 125 as u8)
+}
+
+/// Append `[` after the existing bytes. The caller manages array structure and
+/// keeps the final output length at most i32::MAX; sequence growth can trap.
+pub fn append_json_array_start(out: &mut bytes) {
+    push(out, 91 as u8)
+}
+
+/// Append `,` after the existing bytes. The caller places it between elements
+/// and keeps the final output length at most i32::MAX; sequence growth can trap.
+pub fn append_json_array_separator(out: &mut bytes) {
+    push(out, 44 as u8)
+}
+
+/// Append `]` after the existing bytes. The caller manages array structure and
+/// keeps the final output length at most i32::MAX; sequence growth can trap.
+pub fn append_json_array_end(out: &mut bytes) {
+    push(out, 93 as u8)
+}
+
+/// Append one standalone JSON boolean token after the existing bytes in `out`.
+/// The caller must keep the final output length at most i32::MAX.
+pub fn append_json_bool(out: &mut bytes, value: bool) {
+    if value {
+        let token = "true"
+        append_lit(&mut *out, &token)
+    } else {
+        let token = "false"
+        append_lit(&mut *out, &token)
+    }
+}
+
+/// Append the standalone JSON `null` token after the existing bytes in `out`.
+/// The caller must keep the final output length at most i32::MAX.
+pub fn append_json_null(out: &mut bytes) {
+    let token = "null"
+    append_lit(&mut *out, &token)
+}
+
+// The lowercase hexadecimal digit for `v` in 0..15.
+fn hex_digit(v: u8) -> u8 {
+    if v < 10 {
+        return v + 48
+    }
+    return v - 10 + 97
+}
+
+/// Append one decimal JSON integer token, for the entire i64 range. Existing
+/// bytes are preserved; at most 20 ASCII bytes are appended. The caller must
+/// keep the resulting output length at most i32::MAX. Growth uses ordinary
+/// sequence allocation and its existing failure trap.
+pub fn append_json_i64(out: &mut bytes, value: i64) {
+    append_i64_decimal(&mut *out, value)
+}
+
+/// Append `value` as a JSON number (ADR 0202): `std::append_f64`'s text,
+/// the shortest that reads back to the same `f64` (`2.5`, `100.0`,
+/// `1e+21`, `-0.0`). JSON has no NaN or infinity, so for those it appends
+/// nothing and returns `false`; otherwise it returns `true`. At most 25
+/// bytes are appended.
+pub fn append_json_f64(out: &mut bytes, value: f64) -> bool {
+    if value - value != 0.0 { return false }
+    append_f64(&mut *out, value)
+    return true
+}
+
+/// Append a complete standalone JSON integer if the prefix and token fit.
+/// Refusal leaves out unchanged; len and allocation retain their usual traps.
+pub fn append_json_i64_bounded(out: &mut bytes, value: i64, limit: i32) -> bool {
+    if limit < 0 || len(out) > limit { return false }
+    var size = 1
+    var n = value
+    if n < 0 {
+        size = size + 1
+    } else {
+        n = 0 - n
+    }
+    let threshold: i64 = 0 - 10
+    while n <= threshold {
+        n = n / 10
+        size = size + 1
+    }
+    if limit - len(out) < size { return false }
+    append_json_i64(&mut *out, value)
+    return true
+}
+
+/// Append a complete standalone JSON boolean if the prefix and token fit.
+pub fn append_json_bool_bounded(out: &mut bytes, value: bool, limit: i32) -> bool {
+    if limit < 0 || len(out) > limit { return false }
+    var size = 5
+    if value { size = 4 }
+    if limit - len(out) < size { return false }
+    append_json_bool(&mut *out, value)
+    return true
+}
+
+/// Append standalone JSON null if the prefix and token fit.
+pub fn append_json_null_bounded(out: &mut bytes, limit: i32) -> bool {
+    if limit < 0 || len(out) > limit { return false }
+    if limit - len(out) < 4 { return false }
+    append_json_null(&mut *out)
+    return true
+}
+
+/// Append `text` to `out` as ONE complete, quoted JSON string token (RFC 8259):
+/// an opening `"`, the escaped text, and a closing `"`. Escapes: `"` -> `\"`,
+/// `\` -> `\\`, and every byte U+0000..U+001F — `\b`, `\t`, `\n`, `\f`, `\r` for
+/// those five, `\u00xx` (lowercase hex) for the rest, including NUL. Every other
+/// byte, including DEL and all multibyte UTF-8, is copied unchanged (`text` is a
+/// validated `str`, so the token is valid UTF-8). Empty text appends `""`.
+/// Appends at most `2 + 6 * len(text)` bytes after the existing contents of
+/// `out`. For standalone JSON output only: embedding the result inside HTML
+/// (for example a `<script>` element) is outside this contract.
+/// Caller precondition: `len(text)` in bytes, and the resulting
+/// `len(out) + 2 + 6 * len(text)`, must not exceed i32::MAX (2,147,483,647).
+/// `len` is `i32` (ADR 0013) and traps ("length exceeds i32::MAX") on a longer
+/// sequence instead of narrowing, so an oversized input aborts rather than
+/// being silently skipped or truncated.
+pub fn append_json_string(out: &mut bytes, text: &str) {
+    let quote: u8 = 34
+    push(out, quote)
+    let n = len(text)
+    var i = 0
+    while i < n {
+        let c = text[i]
+        if c == 34 {
+            let e = "\\\""
+            append_lit(&mut *out, &e)
+        } else if c == 92 {
+            let e = "\\\\"
+            append_lit(&mut *out, &e)
+        } else if c == 8 {
+            let e = "\\b"
+            append_lit(&mut *out, &e)
+        } else if c == 9 {
+            let e = "\\t"
+            append_lit(&mut *out, &e)
+        } else if c == 10 {
+            let e = "\\n"
+            append_lit(&mut *out, &e)
+        } else if c == 12 {
+            let e = "\\f"
+            append_lit(&mut *out, &e)
+        } else if c == 13 {
+            let e = "\\r"
+            append_lit(&mut *out, &e)
+        } else if c < 32 {
+            let e = "\\u00"
+            append_lit(&mut *out, &e)
+            push(out, hex_digit(c / 16))
+            push(out, hex_digit(c % 16))
+        } else {
+            push(out, c)
+        }
+        i = i + 1
+    }
+    push(out, quote)
+}
+
+/// Append a JSON object member name as a quoted, escaped string followed by `:`.
+/// The caller supplies object delimiters, separators and the value. This has the
+/// same standalone JSON (not HTML embedding) contract as `append_json_string`.
+/// The caller must bound the input length and `len(out) + 3 + 6 * len(name)`
+/// to at most i32::MAX.
+pub fn append_json_member_name(out: &mut bytes, name: &str) {
+    append_json_string(&mut *out, name)
+    let colon: u8 = 58
+    push(out, colon)
+}
+
+// Check the complete token before writing. Subtraction avoids overflow even when
+// the escaped output would exceed i32::MAX.
+fn json_string_fits(out: &bytes, text: &str, limit: i32, trailing: i32) -> bool {
+    if limit < 0 || len(out) > limit { return false }
+    var remaining = limit - len(out)
+    if remaining < 2 { return false }
+    remaining = remaining - 2
+    if remaining < trailing { return false }
+    remaining = remaining - trailing
+    let n = len(text)
+    var i = 0
+    while i < n {
+        let c = text[i]
+        var size = 1
+        if c == 34 || c == 92 || c == 8 || c == 9 || c == 10 || c == 12 || c == 13 {
+            size = 2
+        } else if c < 32 {
+            size = 6
+        }
+        if remaining < size { return false }
+        remaining = remaining - size
+        i = i + 1
+    }
+    return true
+}
+
+/// Append a standalone JSON string only if the complete output, including the
+/// existing prefix, fits limit. Exact fit succeeds; refusal leaves out unchanged.
+/// Input and output lengths must fit i32; len and allocation failure can trap.
+pub fn append_json_string_bounded(out: &mut bytes, text: &str, limit: i32) -> bool {
+    if !json_string_fits(&*out, text, limit, 0) { return false }
+    append_json_string(&mut *out, text)
+    return true
+}
+
+/// As above, including the member name's trailing colon in the limit.
+pub fn append_json_member_name_bounded(out: &mut bytes, name: &str, limit: i32) -> bool {
+    if !json_string_fits(&*out, name, limit, 1) { return false }
+    append_json_member_name(&mut *out, name)
+    return true
+}
+
+/// Append `text` to `out` escaped for an ORDINARY HTML TEXT NODE (element
+/// content such as `<p>...</p>` or `<td>...</td>`). Escapes: `&` -> `&amp;`,
+/// `<` -> `&lt;`, `>` -> `&gt;`, `"` -> `&quot;`, `'` -> `&#39;`, and U+0000
+/// (NUL) -> U+FFFD (bytes EF BF BD). Every other byte, including all multibyte
+/// UTF-8, is copied unchanged. Entity-like input such as `&amp;` is text, so it
+/// is escaped again. Empty text appends nothing. Appends at most `6 * len(text)`
+/// bytes after the existing contents of `out`. NOT for attribute values, URLs,
+/// `<script>`/`<style>` content, comments, other raw-text/RCDATA elements, or
+/// inline JSON — those contexts need their own encoders.
+/// Caller precondition: `len(text)` in bytes, and the resulting
+/// `len(out) + 6 * len(text)`, must not exceed i32::MAX (2,147,483,647).
+/// `len` is `i32` (ADR 0013) and traps ("length exceeds i32::MAX") on a longer
+/// sequence instead of narrowing, so an oversized input aborts rather than
+/// being silently skipped or truncated.
+pub fn append_html_text(out: &mut bytes, text: &str) {
+    let n = len(text)
+    var i = 0
+    while i < n {
+        let c = text[i]
+        if c == 38 {
+            let e = "&amp;"
+            append_lit(&mut *out, &e)
+        } else if c == 60 {
+            let e = "&lt;"
+            append_lit(&mut *out, &e)
+        } else if c == 62 {
+            let e = "&gt;"
+            append_lit(&mut *out, &e)
+        } else if c == 34 {
+            let e = "&quot;"
+            append_lit(&mut *out, &e)
+        } else if c == 39 {
+            let e = "&#39;"
+            append_lit(&mut *out, &e)
+        } else if c == 0 {
+            let e = "\xEF\xBF\xBD"
+            append_lit(&mut *out, &e)
+        } else {
+            push(out, c)
+        }
+        i = i + 1
+    }
+}
+
+/// Append a text-only `p`, `span`, or `div` element. Returns false without
+/// modifying `out` for any other tag, including markup or attributes. Text is
+/// encoded by `append_html_text`; no raw markup is accepted. The caller must
+/// bound both input lengths and `len(out) + 13 + 6 * len(text)` to i32::MAX.
+/// Allocation failure retains the ordinary sequence growth trap behavior.
+pub fn append_html_text_element(out: &mut bytes, tag: &str, text: &str) -> bool {
+    let n = len(tag)
+    if !((n == 1 && tag[0] == 112) ||
+         (n == 4 && tag[0] == 115 && tag[1] == 112 && tag[2] == 97 && tag[3] == 110) ||
+         (n == 3 && tag[0] == 100 && tag[1] == 105 && tag[2] == 118)) {
+        return false
+    }
+    push(out, 60 as u8)
+    append_lit(&mut *out, tag)
+    push(out, 62 as u8)
+    append_html_text(&mut *out, text)
+    let close = "</"
+    append_lit(&mut *out, &close)
+    append_lit(&mut *out, tag)
+    push(out, 62 as u8)
+    return true
+}
+
+/// Append a `<ul>` containing one escaped text-only `<li>` per value. `limit`
+/// bounds the total output length in bytes, including existing contents. Returns
+/// false without changing `out` if the limit is negative or insufficient. Inputs
+/// must have lengths representable by i32; allocation failure still traps.
+pub fn append_html_text_list(out: &mut bytes, values: &[str], limit: i32) -> bool {
+    if limit < 0 || len(out) > limit { return false }
+    var remaining = limit - len(out)
+    // The outer tags occupy nine bytes, and each pair of item tags occupies nine.
+    if remaining < 9 { return false }
+    remaining = remaining - 9
+    var i = 0
+    while i < len(values) {
+        if remaining < 9 { return false }
+        remaining = remaining - 9
+        let text = &values[i]
+        var j = 0
+        while j < len(text) {
+            let c = text[j]
+            var size = 1
+            if c == 38 { size = 5 }
+            if c == 60 || c == 62 { size = 4 }
+            if c == 34 { size = 6 }
+            if c == 39 { size = 5 }
+            if c == 0 { size = 3 }
+            if remaining < size { return false }
+            remaining = remaining - size
+            j = j + 1
+        }
+        i = i + 1
+    }
+    let open = "<ul>"
+    let item_open = "<li>"
+    let item_close = "</li>"
+    let close = "</ul>"
+    append_lit(&mut *out, &open)
+    i = 0
+    while i < len(values) {
+        append_lit(&mut *out, &item_open)
+        append_html_text(&mut *out, &values[i])
+        append_lit(&mut *out, &item_close)
+        i = i + 1
+    }
+    append_lit(&mut *out, &close)
+    return true
+}
+
+/// Render failure: invalid limit, syntax at a template byte offset, missing name
+/// at its opening delimiter, or output limit at the byte being rendered.
+pub enum TemplateError {
+    InvalidLimit,
+    Syntax(i32),
+    Missing(i32),
+    Limit(i32),
+}
+
+fn template_letter(c: u8) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn template_name_char(c: u8) -> bool {
+    return template_letter(c) || (c >= 48 && c <= 57) || c == 95
+}
+
+fn template_match(src: &str, start: i32, end: i32, name: &str) -> bool {
+    if end - start != len(name) { return false }
+    var j = 0
+    while j < len(name) {
+        if src[start + j] != name[j] { return false }
+        j = j + 1
+    }
+    return true
+}
+
+// Append a fixed spelling only if it fits, without overflowing length arithmetic.
+fn template_append(out: &mut bytes, s: &str, limit: i32) -> bool {
+    if len(s) > limit - len(out) { return false }
+    append_lit(&mut *out, s)
+    return true
+}
+
+/// Render the confined server-rendered template subset into a fresh buffer.
+/// Names and values are parallel sequences; unmatched names are missing.
+/// Duplicate names use the first entry. Trusted template source permits literal text, balanced p/span/div tags and
+/// `{{name}}` placeholders (ASCII letter followed by letters, digits or `_`).
+/// Values are escaped as ordinary HTML text; attributes, other tags, expressions
+/// and unmatched delimiters are rejected. The limit counts output UTF-8 bytes;
+/// failures return no output. Errors are detected left to right, with the first
+/// encountered syntax, missing value or limit failure reported at its byte offset;
+/// an unclosed tag is reported at end of input. Allocation failures still trap.
+pub fn render_template(src: &str, names: &[str], values: &[str], limit: i32) -> Result<bytes, TemplateError> {
+    if limit < 0 { return Result::Err(TemplateError::InvalidLimit) }
+    var out: bytes = seq_new()
+    var stack: [i32] = seq_new()
+    let n = len(src)
+    var i = 0
+    while i < n {
+        let c = src[i]
+        if c == 123 {
+            let start = i
+            if i + 1 >= n || src[i + 1] != 123 { return Result::Err(TemplateError::Syntax(i)) }
+            i = i + 2
+            let name_start = i
+            if i >= n || !template_letter(src[i]) { return Result::Err(TemplateError::Syntax(start)) }
+            i = i + 1
+            while i < n && template_name_char(src[i]) { i = i + 1 }
+            let name_end = i
+            if i >= n || src[i] != 125 || i + 1 >= n || src[i + 1] != 125 {
+                return Result::Err(TemplateError::Syntax(start))
+            }
+            i = i + 2
+            var found = false
+            var k = 0
+            while k < len(names) && k < len(values) && !found {
+                if template_match(src, name_start, name_end, &names[k]) {
+                    found = true
+                    let text = &values[k]
+                    var j = 0
+                    while j < len(text) {
+                        let b = text[j]
+                        var escape = ""
+                        if b == 38 { escape = "&amp;" } else if b == 60 { escape = "&lt;" } else if b == 62 { escape = "&gt;" } else if b == 34 { escape = "&quot;" } else if b == 39 { escape = "&#39;" } else if b == 0 { escape = "\xEF\xBF\xBD" }
+                        if len(escape) > 0 {
+                            if !template_append(&mut out, &escape, limit) { return Result::Err(TemplateError::Limit(start)) }
+                        } else {
+                            if len(out) >= limit { return Result::Err(TemplateError::Limit(start)) }
+                            push(out, b)
+                        }
+                        j = j + 1
+                    }
+                }
+                k = k + 1
+            }
+            if !found { return Result::Err(TemplateError::Missing(start)) }
+        } else if c == 60 {
+            let start = i
+            i = i + 1
+            var closing = false
+            if i < n && src[i] == 47 { closing = true; i = i + 1 }
+            let tag_start = i
+            while i < n && src[i] != 62 { i = i + 1 }
+            if i >= n { return Result::Err(TemplateError::Syntax(start)) }
+            let p = "p"
+            let span = "span"
+            let div = "div"
+            var tag = 0
+            if template_match(src, tag_start, i, &p) { tag = 1 } else if template_match(src, tag_start, i, &span) { tag = 2 } else if template_match(src, tag_start, i, &div) { tag = 3 }
+            if tag == 0 { return Result::Err(TemplateError::Syntax(start)) }
+            if closing {
+                if len(stack) == 0 || stack[len(stack) - 1] != tag { return Result::Err(TemplateError::Syntax(start)) }
+                let _removed = pop(stack)
+            } else { push(stack, tag) }
+            i = i + 1
+            if i - start > limit - len(out) { return Result::Err(TemplateError::Limit(start)) }
+            var j = start
+            while j < i { push(out, src[j]); j = j + 1 }
+        } else {
+            if c == 125 || c == 62 { return Result::Err(TemplateError::Syntax(i)) }
+            if len(out) >= limit { return Result::Err(TemplateError::Limit(i)) }
+            push(out, c)
+            i = i + 1
+        }
+    }
+    if len(stack) != 0 { return Result::Err(TemplateError::Syntax(n)) }
+    return Result::Ok(out)
+}
+
+
+/// Append the fixed document opening with heading escaped in title and h1.
+/// Caller must bound len(heading) and len(out) + 89 + 12 * len(heading)
+/// to i32::MAX. Only the heading is escaped; other markup is caller-owned.
+pub fn page_open(out: &mut bytes, heading: &str) {
+    emit_page_open(&mut *out, heading)
+}
+
+// The opening bytes, shared by `page_open` and `page_open_bounded`. The final
+// output length must fit i32; the bounded caller proves that exactly.
+fn emit_page_open(out: &mut bytes, heading: &str) {
+    let a ="<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>"
+    append_lit(&mut *out, &a)
+    append_html_text(&mut *out, heading)
+    let b = "</title></head><body>\n<h1>"
+    append_lit(&mut *out, &b)
+    append_html_text(&mut *out, heading)
+    let c = "</h1>\n"
+    append_lit(&mut *out, &c)
+}
+
+/// Append the fixed document closing. Caller must bound len(out) + 15
+/// to i32::MAX.
+pub fn page_close(out: &mut bytes) {
+    let a = "</body></html>\n"
+    append_lit(&mut *out, &a)
+}
+
+/// Append the same bytes as `page_open` only if the whole opening fits. `limit`
+/// bounds the total output length in bytes, including existing contents. An
+/// exact fit succeeds. Returns false without changing `out` if the limit is
+/// negative or insufficient. The lengths of `out` and `heading` must be
+/// representable by i32 (`len` traps otherwise); the expanded size need not be,
+/// as an opening that cannot fit is refused. Allocation failure still traps.
+/// Only the heading is escaped, as ordinary HTML text.
+pub fn page_open_bounded(out: &mut bytes, heading: &str, limit: i32) -> bool {
+    if limit < 0 || len(out) > limit { return false }
+    var remaining = limit - len(out)
+    // The fixed opening markup occupies 89 bytes.
+    if remaining < 89 { return false }
+    remaining = remaining - 89
+    // The escaped heading appears twice. Subtract each byte's escaped size, so
+    // no length is ever added or multiplied.
+    var copy = 0
+    while copy < 2 {
+        var j = 0
+        while j < len(heading) {
+            let c = heading[j]
+            var size = 1
+            if c == 38 { size = 5 }
+            if c == 60 || c == 62 { size = 4 }
+            if c == 34 { size = 6 }
+            if c == 39 { size = 5 }
+            if c == 0 { size = 3 }
+            if remaining < size { return false }
+            remaining = remaining - size
+            j = j + 1
+        }
+        copy = copy + 1
+    }
+    emit_page_open(&mut *out, heading)
+    return true
+}
+
+/// Append the same bytes as `page_close` only if all 15 fit. `limit` bounds the
+/// total output length in bytes, including existing contents. An exact fit
+/// succeeds. Returns false without changing `out` if the limit is negative or
+/// insufficient. The length of `out` must be representable by i32 (`len` traps
+/// otherwise). Allocation failure still traps.
+pub fn page_close_bounded(out: &mut bytes, limit: i32) -> bool {
+    if limit < 0 || len(out) > limit { return false }
+    if limit - len(out) < 15 { return false }
+    page_close(&mut *out)
+    return true
+}
+
+
+/// A decoded token and the offset immediately after its closing quote.
+pub struct JsonString {
+    value: bytes,
+    end: i32,
+}
+
+/// Strict string-token failures, each carrying a source byte offset.
+pub enum JsonStringError {
+    Start(i32),
+    Limit(i32),
+    Unterminated(i32),
+    Escape(i32),
+    Hex(i32),
+    Surrogate(i32),
+    Control(i32),
+    Utf8(i32),
+}
+
+// The source offset a strict string decoding error carries.
+fn json_string_error_offset(e: JsonStringError) -> i32 {
+    match e {
+        Start(o) => { return o }
+        Limit(o) => { return o }
+        Unterminated(o) => { return o }
+        Escape(o) => { return o }
+        Hex(o) => { return o }
+        Surrogate(o) => { return o }
+        Control(o) => { return o }
+        Utf8(o) => { return o }
+    }
+}
+
+fn json_hex(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { return (c as i32) - 48 }
+    if c >= 65 && c <= 70 { return (c as i32) - 55 }
+    if c >= 97 && c <= 102 { return (c as i32) - 87 }
+    return 0 - 1
+}
+
+fn json_code_unit(src: &bytes, p: i32) -> Result<i32, JsonStringError> {
+    var value = 0
+    var k = p
+    var count = 0
+    while count < 4 {
+        if k >= len(src) { return Result::Err(JsonStringError::Hex(k)) }
+        let digit = json_hex(src[k])
+        if digit < 0 { return Result::Err(JsonStringError::Hex(k)) }
+        value = value * 16 + digit
+        k = k + 1
+        count = count + 1
+    }
+    return Result::Ok(value)
+}
+
+/// Decode one RFC 8259 string token, limiting decoded bytes to `limit`.
+pub fn decode_json_string(src: &bytes, start: i32, limit: i32) -> Result<JsonString, JsonStringError> {
+    var out: bytes = seq_new()
+    match decode_json_string_into(src, start, limit, &mut out) {
+        Ok(end) => {
+            return Result::Ok(JsonString { value: out, end: end })
+        }
+        Err(e) => {
+            return Result::Err(e)
+        }
+    }
+}
+
+/// `decode_json_string`, appending the decoded text to `out` instead of
+/// returning a `JsonString` (ADR 0204), so the bytes need no copy out of a
+/// struct. `limit` counts `len(out)` too, so pass an empty buffer for the
+/// same limit; the limit is checked only before a byte is appended, so an
+/// empty string succeeds even when `len(out)` already exceeds it. Returns the
+/// offset after the closing quote. On an error `out` may hold a partial
+/// prefix: record `len(out)` before the call to truncate back to it.
+pub fn decode_json_string_into(src: &bytes, start: i32, limit: i32, out: &mut bytes) -> Result<i32, JsonStringError> {
+    return json_string_core(src, start, limit, out, true)
+}
+
+// The strict string scanner behind `decode_json_string_into` (`emit` true:
+// decode into `out` within `limit`) and `scan_string` (`emit` false: only
+// check, leaving `out` untouched and ignoring `limit`; ADR 0206).
+fn json_string_core(src: &bytes, start: i32, limit: i32, out: &mut bytes, emit: bool) -> Result<i32, JsonStringError> {
+    let n = len(src)
+    if start < 0 || start >= n { return Result::Err(JsonStringError::Start(start)) }
+    if src[start] != 34 { return Result::Err(JsonStringError::Start(start)) }
+    if limit < 0 { return Result::Err(JsonStringError::Limit(start)) }
+    var i = start + 1
+    while i < n {
+        let at = i
+        let c = src[i]
+        if c == 34 { return Result::Ok(i + 1) }
+        if c < 32 { return Result::Err(JsonStringError::Control(i)) }
+        if c == 92 {
+            i = i + 1
+            if i >= n { return Result::Err(JsonStringError::Unterminated(i)) }
+            let e = src[i]
+            i = i + 1
+            var cp: i32 = 0
+            if e == 34 || e == 92 || e == 47 { cp = e as i32 } else if e == 98 { cp = 8 } else if e == 102 { cp = 12 } else if e == 110 { cp = 10 } else if e == 114 { cp = 13 } else if e == 116 { cp = 9 } else if e == 117 {
+                match json_code_unit(src, i) {
+                    Ok(v) => { cp = v }
+                    Err(err) => { return Result::Err(err) }
+                }
+                i = i + 4
+                if cp >= 56320 && cp <= 57343 { return Result::Err(JsonStringError::Surrogate(at)) }
+                if cp >= 55296 && cp <= 56319 {
+                    if n - i < 2 || src[i] != 92 || src[i + 1] != 117 { return Result::Err(JsonStringError::Surrogate(at)) }
+                    i = i + 2
+                    var low = 0
+                    match json_code_unit(src, i) {
+                        Ok(v) => { low = v }
+                        Err(err) => { return Result::Err(err) }
+                    }
+                    if low < 56320 || low > 57343 { return Result::Err(JsonStringError::Surrogate(i - 2)) }
+                    i = i + 4
+                    cp = 65536 + (cp - 55296) * 1024 + low - 56320
+                }
+            } else { return Result::Err(JsonStringError::Escape(i - 1)) }
+            var size = 1
+            if cp >= 128 { size = 2 }
+            if cp >= 2048 { size = 3 }
+            if cp >= 65536 { size = 4 }
+            if !emit { size = 0 }
+            if size > 0 && limit - len(out) < size { return Result::Err(JsonStringError::Limit(at)) }
+            if size == 1 { push(out, cp as u8) }
+            if size == 2 {
+                push(out, (192 + cp / 64) as u8)
+                push(out, (128 + cp % 64) as u8)
+            }
+            if size == 3 {
+                push(out, (224 + cp / 4096) as u8)
+                push(out, (128 + (cp / 64) % 64) as u8)
+                push(out, (128 + cp % 64) as u8)
+            }
+            if size == 4 {
+                push(out, (240 + cp / 262144) as u8)
+                push(out, (128 + (cp / 4096) % 64) as u8)
+                push(out, (128 + (cp / 64) % 64) as u8)
+                push(out, (128 + cp % 64) as u8)
+            }
+        } else {
+            var size = 1
+            if c >= 128 {
+                if c >= 194 && c <= 223 { size = 2 } else if c >= 224 && c <= 239 { size = 3 } else if c >= 240 && c <= 244 { size = 4 } else { return Result::Err(JsonStringError::Utf8(i)) }
+                if n - i < size { return Result::Err(JsonStringError::Utf8(i)) }
+                var k = 1
+                while k < size {
+                    let b = src[i + k]
+                    if b < 128 || b > 191 { return Result::Err(JsonStringError::Utf8(i + k)) }
+                    k = k + 1
+                }
+                let b = src[i + 1]
+                if (c == 224 && b < 160) || (c == 237 && b > 159) || (c == 240 && b < 144) || (c == 244 && b > 143) {
+                    return Result::Err(JsonStringError::Utf8(i))
+                }
+            }
+            if emit {
+                if limit - len(out) < size { return Result::Err(JsonStringError::Limit(at)) }
+                var k = 0
+                while k < size {
+                    push(out, src[i + k])
+                    k = k + 1
+                }
+            }
+            i = i + size
+        }
+    }
+    return Result::Err(JsonStringError::Unterminated(n))
+}

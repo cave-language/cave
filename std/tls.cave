@@ -1,0 +1,172 @@
+// The built-in `tls` module (ADR 0060): a narrow, server-side TLS binding over
+// OpenSSL, the established library. It is deliberately NARROW — build a server
+// context from a certificate and key, wrap an accepted TCP socket in a TLS
+// connection (performing the handshake), and tear the connection and context down.
+// It does NO HTTP: the record-layer read/write that Granite's connection I/O uses
+// are the C symbols `cave_tls_recv`/`cave_tls_send`, defined (strong) in this
+// module's shim and dispatched to by Granite over a TLS `Conn`, so all HTTP framing,
+// deadlines, and connection policy stay in Granite, in Cave.
+//
+// libssl/libcrypto are linked only when a program uses this module: the driver adds
+// `-lssl -lcrypto` and appends the C shim exactly when `tls` is referenced. A Cave
+// program that never uses `tls` builds with no TLS library (and Granite's plaintext
+// path references only the weak fallback stubs in `net`).
+//
+// Handles are OPAQUE i64 tokens (an `SSL_CTX *` / `SSL *` cast through `intptr_t`).
+// A context is created once (e.g. per worker) and freed with `free_ctx`; a
+// connection is `close_tls`d after serving. The binding is synchronous and
+// single-threaded by contract; timeouts are the UNDERLYING socket's (set via `net`),
+// so a stalled handshake or read returns an error instead of blocking forever.
+
+// Build a server TLS context from the PEM certificate and private key at the given
+// paths. Returns an opaque context token (> 0), or a negative code on failure
+// (`-1` context alloc, `-2` bad/missing cert, `-3` bad/missing key, `-4` key does
+// not match cert). Free it with `free_ctx`.
+extern "C" fn cave_tls_server_ctx(cert: &bytes, key: &bytes) -> i64 = "cave_tls_server_ctx"
+
+// Wrap an accepted TCP socket `fd` in a TLS connection using `ctx` and perform the
+// server handshake under ONE absolute deadline of `timeout_ms` (the whole handshake
+// must finish within the budget; a client that trickles handshake bytes cannot
+// extend it). Returns an opaque connection token (> 0), or `-1`/`-2` on alloc or
+// handshake failure (including the deadline). On failure nothing is left to free; on
+// success `close_tls` it. The caller still owns and must `net::close` the `fd`.
+extern "C" fn cave_tls_accept(ctx: i64, fd: i32, timeout_ms: i32) -> i64 = "cave_tls_accept"
+
+// Shut down and free a TLS connection (sends a close-notify over the socket, then
+// frees the `SSL`). The caller closes the underlying `fd` AFTER this. Returns 0.
+extern "C" fn cave_tls_close(ssl: i64) -> i32 = "cave_tls_close"
+
+// Free a TLS context. Returns 0.
+extern "C" fn cave_tls_free_ctx(ctx: i64) -> i32 = "cave_tls_free_ctx"
+
+// Build a CLIENT context with peer verification; `ca` is a NUL-terminated CA path
+// (empty => system default store). Returns a context token or a negative code.
+extern "C" fn cave_tls_client_ctx(ca: &bytes) -> i64 = "cave_tls_client_ctx"
+
+// Client handshake over `fd` verifying the peer against `host` (NUL-terminated),
+// under one absolute deadline. Returns a connection token or a negative code.
+extern "C" fn cave_tls_connect(ctx: i64, fd: i32, host: &bytes, timeout_ms: i32) -> i64 = "cave_tls_connect"
+
+/// Build a server TLS context from the PEM certificate and private key files.
+/// Returns a context token (> 0) or a negative error code: `-1` the context
+/// could not be allocated, `-2` a bad or missing certificate, `-3` a bad or
+/// missing key, `-4` a key that does not match the certificate. A path containing
+/// a NUL byte is `-2` (certificate) or `-3` (key). The token is an
+/// opaque handle; pass it to `accept_tls` (or Granite's TLS accept loop) and
+/// `free_ctx` it on shutdown.
+pub fn server_ctx(cert_path: &str, key_path: &str) -> i64 {
+    var cb = to_cstr(cert_path)
+    var kb = to_cstr(key_path)
+    return cave_tls_server_ctx(&cb, &kb)
+}
+
+/// Wrap an accepted TCP `fd` in a TLS connection using `ctx`, performing the
+/// handshake under one absolute deadline of `timeout_ms`. Returns a connection token
+/// (> 0), or `-1` if it could not be allocated, or `-2` if the handshake failed or
+/// hit the deadline (for example, a client not speaking TLS, or one that
+/// stalls). On failure there is nothing to `close_tls`; still `net::close`
+/// the `fd`. The socket is left non-blocking, after a failed handshake too
+/// (`-1` usually comes before that change, but can also come after a completed
+/// handshake, out of memory registering the connection). `recv_tls` and
+/// `send_tls` drive their own deadlines, so there is no separate socket timeout
+/// to set, but plain `net` calls on the `fd` afterwards no longer wait: call
+/// `net::set_blocking` first if they should, after success or failure.
+pub fn accept_tls(ctx: i64, fd: i32, timeout_ms: i32) -> i64 {
+    return cave_tls_accept(ctx, fd, timeout_ms)
+}
+
+/// Shut down and free a TLS connection. Close the underlying `fd` afterwards.
+/// Shutting down writes a close-notify; `tls` writes with `MSG_NOSIGNAL`, so
+/// to a peer that has gone it fails quietly and never kills the process.
+/// Using the token afterwards (or a token not from `accept_tls`/`connect_tls`) is
+/// a runtime error, exit 134 (ADR 0153).
+pub fn close_tls(ssl: i64) -> i32 {
+    return cave_tls_close(ssl)
+}
+
+/// Free a TLS context (on server shutdown, or a client context after use).
+/// Connections already made from it stay usable. Using the context token
+/// afterwards is a runtime error, exit 134 (ADR 0153).
+pub fn free_ctx(ctx: i64) -> i32 {
+    return cave_tls_free_ctx(ctx)
+}
+
+/// Build a CLIENT TLS context that verifies the server certificate. `ca_path` is a
+/// PEM CA bundle to trust; an empty string uses the system default trust store.
+/// Returns a context token (> 0) or a negative error (`-1` alloc, `-2` bad CA file,
+/// including a path containing a NUL byte).
+pub fn client_ctx(ca_path: &str) -> i64 {
+    var ca = to_cstr(ca_path)
+    return cave_tls_client_ctx(&ca)
+}
+
+/// Connect `fd` as a TLS client using `ctx`, requiring the server certificate to be
+/// trusted AND to match `hostname` (also sent as SNI), with the handshake bounded by
+/// one absolute deadline of `timeout_ms`. `hostname` may be a DNS name or an IP
+/// literal; a trusted certificate whose names/addresses do not cover it is a `-3`
+/// mismatch either way. An empty `hostname`, or one containing a NUL byte, matches
+/// no certificate: `-3`. Returns a connection token (> 0) or a negative error: `-3`
+/// hostname/IP mismatch, `-2` other certificate failure, `-5` the handshake hit its
+/// absolute deadline, `-4` other handshake failure, `-1` alloc. On success
+/// `close_tls` it. As with `accept_tls`, the socket is left non-blocking, after a
+/// failure too (`-1` may or may not come before that change).
+pub fn connect_tls(ctx: i64, fd: i32, hostname: &str, timeout_ms: i32) -> i64 {
+    var h = to_cstr(hostname)
+    return cave_tls_connect(ctx, fd, &h, timeout_ms)
+}
+
+// The record layer (ADR 0167). The symbols are the ones Granite, the SMTP
+// client and the IMAP client already declare for themselves; these wrappers make
+// them part of `tls`'s public API.
+extern "C" fn cave_tls_recv(ssl: i64, buf: &mut bytes, timeout_ms: i32) -> i64
+extern "C" fn cave_tls_send(ssl: i64, buf: &bytes, off: i32, n: i32, timeout_ms: i32) -> i64
+
+/// Read decrypted bytes from a TLS connection into `buf`, at most `len(buf)`
+/// (size `buf` first, e.g. with `push`, as for `net::recv`; unlike `net::recv`,
+/// an empty `buf` gives `-1`). The whole call
+/// is bounded by one absolute deadline of `timeout_ms`, so a peer that
+/// trickles a record cannot stretch it. Returns the byte count (> 0), `0` when
+/// the peer sent a TLS close-notify, or `-1` on an error, an unclean close or
+/// the deadline (they are not told apart). A token not from
+/// `accept_tls`/`connect_tls`, or one already `close_tls`d, is a runtime error,
+/// exit 134 (ADR 0153).
+pub fn recv_tls(ssl: i64, buf: &mut bytes, timeout_ms: i32) -> i64 {
+    return cave_tls_recv(ssl, &mut *buf, timeout_ms)
+}
+
+extern "C" fn cave_tls_recv_status(ssl: i64, buf: &mut bytes, timeout_ms: i32) -> i64
+
+/// Like `recv_tls`, but tells its failures apart (ADR 0168). Returns the byte
+/// count (> 0), `0` for a TLS close-notify, `-2` when nothing arrived within
+/// `timeout_ms`, `-3` when the peer closed the connection without a
+/// close-notify (it may have been cut short), or `-1` for any other error,
+/// including an empty `buf` and a reset.
+pub fn recv_tls_status(ssl: i64, buf: &mut bytes, timeout_ms: i32) -> i64 {
+    return cave_tls_recv_status(ssl, &mut *buf, timeout_ms)
+}
+
+/// Write `n` bytes of `buf`, starting at `off`, to a TLS connection, under one
+/// absolute deadline of `timeout_ms`. A write is all or nothing: it returns `n`,
+/// or `-1` on an error or the deadline (also when `off`/`n` fall outside
+/// `buf`, and when `n` is 0). Token misuse is exit 134, as for `recv_tls`.
+/// Writing to a connection known to be broken (the peer reset it, or a read
+/// already saw it end without a close-notify) returns `-1`; as on any
+/// socket, a write just after the peer closes can still be accepted by the
+/// kernel. Every `tls` write uses `MSG_NOSIGNAL`, so no SIGPIPE is raised and
+/// `net::ignore_sigpipe()` is not needed for `tls`.
+pub fn send_tls(ssl: i64, buf: &bytes, off: i32, n: i32, timeout_ms: i32) -> i64 {
+    return cave_tls_send(ssl, buf, off, n, timeout_ms)
+}
+
+// A NUL-terminated byte copy of `s`, for the C path APIs.
+fn to_cstr(s: &str) -> bytes {
+    var out: bytes = seq_new()
+    let n = len(s)
+    var i = 0
+    while i < n {
+        push(out, s[i])
+        i = i + 1
+    }
+    push(out, 0)
+    return out
+}

@@ -1,0 +1,557 @@
+// `counts-tui` — a one-screen terminal dashboard for Maillog's five aggregate
+// counts, the first consumer of the `tui` library (ADR 0055). It fetches the
+// dashboard's read-only `GET /counts` endpoint (Granite, loopback) with the Fetch
+// Quarry (ADR 0056) — exercising both Quarries in one app and giving refresh a
+// bounded timeout — displays the five counters, and loops: `r` refreshes, `q` (or
+// Ctrl-C) quits, a terminal resize re-renders. If a refresh fails or times out, the
+// last successful counts stay on screen with a FAILED status, so a slow or
+// unreachable server never blanks the numbers. The terminal is restored on exit
+// (raw mode and the normal screen) via `tui::leave`.
+//
+//   counts-tui <port> [tick_ms] [timeout_ms] [ca]
+//       <port>        the loopback TCP port the dashboard's `serve` bound.
+//       [tick_ms]     the key-poll / resize-check tick (default 300).
+//       [timeout_ms]  the per-fetch timeout (default 2000).
+//       [ca]          a PEM certificate path: with it the viewer fetches over TLS
+//                     (`https://`), verifying the server certificate against <ca>;
+//                     without it, plaintext `http://`.
+//   counts-tui show <port> <ca> [timeout_ms]
+//       Headless: fetch `/counts` once (TLS when <ca> is a non-empty PEM path) and
+//       print the five counts, one per line — the same values the viewer displays,
+//       for scripting and verification.
+//   counts-tui parse <json>
+//       Diagnostic: parse a counts JSON body and print the five counts.
+//
+// Exit status: 0 on a clean quit / successful show, 1 on a show fetch/parse failure,
+// 2 on a usage error.
+
+use args::count
+use fetch::get
+use fetch::status
+use fetch::copy_body
+use fetch::default_options
+use fetch::Options
+use quartz::parse
+use quartz::get_u63
+use quartz::Doc
+use quartz::error_kind
+use quartz::error_offset
+use tui::enter
+use tui::leave
+use tui::rows
+use tui::cols
+use tui::clear
+use tui::move_to
+use tui::put
+use tui::num
+use tui::repeat
+use tui::render
+use tui::read_event
+use tui::key_up
+use tui::key_down
+use tui::Table
+use tui::table_new
+use tui::table_up
+use tui::table_down
+use tui::table_scroll
+use tui::table_render
+
+// The five aggregate counts (mirrors the dashboard's `/counts` JSON, in order).
+struct Counts {
+    sent: i64,
+    deferred: i64,
+    bounced: i64,
+    malformed: i64,
+    oversized: i64,
+}
+
+fn mk_counts() -> Counts {
+    return Counts { sent: 0, deferred: 0, bounced: 0, malformed: 0, oversized: 0 }
+}
+
+// Parse a non-negative decimal, or `dflt` if empty/non-digit/too long.
+fn parse_uint(b: &bytes, dflt: i64) -> i64 {
+    let n = len(b)
+    if n == 0 || n > 18 {
+        return dflt
+    }
+    var v: i64 = 0
+    var i = 0
+    while i < n {
+        let ch = b[i]
+        if ch < 48 || ch > 57 {
+            return dflt
+        }
+        v = v * 10 + ((ch - 48) as i64)
+        i = i + 1
+    }
+    return v
+}
+
+// Append the decimal text of a non-negative integer to a byte buffer.
+fn put_num(out: &mut bytes, n: i64) {
+    if n == 0 {
+        push(out, 48)
+        return
+    }
+    var digits: bytes = seq_new()
+    var v = n
+    while v > 0 {
+        push(digits, ((v % 10) + 48) as u8)
+        v = v / 10
+    }
+    var i = len(digits) - 1
+    while i >= 0 {
+        push(out, digits[i])
+        i = i - 1
+    }
+}
+
+// Append every byte of `s` to a byte buffer.
+fn put_str(out: &mut bytes, s: &str) {
+    var i = 0
+    while i < len(s) {
+        push(out, s[i])
+        i = i + 1
+    }
+}
+
+// Retrieve the five counters from a parsed Quartz document as nonnegative integers,
+// writing them into `out`. Returns false if any required top-level counter is absent
+// or is not a nonnegative integer (`get_u63` returns -1) — so a nested `"sent"`, a
+// string value, or a missing field all fail, leaving the caller's last good counts.
+fn counts_from_doc(doc: &Doc, out: &mut Counts) -> bool {
+    let f1 = "sent"
+    let s = get_u63(doc, &f1)
+    if s < 0 {
+        return false
+    }
+    let f2 = "deferred"
+    let d = get_u63(doc, &f2)
+    if d < 0 {
+        return false
+    }
+    let f3 = "bounced"
+    let b = get_u63(doc, &f3)
+    if b < 0 {
+        return false
+    }
+    let f4 = "malformed"
+    let m = get_u63(doc, &f4)
+    if m < 0 {
+        return false
+    }
+    let f5 = "oversized"
+    let o = get_u63(doc, &f5)
+    if o < 0 {
+        return false
+    }
+    out.sent = s
+    out.deferred = d
+    out.bounced = b
+    out.malformed = m
+    out.oversized = o
+    return true
+}
+
+// Parse a `/counts` JSON body with Quartz (a structural JSON reader) and extract the
+// five top-level counters. Returns true only on a well-formed document whose five
+// required counters are top-level nonnegative integers. A parse error (malformed
+// JSON, trailing garbage, duplicate keys, non-object top level) or
+// a missing/non-integer counter returns false, and the caller keeps its last good
+// counts. Structural parsing (not a text scan) means a counter name nested inside
+// another object or a string can never be mistaken for a top-level field.
+fn parse_body(body: &bytes, out: &mut Counts) -> bool {
+    match parse(body) {
+        Ok(doc) => {
+            return counts_from_doc(&doc, &mut *out)
+        }
+        Err(e) => {
+            return false
+        }
+    }
+}
+
+// Fetch `GET /counts` from the dashboard on 127.0.0.1:<port> with the Fetch Quarry
+// into `out`, bounded by `timeout_ms`. When `ca` is non-empty the request uses TLS
+// (`https://`), verifying the server certificate against the PEM bundle at `ca`;
+// when empty it is plaintext (`http://`). Returns true on a parsed 200 response;
+// false on a transport error, a timeout, a non-200 status, or an unparseable body
+// (the caller keeps its last good counts). Fetch gives refresh a tested, bounded
+// timeout: a server that accepts but never responds returns `Timeout` within budget.
+fn fetch_counts(port: i32, ca: &str, timeout_ms: i32, out: &mut Counts) -> bool {
+    var urlb: bytes = seq_new()
+    if len(ca) > 0 {
+        let scheme = "https://127.0.0.1:"
+        put_str(&mut urlb, &scheme)
+    } else {
+        let scheme = "http://127.0.0.1:"
+        put_str(&mut urlb, &scheme)
+    }
+    put_num(&mut urlb, port as i64)
+    let path = "/counts"
+    put_str(&mut urlb, &path)
+    if !is_utf8(urlb) {
+        return false
+    }
+    let url = to_str(urlb)
+    var noh: [bytes] = seq_new()
+    var opts = default_options()
+    opts.timeout_ms = timeout_ms as i64
+    if len(ca) > 0 {
+        var cab: bytes = seq_new()
+        var i = 0
+        while i < len(ca) {
+            push(cab, ca[i])
+            i = i + 1
+        }
+        opts.ca = cab
+    }
+    match get(&url, &noh, &opts) {
+        Ok(resp) => {
+            if status(&resp) != 200 {
+                return false
+            }
+            var body: bytes = seq_new()
+            copy_body(&resp, &mut body)
+            return parse_body(&body, &mut *out)
+        }
+        Err(e) => {
+            return false
+        }
+    }
+}
+
+// Build one table row line: `label` left-padded to a fixed column, then the value
+// (or `-` before the first successful fetch). The table's selection marker is added
+// by `table_render`, so a row line here is just its text.
+fn make_row(label: &str, v: i64, have: bool) -> bytes {
+    var row: bytes = seq_new()
+    put_str(&mut row, label)
+    var pad = 13 - (len(label) as i32)
+    while pad > 0 {
+        push(row, 32)
+        pad = pad - 1
+    }
+    if have {
+        put_num(&mut row, v)
+    } else {
+        push(row, 45) // '-'
+    }
+    return row
+}
+
+// Build the five counter rows (sent, deferred, bounced, malformed, oversized) as a
+// list of formatted lines for the table.
+fn build_rows(c: &Counts, have: bool) -> [bytes] {
+    var rows: [bytes] = seq_new()
+    let l_sent = "sent"
+    push(rows, make_row(&l_sent, c.sent, have))
+    let l_def = "deferred"
+    push(rows, make_row(&l_def, c.deferred, have))
+    let l_bnc = "bounced"
+    push(rows, make_row(&l_bnc, c.bounced, have))
+    let l_mal = "malformed"
+    push(rows, make_row(&l_mal, c.malformed, have))
+    let l_ovr = "oversized"
+    push(rows, make_row(&l_ovr, c.oversized, have))
+    return rows
+}
+
+// The first terminal row the table body occupies.
+fn table_start() -> i32 {
+    return 4
+}
+
+// How many table rows the terminal can show: everything between the table's start
+// row and the status/footer at the bottom. At least 1.
+fn viewport_rows(rheight: i32) -> i32 {
+    var v = rheight - table_start() - 1
+    if v < 1 {
+        v = 1
+    }
+    return v
+}
+
+// Render the whole screen into a frame buffer: title, rule, the scrollable counter
+// table (selection preserved in `t`), a status line, and a footer with the live
+// size. `table_scroll` has already been applied for this `viewport`.
+fn render_screen(out: &mut bytes, t: &Table, c: &Counts, have: bool, ok: bool, cwidth: i32, rheight: i32, refreshes: i32) {
+    clear(&mut *out)
+    move_to(&mut *out, 1, 3)
+    let title = "Cave Dashboard: /counts"
+    put(&mut *out, &title)
+    move_to(&mut *out, 2, 1)
+    repeat(&mut *out, 45, cwidth) // '-' rule across the width
+    var rows = build_rows(c, have)
+    let viewport = viewport_rows(rheight)
+    table_render(&mut *out, t, &rows, table_start(), viewport)
+    let status_row = rheight - 1
+    move_to(&mut *out, status_row, 3)
+    if !have {
+        let s = "no data yet"
+        put(&mut *out, &s)
+    } else {
+        if ok {
+            let s = "refresh OK"
+            put(&mut *out, &s)
+        } else {
+            let s = "refresh FAILED - showing last good"
+            put(&mut *out, &s)
+        }
+    }
+    let rs = "  (refreshes: "
+    put(&mut *out, &rs)
+    num(&mut *out, refreshes as i64)
+    let rc = ")"
+    put(&mut *out, &rc)
+    move_to(&mut *out, rheight, 3)
+    let f = "up/down   r: refresh   q: quit    size "
+    put(&mut *out, &f)
+    num(&mut *out, cwidth as i64)
+    let x = "x"
+    put(&mut *out, &x)
+    num(&mut *out, rheight as i64)
+}
+
+// Copy the five fields of `src` into `dst`.
+fn copy_counts(dst: &mut Counts, src: &Counts) {
+    dst.sent = src.sent
+    dst.deferred = src.deferred
+    dst.bounced = src.bounced
+    dst.malformed = src.malformed
+    dst.oversized = src.oversized
+}
+
+fn run(port: i32, ca: &str, tick_ms: i32, timeout_ms: i32) -> i32 {
+    let _e = enter()
+    var last = mk_counts()
+    var have = false
+    var ok = false
+    var refreshes = 0
+    // Selection state lives in the table, SEPARATE from the fetched data, so it
+    // survives refreshes (the five counters are the rows).
+    var table = table_new(5)
+    // Initial fetch.
+    var t0 = mk_counts()
+    if fetch_counts(port, ca, timeout_ms, &mut t0) {
+        copy_counts(&mut last, &t0)
+        have = true
+        ok = true
+    }
+    refreshes = refreshes + 1
+
+    var prev_rows = 0 - 1
+    var prev_cols = 0 - 1
+    var dirty = true
+    var running = true
+    while running {
+        let r = rows()
+        let c = cols()
+        if r != prev_rows || c != prev_cols {
+            dirty = true
+            prev_rows = r
+            prev_cols = c
+        }
+        if dirty {
+            // Scroll so the selection stays visible at the current size, then draw.
+            table_scroll(&mut table, viewport_rows(r))
+            var frame: bytes = seq_new()
+            render_screen(&mut frame, &table, &last, have, ok, c, r, refreshes)
+            let _w = render(&frame)
+            dirty = false
+        }
+        let k = read_event(tick_ms)
+        // 'q' (113) or Ctrl-C (3). In raw mode ISIG is off, so Ctrl-C arrives as a
+        // byte, not a signal; handle it exactly like 'q' so the terminal is still
+        // restored (leave() runs after the loop).
+        if k == 113 || k == 3 {
+            running = false
+        } else {
+            if k == key_up() {
+                table_up(&mut table)
+                dirty = true
+            }
+            if k == key_down() {
+                table_down(&mut table)
+                dirty = true
+            }
+            if k == 114 {
+                // 'r' — refresh; keep the last good counts on failure/timeout. The
+                // selection is untouched, so it is preserved across the refresh.
+                var t = mk_counts()
+                if fetch_counts(port, ca, timeout_ms, &mut t) {
+                    copy_counts(&mut last, &t)
+                    have = true
+                    ok = true
+                } else {
+                    ok = false
+                }
+                refreshes = refreshes + 1
+                dirty = true
+            }
+            if k == 0 - 2 {
+                // End of input (the controlling terminal closed): exit cleanly.
+                running = false
+            }
+        }
+    }
+    let _l = leave()
+    return 0
+}
+
+// The `parse` diagnostic verb: parse a JSON counts body (argv) with Quartz and print
+// the five values (sent, deferred, bounced, malformed, oversized), one per line, on
+// full success (exit 0). On a Quartz parse error it prints the error kind and byte
+// offset (two lines) and exits 1; on a well-formed document missing a required
+// counter, or with one that is not a nonnegative integer of at most 18 digits, it
+// prints nothing and exits 1. Lets a test exercise the structural reader
+// (reordering, nested keys, duplicates, out-of-range counters, trailing garbage)
+// without a terminal.
+// Headless: fetch `/counts` once (over TLS when `ca` is non-empty) and print the five
+// counts, one per line — the same values the interactive display shows. Used by the
+// demo to verify the served counts without a terminal. Exit 0 on success, 1 on a fetch
+// or parse failure.
+fn run_show(port: i32, ca: &str, timeout_ms: i32) -> i32 {
+    var c = mk_counts()
+    if fetch_counts(port, ca, timeout_ms, &mut c) {
+        print(c.sent)
+        print(c.deferred)
+        print(c.bounced)
+        print(c.malformed)
+        print(c.oversized)
+        return 0
+    }
+    return 1
+}
+
+fn run_parse(json: &bytes) -> i32 {
+    match parse(json) {
+        Ok(doc) => {
+            var c = mk_counts()
+            if counts_from_doc(&doc, &mut c) {
+                print(c.sent)
+                print(c.deferred)
+                print(c.bounced)
+                print(c.malformed)
+                print(c.oversized)
+                return 0
+            }
+            return 1
+        }
+        Err(e) => {
+            print(error_kind(e))
+            print(error_offset(e))
+            return 1
+        }
+    }
+}
+
+// Whether byte buffer `b` equals the text `s`.
+fn bytes_eq_str(b: &bytes, s: &str) -> bool {
+    if len(b) != len(s) {
+        return false
+    }
+    var i = 0
+    while i < len(b) {
+        if b[i] != s[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn main() -> i32 {
+    let argc = count()
+    if argc < 2 {
+        return 2
+    }
+    var pb: bytes = seq_new()
+    let g = args::get(1, &mut pb)
+    if !g {
+        return 2
+    }
+    // Diagnostic: `counts-tui parse <json>` parses a counts body by field name.
+    let v_parse = "parse"
+    if bytes_eq_str(&pb, &v_parse) {
+        if argc < 3 {
+            return 2
+        }
+        var jb: bytes = seq_new()
+        let gj = args::get(2, &mut jb)
+        if !gj {
+            return 2
+        }
+        return run_parse(&jb)
+    }
+    // Headless: `counts-tui show <port> <ca> [timeout_ms]` fetches once (TLS when <ca>
+    // is a non-empty PEM path, else plaintext) and prints the five counts. For the demo
+    // to verify the served counts without a terminal.
+    let v_show = "show"
+    if bytes_eq_str(&pb, &v_show) {
+        if argc < 4 {
+            return 2
+        }
+        var sp: bytes = seq_new()
+        var sca: bytes = seq_new()
+        let g_sp = args::get(2, &mut sp)
+        let g_ca = args::get(3, &mut sca)
+        if !g_sp || !g_ca || !is_utf8(sp) || !is_utf8(sca) {
+            return 2
+        }
+        let sport = parse_uint(&sp, 0) as i32
+        if sport <= 0 {
+            return 2
+        }
+        var sto = 2000
+        if argc >= 5 {
+            var stb: bytes = seq_new()
+            let g_to = args::get(4, &mut stb)
+            if g_to {
+                sto = parse_uint(&stb, 2000) as i32
+            }
+        }
+        if sto < 1 {
+            sto = 1
+        }
+        let sca_s = to_str(sca)
+        return run_show(sport, &sca_s, sto)
+    }
+    let port = parse_uint(&pb, 0) as i32
+    if port <= 0 {
+        return 2
+    }
+    var tick_ms = 300
+    if argc >= 3 {
+        var tb: bytes = seq_new()
+        let gt = args::get(2, &mut tb)
+        if gt {
+            tick_ms = parse_uint(&tb, 300) as i32
+        }
+    }
+    if tick_ms < 1 {
+        tick_ms = 1
+    }
+    var timeout_ms = 2000
+    if argc >= 4 {
+        var ob: bytes = seq_new()
+        let go = args::get(3, &mut ob)
+        if go {
+            timeout_ms = parse_uint(&ob, 2000) as i32
+        }
+    }
+    if timeout_ms < 1 {
+        timeout_ms = 1
+    }
+    // Optional <ca> (argv 4): a PEM path makes the interactive viewer use TLS.
+    var cab: bytes = seq_new()
+    if argc >= 5 {
+        let gc = args::get(4, &mut cab)
+        if !gc || !is_utf8(cab) {
+            return 2
+        }
+    }
+    let ca = to_str(cab)
+    return run(port, &ca, tick_ms, timeout_ms)
+}

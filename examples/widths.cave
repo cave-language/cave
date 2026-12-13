@@ -1,0 +1,14 @@
+// Integer widths and bidirectional literal typing.
+//
+// A literal takes its type from context: `big` is i64 because of the
+// annotation, and the literal `1` in `big + 1` is typed i64 to match `big`.
+// There is no implicit conversion between i32 and i64.
+fn main() -> i32 {
+    let big: i64 = 3000000000
+    let next: i64 = big + 1
+    print(next) // prints 3000000001
+
+    let small = 7 // defaults to i32
+    print(small * small) // prints 49
+    return 0
+}

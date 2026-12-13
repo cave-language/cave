@@ -1,0 +1,993 @@
+// `dashboard` CLI — the end-to-end storage path for Maillog's aggregate counts.
+//
+//   dashboard end2end <logfile> <db> <label>
+//       Count delivery events in <logfile> with Maillog, store them in the
+//       SQLite database <db> under <label>, then reopen the database and read
+//       them back, printing the five counts (sent, deferred, bounced, malformed,
+//       oversized), one per line.
+//   dashboard store <db> <label> <sent> <deferred> <bounced> <malformed> <oversized>
+//       Store the given counts. Prints the result code (0 = ok).
+//   dashboard load <db> <label>
+//       Print the five stored counts for <label>, or exit 2 if none.
+//   dashboard storeneg <db> <label>
+//       Attempt to store a negative count (rejected by the schema's CHECK): the
+//       transaction rolls back. Prints the SQLite result code.
+//   dashboard pairbad <db> <label1> <label2>
+//       Store two rows in ONE transaction where the second is invalid: both roll
+//       back. Prints the SQLite result code.
+//   dashboard serve <db> <label> <portfile> [timeout_ms] [workers] [fork_delay_ms]
+//                    [mode] [max_reqs] [idle_ms]
+//       mode selects the /counts route: 0 open-per-request, 1 reuse connection
+//       (prepare per request), 2 fixed/no-SQLite, 3 reuse connection + cached
+//       prepared statement (default). max_reqs (default 1)
+//       enables bounded keep-alive: up to that many bodyless GETs per connection,
+//       with idle_ms (default 5000) between them.
+//   dashboard reuse_check <db> <label> <readyfile> <gofile>
+//       Verify a reused connection: read, signal <readyfile>, wait for <gofile>
+//       (another process commits meanwhile), read again on the same connection,
+//       close. Prints both reads; exit 0 if the connection closed cleanly.
+//       Serve one read-only HTTP endpoint on loopback (Granite): GET /counts
+//       returns the five stored counts for <label> as JSON (404 if no row),
+//       with 400/431/408 for a malformed, oversized, or timed-out request.
+//       `timeout_ms` (default 5000) bounds the whole header read and whole
+//       response write, so a slow/stalled client cannot wedge a worker.
+//       `workers` (default 1): with >1, preforks that many worker processes
+//       sharing the listener (each its own SQLite connection per request) plus a
+//       supervisor that reaps dead workers; workers die with the server.
+//       `fork_delay_ms` (default 0) is a test knob that delays each worker before
+//       it arms its parent-death signal, to exercise the fork/arm race.
+//       Writes the bound port to <portfile>, then serves until killed.
+//
+// Exit status: 0 on success, 1 on a storage/read error, 2 on a usage error (or
+// `load` with no matching row).
+
+use args::count
+use args::get
+use fs::create_file
+use fs::write_file
+use fs::open_file
+use proc::sleep_ms
+use sqlite::Db
+use sqlite::Stmt
+use sqlite::open
+use sqlite::close
+use sqlite::finalize
+use maillog::empty_counts
+use maillog::count_path
+use dashboard::Counts
+use dashboard::counts
+use dashboard::zero_counts
+use dashboard::store_counts
+use dashboard::store_pair
+use dashboard::load_counts
+use dashboard::load_counts_conn
+use dashboard::load_counts_stmt
+use dashboard::prepare_counts
+use granite::listen
+use granite::port_of
+use granite::accept_conn
+use granite::close_conn
+use granite::close_conn_graceful
+use granite::prefork
+use granite::supervise
+use granite::read_request
+use granite::respond
+use granite::set_send_buffer
+use granite::append_str
+use granite::append_decimal
+use granite::Conn
+use granite::conn_plain
+use granite::conn_tls
+use granite::conn_fd
+use tls::server_ctx
+use tls::accept_tls
+use tls::close_tls
+use tls::free_ctx
+use net::set_blocking
+
+fn bytes_eq(a: &bytes, b: &bytes) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    var k = 0
+    while k < len(a) {
+        if a[k] != b[k] {
+            return false
+        }
+        k = k + 1
+    }
+    return true
+}
+
+// Parse a non-negative decimal, or `dflt` if empty/non-digit/too long.
+fn parse_uint(b: &bytes, dflt: i64) -> i64 {
+    let n = len(b)
+    if n == 0 || n > 18 {
+        return dflt
+    }
+    var v: i64 = 0
+    var i = 0
+    while i < n {
+        let ch = b[i]
+        if ch < 48 || ch > 57 {
+            return dflt
+        }
+        v = v * 10 + ((ch - 48) as i64)
+        i = i + 1
+    }
+    return v
+}
+
+fn print_counts(c: &Counts) {
+    print(c.sent)
+    print(c.deferred)
+    print(c.bounced)
+    print(c.malformed)
+    print(c.oversized)
+}
+
+// Whether byte buffer `b` equals the text `s`.
+fn bytes_eq_str(b: &bytes, s: &str) -> bool {
+    if len(b) != len(s) {
+        return false
+    }
+    var i = 0
+    while i < len(b) {
+        if b[i] != s[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Write the decimal of `port` to a fresh file, so a client can learn the
+// OS-assigned port the server bound.
+fn write_port_file(path: &str, port: i32) {
+    var b: bytes = seq_new()
+    append_decimal(&mut b, port as i64)
+    let opened = create_file(path)
+    match opened {
+        Ok(f) => {
+            let _w = write_file(&f, &b)
+        }
+        Err(e) => {}
+    }
+}
+
+// Append one JSON `"name":value` field (with a leading comma when `comma`).
+fn append_field(out: &mut bytes, name: &str, val: i64, comma: bool) {
+    if comma {
+        push(out, 44)
+    }
+    push(out, 34)
+    append_str(&mut *out, name)
+    push(out, 34)
+    push(out, 58)
+    append_decimal(&mut *out, val)
+}
+
+// Build the counts JSON object into `out`:
+//   {"sent":N,"deferred":N,"bounced":N,"malformed":N,"oversized":N}
+fn build_json(c: &Counts, out: &mut bytes) {
+    push(out, 123)
+    let n1 = "sent"
+    append_field(&mut *out, &n1, c.sent, false)
+    let n2 = "deferred"
+    append_field(&mut *out, &n2, c.deferred, true)
+    let n3 = "bounced"
+    append_field(&mut *out, &n3, c.bounced, true)
+    let n4 = "malformed"
+    append_field(&mut *out, &n4, c.malformed, true)
+    let n5 = "oversized"
+    append_field(&mut *out, &n5, c.oversized, true)
+    push(out, 125)
+}
+
+fn send_json(conn: &Conn, timeout_ms: i32, c: &Counts, keep: bool) -> i32 {
+    var body: bytes = seq_new()
+    build_json(c, &mut body)
+    let reason = "OK"
+    let ct = "application/json"
+    return respond(conn, timeout_ms, 200, &reason, &ct, &body, keep)
+}
+
+// Send a short plain-text response (a trailing newline is appended to the text).
+fn send_plain(conn: &Conn, timeout_ms: i32, status: i32, reason: &str, text: &str, keep: bool) -> i32 {
+    var body: bytes = seq_new()
+    append_str(&mut body, text)
+    push(body, 10)
+    let ct = "text/plain"
+    return respond(conn, timeout_ms, status, reason, &ct, &body, keep)
+}
+
+// Diagnostic endpoint for the write path (GET /bulk): a 1 MiB response sent over
+// a connection whose send buffer is capped small, so a slow-reading client makes
+// the write block and reveals that the whole-response deadline bounds it.
+fn send_bulk(conn: &Conn, timeout_ms: i32) -> i32 {
+    let _s = set_send_buffer(conn, 16384)
+    var body: bytes = seq_new()
+    var i = 0
+    while i < 1048576 {
+        push(body, 65)
+        i = i + 1
+    }
+    let reason = "OK"
+    let ct = "text/plain"
+    return respond(conn, timeout_ms, 200, &reason, &ct, &body, false)
+}
+
+// A fixed /counts-shaped response that touches no database — the benchmark's
+// route 1. The counts match the benchmark seed so the body is byte-identical to a
+// real /counts response, isolating Granite's request path from any SQLite cost.
+fn send_fixed(conn: &Conn, timeout_ms: i32, keep: bool) -> i32 {
+    let c = counts(1577501, 8737, 1131, 0, 0)
+    return send_json(conn, timeout_ms, &c, keep)
+}
+
+// Send an error response for a non-200 read status; errors always close.
+fn send_error(conn: &Conn, timeout_ms: i32, st: i32) -> i32 {
+    if st == 431 {
+        let r = "Request Header Fields Too Large"
+        let t = "header too large"
+        return send_plain(conn, timeout_ms, 431, &r, &t, false)
+    }
+    if st == 408 {
+        let r = "Request Timeout"
+        let t = "request timeout"
+        return send_plain(conn, timeout_ms, 408, &r, &t, false)
+    }
+    let r = "Bad Request"
+    let t = "bad request"
+    return send_plain(conn, timeout_ms, 400, &r, &t, false)
+}
+
+// Respond to a GET /counts with the fetched counts (or 404, which closes).
+fn reply_counts(conn: &Conn, timeout_ms: i32, found: i32, out: &Counts, keep: bool) {
+    if found == 1 {
+        let _r = send_json(conn, timeout_ms, out, keep)
+    } else {
+        let r = "Not Found"
+        let t = "no counts"
+        let _r = send_plain(conn, timeout_ms, 404, &r, &t, false)
+    }
+}
+
+// Reply to a non-/counts request (the /bulk diagnostic or a 404); both close.
+fn reply_other(conn: &Conn, timeout_ms: i32, method: &bytes, target: &bytes) {
+    let getm = "GET"
+    let bulkp = "/bulk"
+    if bytes_eq_str(method, &getm) && bytes_eq_str(target, &bulkp) {
+        let _r = send_bulk(conn, timeout_ms)
+    } else {
+        let r = "Not Found"
+        let t = "no counts"
+        let _r = send_plain(conn, timeout_ms, 404, &r, &t, false)
+    }
+}
+
+// Whether a request is GET /counts.
+fn is_counts(method: &bytes, target: &bytes) -> bool {
+    let getm = "GET"
+    let countsp = "/counts"
+    return bytes_eq_str(method, &getm) && bytes_eq_str(target, &countsp)
+}
+
+// Serve one connection, with bounded keep-alive: up to `max_reqs` bodyless GETs,
+// each bounded by `timeout_ms`, with up to `idle_ms` of idle between them. `fixed`
+// chooses route 1 (no SQLite) vs route 0 (open per request). The carry buffer
+// retains bytes of a pipelined next request. Closes the connection on exit.
+fn serve_conn(conn: &Conn, timeout_ms: i32, idle_ms: i32, max_reqs: i32, dbp: &str, lab: &str, fixed: bool) {
+    var carry: bytes = seq_new()
+    var served = 0
+    var open_c = true
+    while open_c {
+        var method: bytes = seq_new()
+        var target: bytes = seq_new()
+        let first = served == 0
+        let st = read_request(conn, timeout_ms, idle_ms, first, &mut carry, &mut method, &mut target)
+        if st == 0 {
+            open_c = false
+        } else {
+            served = served + 1
+            var keep = false
+            if st == 200 || st == 205 {
+                if is_counts(&method, &target) {
+                    if fixed {
+                        keep = st == 200 && served < max_reqs
+                        let _r = send_fixed(conn, timeout_ms, keep)
+                    } else {
+                        var out = zero_counts()
+                        let f = load_counts(dbp, lab, &mut out)
+                        keep = st == 200 && served < max_reqs && f == 1
+                        reply_counts(conn, timeout_ms, f, &out, keep)
+                    }
+                } else {
+                    reply_other(conn, timeout_ms, &method, &target)
+                }
+            } else {
+                let _e = send_error(conn, timeout_ms, st)
+            }
+            if !keep {
+                open_c = false
+            }
+        }
+    }
+}
+
+// Keep-alive connection loop reusing one SQLite connection `rdb` (route 1 default,
+// mode 1). Statement prep is identical to `serve_conn`; only the per-request
+// open/close is gone.
+fn serve_conn_reuse(conn: &Conn, timeout_ms: i32, idle_ms: i32, max_reqs: i32, rdb: &Db, lab: &str) {
+    var carry: bytes = seq_new()
+    var served = 0
+    var open_c = true
+    while open_c {
+        var method: bytes = seq_new()
+        var target: bytes = seq_new()
+        let first = served == 0
+        let st = read_request(conn, timeout_ms, idle_ms, first, &mut carry, &mut method, &mut target)
+        if st == 0 {
+            open_c = false
+        } else {
+            served = served + 1
+            var keep = false
+            if st == 200 || st == 205 {
+                if is_counts(&method, &target) {
+                    var out = zero_counts()
+                    let f = load_counts_conn(rdb, lab, &mut out)
+                    keep = st == 200 && served < max_reqs && f == 1
+                    reply_counts(conn, timeout_ms, f, &out, keep)
+                } else {
+                    reply_other(conn, timeout_ms, &method, &target)
+                }
+            } else {
+                let _e = send_error(conn, timeout_ms, st)
+            }
+            if !keep {
+                open_c = false
+            }
+        }
+    }
+}
+
+fn accept_loop(lfd: i32, timeout_ms: i32, idle_ms: i32, max_reqs: i32, dbp: &str, lab: &str, fixed: bool) -> i32 {
+    var running = true
+    while running {
+        let fd = accept_conn(lfd)
+        if fd < 0 {
+            running = false
+        } else {
+            let conn = conn_plain(fd)
+            serve_conn(&conn, timeout_ms, idle_ms, max_reqs, dbp, lab, fixed)
+            let _c = close_conn_graceful(fd, 1000)   // ADR 0157
+        }
+    }
+    let _cl = close_conn(lfd)
+    return 0
+}
+
+fn accept_loop_reuse(lfd: i32, timeout_ms: i32, idle_ms: i32, max_reqs: i32, rdb: &Db, lab: &str) -> i32 {
+    var running = true
+    while running {
+        let fd = accept_conn(lfd)
+        if fd < 0 {
+            running = false
+        } else {
+            let conn = conn_plain(fd)
+            serve_conn_reuse(&conn, timeout_ms, idle_ms, max_reqs, rdb, lab)
+            let _c = close_conn_graceful(fd, 1000)   // ADR 0157
+        }
+    }
+    let _cl = close_conn(lfd)
+    return 0
+}
+
+// Keep-alive connection loop reusing one SQLite connection AND one cached prepared
+// statement `cst` (route 1, mode 3): prepared once per worker after fork, bound and
+// reset per request by `load_counts_stmt`. The only difference from
+// `serve_conn_reuse` is the removal of the per-request prepare/finalize.
+fn serve_conn_cached(conn: &Conn, timeout_ms: i32, idle_ms: i32, max_reqs: i32, cst: &Stmt, lab: &str) {
+    var carry: bytes = seq_new()
+    var served = 0
+    var open_c = true
+    while open_c {
+        var method: bytes = seq_new()
+        var target: bytes = seq_new()
+        let first = served == 0
+        let rst = read_request(conn, timeout_ms, idle_ms, first, &mut carry, &mut method, &mut target)
+        if rst == 0 {
+            open_c = false
+        } else {
+            served = served + 1
+            var keep = false
+            if rst == 200 || rst == 205 {
+                if is_counts(&method, &target) {
+                    var out = zero_counts()
+                    let f = load_counts_stmt(cst, lab, &mut out)
+                    keep = rst == 200 && served < max_reqs && f == 1
+                    reply_counts(conn, timeout_ms, f, &out, keep)
+                } else {
+                    reply_other(conn, timeout_ms, &method, &target)
+                }
+            } else {
+                let _e = send_error(conn, timeout_ms, rst)
+            }
+            if !keep {
+                open_c = false
+            }
+        }
+    }
+}
+
+// The cached-statement accept loop, over either transport. `ctx` of 0 serves
+// plaintext; a nonzero TLS context wraps each accepted socket in a TLS connection
+// (ADR 0060). The handshake is bounded by the socket timeout, so a client that
+// stalls mid-handshake fails and frees the worker instead of blocking it; with more
+// than one worker another client connects to a free worker meanwhile. Cleanup is
+// uniform here (not in `serve_conn_cached`): a TLS connection is `close_tls`d before
+// the underlying `fd` is closed, so the close-notify goes out over a live socket.
+fn accept_loop_cached(lfd: i32, timeout_ms: i32, idle_ms: i32, max_reqs: i32, cst: &Stmt, lab: &str, ctx: i64) -> i32 {
+    var running = true
+    while running {
+        let fd = accept_conn(lfd)
+        if fd < 0 {
+            running = false
+        } else {
+            if ctx == 0 {
+                let conn = conn_plain(fd)
+                serve_conn_cached(&conn, timeout_ms, idle_ms, max_reqs, cst, lab)
+                let _c = close_conn_graceful(fd, 1000)   // ADR 0157
+            } else {
+                // One absolute deadline bounds the whole handshake (a trickling
+                // client cannot extend it); the socket is left non-blocking and
+                // Granite's TLS reads/writes carry their own per-phase deadlines.
+                let ssl = accept_tls(ctx, fd, timeout_ms)
+                if ssl < 0 {
+                    let _c = close_conn(fd)
+                } else {
+                    let conn = conn_tls(fd, ssl)
+                    serve_conn_cached(&conn, timeout_ms, idle_ms, max_reqs, cst, lab)
+                    let _ct = close_tls(ssl)
+                    // The close-notify is out; back to blocking mode so the
+                    // graceful drain waits for the client (ADR 0157).
+                    let _b = set_blocking(fd)
+                    let _c = close_conn_graceful(fd, 1000)
+                }
+            }
+        }
+    }
+    let _cl = close_conn(lfd)
+    return 0
+}
+
+// One read-only HTTP server. `mode` selects the /counts storage route:
+//   0 = open a SQLite connection per request; 1 = one connection per worker opened
+//   after fork (reuse), preparing the SELECT per request; 2 = a fixed response, no
+//   SQLite; 3 = reuse plus one cached prepared statement per worker (the default).
+// `timeout_ms` bounds the whole header read and whole response write; `workers`
+// preforks that many workers plus a reaping supervisor. `max_reqs` > 1 enables
+// bounded keep-alive (up to that many bodyless GETs per connection), with up to
+// `idle_ms` idle between requests.
+fn run_server(dbp: &str, lab: &str, portfile: &str, timeout_ms: i32, workers: i32, fork_delay_ms: i32, mode: i32, max_reqs: i32, idle_ms: i32, cert: &str, key: &str) -> i32 {
+    let lfd = listen(0)
+    if lfd < 0 {
+        return 1
+    }
+    let port = port_of(lfd)
+    write_port_file(portfile, port)
+    let role = prefork(workers, fork_delay_ms)
+    if role == 0 {
+        return supervise(lfd)
+    }
+    // TLS (ADR 0060): a certificate+key selects HTTPS, served over the cached path.
+    // The TLS context is built per worker (after fork); each connection is wrapped
+    // and torn down in the accept loop. Granite does the HTTP; only the record layer
+    // is TLS.
+    if len(cert) > 0 {
+        let ctx = server_ctx(cert, key)
+        if ctx < 0 {
+            let _cl = close_conn(lfd)
+            return 1
+        }
+        let opened = open(dbp)
+        match opened {
+            Ok(db) => {
+                let prepd = prepare_counts(&db)
+                match prepd {
+                    Ok(cst) => {
+                        let rc = accept_loop_cached(lfd, timeout_ms, idle_ms, max_reqs, &cst, lab, ctx)
+                        let _f = finalize(cst)
+                        let _c = close(db)
+                        let _fc = free_ctx(ctx)
+                        return rc
+                    }
+                    Err(e) => {
+                        let _c = close(db)
+                        let _fc = free_ctx(ctx)
+                        let _cl = close_conn(lfd)
+                        return 1
+                    }
+                }
+            }
+            Err(e) => {
+                let _fc = free_ctx(ctx)
+                let _cl = close_conn(lfd)
+                return 1
+            }
+        }
+    }
+    // Worker. Mode 1 opens one SQLite connection now (after fork) and reuses it,
+    // preparing the SELECT per request.
+    if mode == 1 {
+        let opened = open(dbp)
+        match opened {
+            Ok(db) => {
+                let rc = accept_loop_reuse(lfd, timeout_ms, idle_ms, max_reqs, &db, lab)
+                let _c = close(db)
+                return rc
+            }
+            Err(e) => {
+                let _cl = close_conn(lfd)
+                return 1
+            }
+        }
+    }
+    // Mode 3 additionally prepares one cached statement per worker (after fork),
+    // bound and reset per request; finalized on shutdown.
+    if mode == 3 {
+        let opened = open(dbp)
+        match opened {
+            Ok(db) => {
+                let prepd = prepare_counts(&db)
+                match prepd {
+                    Ok(cst) => {
+                        let rc = accept_loop_cached(lfd, timeout_ms, idle_ms, max_reqs, &cst, lab, 0)
+                        let _f = finalize(cst)
+                        let _c = close(db)
+                        return rc
+                    }
+                    Err(e) => {
+                        let _c = close(db)
+                        let _cl = close_conn(lfd)
+                        return 1
+                    }
+                }
+            }
+            Err(e) => {
+                let _cl = close_conn(lfd)
+                return 1
+            }
+        }
+    }
+    let fixed = mode == 2
+    return accept_loop(lfd, timeout_ms, idle_ms, max_reqs, dbp, lab, fixed)
+}
+
+// Whether a file exists (used to poll for a handshake file).
+fn file_exists(path: &str) -> bool {
+    let o = open_file(path)
+    match o {
+        Ok(f) => {
+            return true
+        }
+        Err(e) => {
+            return false
+        }
+    }
+}
+
+// Write the decimal of `n` to a fresh file.
+fn write_decimal_file(path: &str, n: i64) {
+    var b: bytes = seq_new()
+    append_decimal(&mut b, n)
+    let opened = create_file(path)
+    match opened {
+        Ok(f) => {
+            let _w = write_file(&f, &b)
+        }
+        Err(e) => {}
+    }
+}
+
+// Verify a reused connection: open once, read `sent`, signal ready, wait for `go`
+// (another process commits an update in between), read again on the SAME
+// connection, close, and print both reads. The second read must see the committed
+// update, and a `0` exit confirms the connection closed cleanly.
+fn reuse_check(dbp: &str, lab: &str, readyf: &str, gof: &str) -> i32 {
+    let opened = open(dbp)
+    match opened {
+        Ok(db) => {
+            var o1 = zero_counts()
+            let _f1 = load_counts_conn(&db, lab, &mut o1)
+            write_decimal_file(readyf, o1.sent)
+            var waiting = true
+            while waiting {
+                if file_exists(gof) {
+                    waiting = false
+                } else {
+                    let _s = sleep_ms(20)
+                }
+            }
+            var o2 = zero_counts()
+            let _f2 = load_counts_conn(&db, lab, &mut o2)
+            let rc = close(db)
+            print(o1.sent)
+            print(o2.sent)
+            if rc == 0 {
+                return 0
+            }
+            return 1
+        }
+        Err(e) => {
+            return 1
+        }
+    }
+}
+
+// Verify a per-worker CACHED prepared statement: prepare once, read `sent` (which
+// resets the statement), signal ready, wait for `go` (another process commits an
+// update in between), read again on the SAME cached statement, finalize, close,
+// and print both reads. The second read seeing the committed update proves the
+// statement was reset after the first read (an un-reset statement would step past
+// its one row to DONE and report no row); a `0` exit confirms a clean finalize and
+// close.
+fn cached_check(dbp: &str, lab: &str, readyf: &str, gof: &str) -> i32 {
+    let opened = open(dbp)
+    match opened {
+        Ok(db) => {
+            let prepd = prepare_counts(&db)
+            match prepd {
+                Ok(cst) => {
+                    var o1 = zero_counts()
+                    let _f1 = load_counts_stmt(&cst, lab, &mut o1)
+                    write_decimal_file(readyf, o1.sent)
+                    var waiting = true
+                    while waiting {
+                        if file_exists(gof) {
+                            waiting = false
+                        } else {
+                            let _s = sleep_ms(20)
+                        }
+                    }
+                    var o2 = zero_counts()
+                    let _f2 = load_counts_stmt(&cst, lab, &mut o2)
+                    let fr = finalize(cst)
+                    let rc = close(db)
+                    print(o1.sent)
+                    print(o2.sent)
+                    if fr == 0 && rc == 0 {
+                        return 0
+                    }
+                    return 1
+                }
+                Err(e) => {
+                    let _c = close(db)
+                    return 1
+                }
+            }
+        }
+        Err(e) => {
+            return 1
+        }
+    }
+}
+
+fn main() -> i32 {
+    let argc = count()
+    if argc < 2 {
+        return 2
+    }
+    var vb: bytes = seq_new()
+    let gv = get(1, &mut vb)
+    if !gv {
+        return 2
+    }
+
+    let v_end = "end2end"
+    var b_end = to_bytes(v_end)
+    if bytes_eq(&vb, &b_end) {
+        if argc < 5 {
+            return 2
+        }
+        var logb: bytes = seq_new()
+        var dbb: bytes = seq_new()
+        var labb: bytes = seq_new()
+        let g1 = get(2, &mut logb)
+        let g2 = get(3, &mut dbb)
+        let g3 = get(4, &mut labb)
+        if !g1 || !g2 || !g3 {
+            return 2
+        }
+        if !is_utf8(logb) || !is_utf8(dbb) || !is_utf8(labb) {
+            return 2
+        }
+        let logp = to_str(logb)
+        let dbp = to_str(dbb)
+        let lab = to_str(labb)
+        var mc = empty_counts()
+        var tr: bytes = seq_new()
+        let rc = count_path(&logp, 65536, &tr, &mut mc)
+        if rc < 0 {
+            return 1
+        }
+        let c = counts(mc.sent, mc.deferred, mc.bounced, mc.malformed, mc.oversized)
+        let sc = store_counts(&dbp, &lab, &c)
+        if sc != 0 {
+            return 1
+        }
+        var out = zero_counts()
+        let f = load_counts(&dbp, &lab, &mut out)
+        if f != 1 {
+            return 1
+        }
+        print_counts(&out)
+        return 0
+    }
+
+    let v_store = "store"
+    var b_store = to_bytes(v_store)
+    if bytes_eq(&vb, &b_store) {
+        if argc < 9 {
+            return 2
+        }
+        var dbb: bytes = seq_new()
+        var labb: bytes = seq_new()
+        let g2 = get(2, &mut dbb)
+        let g3 = get(3, &mut labb)
+        if !g2 || !g3 || !is_utf8(dbb) || !is_utf8(labb) {
+            return 2
+        }
+        let dbp = to_str(dbb)
+        let lab = to_str(labb)
+        var sb: bytes = seq_new()
+        var db2: bytes = seq_new()
+        var bb: bytes = seq_new()
+        var mb: bytes = seq_new()
+        var ob: bytes = seq_new()
+        let _a = get(4, &mut sb)
+        let _b = get(5, &mut db2)
+        let _c = get(6, &mut bb)
+        let _d = get(7, &mut mb)
+        let _e = get(8, &mut ob)
+        let c = counts(parse_uint(&sb, 0), parse_uint(&db2, 0), parse_uint(&bb, 0), parse_uint(&mb, 0), parse_uint(&ob, 0))
+        let rc = store_counts(&dbp, &lab, &c)
+        print(rc)
+        if rc == 0 {
+            return 0
+        }
+        return 1
+    }
+
+    let v_load = "load"
+    var b_load = to_bytes(v_load)
+    if bytes_eq(&vb, &b_load) {
+        if argc < 4 {
+            return 2
+        }
+        var dbb: bytes = seq_new()
+        var labb: bytes = seq_new()
+        let g2 = get(2, &mut dbb)
+        let g3 = get(3, &mut labb)
+        if !g2 || !g3 || !is_utf8(dbb) || !is_utf8(labb) {
+            return 2
+        }
+        let dbp = to_str(dbb)
+        let lab = to_str(labb)
+        var out = zero_counts()
+        let f = load_counts(&dbp, &lab, &mut out)
+        if f == 1 {
+            print_counts(&out)
+            return 0
+        }
+        if f < 0 {
+            return 1
+        }
+        return 2
+    }
+
+    let v_neg = "storeneg"
+    var b_neg = to_bytes(v_neg)
+    if bytes_eq(&vb, &b_neg) {
+        if argc < 4 {
+            return 2
+        }
+        var dbb: bytes = seq_new()
+        var labb: bytes = seq_new()
+        let g2 = get(2, &mut dbb)
+        let g3 = get(3, &mut labb)
+        if !g2 || !g3 || !is_utf8(dbb) || !is_utf8(labb) {
+            return 2
+        }
+        let dbp = to_str(dbb)
+        let lab = to_str(labb)
+        let neg: i64 = 0 - 1
+        let c = counts(neg, 0, 0, 0, 0)
+        let rc = store_counts(&dbp, &lab, &c)
+        print(rc)
+        return 0
+    }
+
+    let v_pair = "pairbad"
+    var b_pair = to_bytes(v_pair)
+    if bytes_eq(&vb, &b_pair) {
+        if argc < 5 {
+            return 2
+        }
+        var dbb: bytes = seq_new()
+        var l1b: bytes = seq_new()
+        var l2b: bytes = seq_new()
+        let g2 = get(2, &mut dbb)
+        let g3 = get(3, &mut l1b)
+        let g4 = get(4, &mut l2b)
+        if !g2 || !g3 || !g4 || !is_utf8(dbb) || !is_utf8(l1b) || !is_utf8(l2b) {
+            return 2
+        }
+        let dbp = to_str(dbb)
+        let l1 = to_str(l1b)
+        let l2 = to_str(l2b)
+        let good = counts(1, 0, 0, 0, 0)
+        let neg: i64 = 0 - 1
+        let bad = counts(neg, 0, 0, 0, 0)
+        let rc = store_pair(&dbp, &l1, &good, &l2, &bad)
+        print(rc)
+        return 0
+    }
+
+    let v_serve = "serve"
+    var b_serve = to_bytes(v_serve)
+    if bytes_eq(&vb, &b_serve) {
+        if argc < 5 {
+            return 2
+        }
+        var dbb: bytes = seq_new()
+        var labb: bytes = seq_new()
+        var pfb: bytes = seq_new()
+        let g2 = get(2, &mut dbb)
+        let g3 = get(3, &mut labb)
+        let g4 = get(4, &mut pfb)
+        if !g2 || !g3 || !g4 || !is_utf8(dbb) || !is_utf8(labb) || !is_utf8(pfb) {
+            return 2
+        }
+        let dbp = to_str(dbb)
+        let lab = to_str(labb)
+        let pf = to_str(pfb)
+        var timeout_ms = 5000
+        if argc >= 6 {
+            var tb: bytes = seq_new()
+            let gt = get(5, &mut tb)
+            if gt {
+                timeout_ms = parse_uint(&tb, 5000) as i32
+            }
+        }
+        if timeout_ms < 1 {
+            timeout_ms = 1
+        }
+        var workers = 1
+        if argc >= 7 {
+            var wb: bytes = seq_new()
+            let gw = get(6, &mut wb)
+            if gw {
+                workers = parse_uint(&wb, 1) as i32
+            }
+        }
+        if workers < 1 {
+            workers = 1
+        }
+        var fork_delay_ms = 0
+        if argc >= 8 {
+            var fb: bytes = seq_new()
+            let gf = get(7, &mut fb)
+            if gf {
+                fork_delay_ms = parse_uint(&fb, 0) as i32
+            }
+        }
+        // Default route is cached (3): one SQLite connection AND one cached prepared
+        // statement per worker, opened/prepared after fork. Reuse (mode 1) first
+        // removed the per-request open/close (~2.4x over open-per-request, mode 0);
+        // caching the statement then removed the per-request prepare/finalize, a
+        // further repeatable ~12-15% on the byte-identical /counts workload.
+        var mode = 3
+        if argc >= 9 {
+            var mb: bytes = seq_new()
+            let gm = get(8, &mut mb)
+            if gm {
+                mode = parse_uint(&mb, 3) as i32
+            }
+        }
+        // Keep-alive is opt-in: max_reqs > 1 enables up to that many requests per
+        // connection (default 1 = one request then close), idle_ms bounds the wait
+        // between them (default 5000).
+        var max_reqs = 1
+        if argc >= 10 {
+            var mrb: bytes = seq_new()
+            let gmr = get(9, &mut mrb)
+            if gmr {
+                max_reqs = parse_uint(&mrb, 1) as i32
+            }
+        }
+        if max_reqs < 1 {
+            max_reqs = 1
+        }
+        var idle_ms = 5000
+        if argc >= 11 {
+            var ib: bytes = seq_new()
+            let gi = get(10, &mut ib)
+            if gi {
+                idle_ms = parse_uint(&ib, 5000) as i32
+            }
+        }
+        // Optional TLS (ADR 0060): a certificate (argv 11) and key (argv 12) select
+        // HTTPS. Absent, the server is plaintext.
+        var certb: bytes = seq_new()
+        var keyb: bytes = seq_new()
+        if argc >= 12 {
+            let _gc = get(11, &mut certb)
+        }
+        if argc >= 13 {
+            let _gk = get(12, &mut keyb)
+        }
+        if !is_utf8(certb) || !is_utf8(keyb) {
+            return 2
+        }
+        let cert = to_str(certb)
+        let key = to_str(keyb)
+        return run_server(&dbp, &lab, &pf, timeout_ms, workers, fork_delay_ms, mode, max_reqs, idle_ms, &cert, &key)
+    }
+
+    let v_reuse = "reuse_check"
+    var b_reuse = to_bytes(v_reuse)
+    if bytes_eq(&vb, &b_reuse) {
+        if argc < 6 {
+            return 2
+        }
+        var dbb: bytes = seq_new()
+        var labb: bytes = seq_new()
+        var rdyb: bytes = seq_new()
+        var gob: bytes = seq_new()
+        let g2 = get(2, &mut dbb)
+        let g3 = get(3, &mut labb)
+        let g4 = get(4, &mut rdyb)
+        let g5 = get(5, &mut gob)
+        if !g2 || !g3 || !g4 || !g5 {
+            return 2
+        }
+        if !is_utf8(dbb) || !is_utf8(labb) || !is_utf8(rdyb) || !is_utf8(gob) {
+            return 2
+        }
+        let dbp = to_str(dbb)
+        let lab = to_str(labb)
+        let rdy = to_str(rdyb)
+        let go = to_str(gob)
+        return reuse_check(&dbp, &lab, &rdy, &go)
+    }
+
+    let v_cached = "cached_check"
+    var b_cached = to_bytes(v_cached)
+    if bytes_eq(&vb, &b_cached) {
+        if argc < 6 {
+            return 2
+        }
+        var dbb: bytes = seq_new()
+        var labb: bytes = seq_new()
+        var rdyb: bytes = seq_new()
+        var gob: bytes = seq_new()
+        let g2 = get(2, &mut dbb)
+        let g3 = get(3, &mut labb)
+        let g4 = get(4, &mut rdyb)
+        let g5 = get(5, &mut gob)
+        if !g2 || !g3 || !g4 || !g5 {
+            return 2
+        }
+        if !is_utf8(dbb) || !is_utf8(labb) || !is_utf8(rdyb) || !is_utf8(gob) {
+            return 2
+        }
+        let dbp = to_str(dbb)
+        let lab = to_str(labb)
+        let rdy = to_str(rdyb)
+        let go = to_str(gob)
+        return cached_check(&dbp, &lab, &rdy, &go)
+    }
+
+    return 2
+}

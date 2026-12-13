@@ -1,0 +1,65 @@
+// Move-only enum payloads (ADR 0022): an enum variant can carry an owning value
+// such as `str` or `[i32]`. Construction moves the payload in; a by-value
+// `match` consumes the enum and moves the active payload to the arm binder; an
+// enum that is never matched drops only its active payload at scope end.
+use std::Option
+use std::Result
+
+// `match` moves the owning `str` out of `Some` into `s`, which then owns it.
+fn width(o: Option<str>) -> i32 {
+    match o {
+        None => { return 0 }
+        Some(s) => { return len(s) }
+    }
+}
+
+// `?` follows the same move/cleanup rules as a by-value `match`: it moves the
+// owning payload out of `Ok`, and on `Err` returns early after dropping any live
+// owning locals (here `scratch`) exactly once.
+fn first_len(a: str, b: str, pick: i32) -> Result<i32, i32> {
+    var scratch: [i32] = seq_new()
+    push(scratch, pick)
+    let chosen: str = choose(a, b, pick)?
+    return Result::Ok(len(chosen) + len(scratch))
+}
+
+fn choose(a: str, b: str, pick: i32) -> Result<str, i32> {
+    if pick == 0 { return Result::Ok(a) }
+    if pick == 1 { return Result::Ok(b) }
+    return Result::Err(0 - 1) // invalid selection
+}
+
+fn show(r: Result<i32, i32>) -> i32 {
+    match r {
+        Ok(v) => { return v }
+        Err(e) => { return e }
+    }
+}
+
+fn main() -> i32 {
+    // Construction moves the str literals into the enums.
+    print(width(Option::Some("hello"))) // 5
+    print(width(Option::None))          // 0
+
+    // An owning enum that is never matched drops its payload at scope end — no
+    // leak (verified under the sanitizer sweep).
+    let unused: Option<str> = Option::Some("dropped cleanly")
+
+    // `?` with owning payloads.
+    print(show(first_len("ab", "cdef", 1)))  // len("cdef")=4 + len([1])=1 => 5
+    print(show(first_len("ab", "cdef", 9)))  // Err(-1) => -1
+
+    // An owning sequence payload.
+    var xs: [i32] = seq_new()
+    push(xs, 7)
+    push(xs, 8)
+    print(width_of_seq(Option::Some(xs)))    // 2
+    return 0
+}
+
+fn width_of_seq(o: Option<[i32]>) -> i32 {
+    match o {
+        None => { return 0 }
+        Some(v) => { return len(v) }
+    }
+}

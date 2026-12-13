@@ -1,0 +1,30 @@
+// Owning fields in structs (ADR 0038): a struct may own buffers. Such a struct
+// is move-only — moving it transfers every field at once, and dropping it frees
+// each field exactly once. (Partial field moves and owning array elements are
+// deferred.)
+
+struct Pair {
+    a: bytes,
+    b: bytes,
+}
+
+fn make(n: u8) -> Pair {
+    var x: bytes = seq_new()
+    push(x, n)
+    push(x, n)
+    var y: bytes = seq_new()
+    push(y, n)
+    return Pair { a: x, b: y } // x and y are moved into the struct
+}
+
+fn main() -> i32 {
+    var p = make(10)
+    var q = p // whole-struct move: both buffers transfer, `p` is consumed
+    print(len(q.a) + len(q.b)) // 2 + 1 = 3
+
+    var r = make(30)
+    r = make(40) // replace an initialized struct: the previous `r` is dropped
+    print(r.a[0]) // 40
+
+    return 0 // `q` and `r` are dropped here, freeing their buffers
+}

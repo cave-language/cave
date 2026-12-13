@@ -1,0 +1,237 @@
+// The built-in `net` module (ADR 0049): narrow TCP primitives for a loopback
+// server — listen, accept, read, write, close. It is deliberately NARROW: just
+// enough for Granite (the webserver Quarry) to accept one connection at a time
+// on loopback and move bytes. HTTP framing, parsing, and response formatting
+// live in Granite, in Cave; this module is only the platform binding.
+//
+// Unlike `http`/`sqlite`, `net` links no external library — the sockets are
+// plain libc — so using it adds no `-l` flag. It is routed through the
+// header-checked C shim std/net_shim.c (ADR 0026).
+//
+// Descriptors are raw `i32` fds: a non-negative value is a descriptor, a
+// negative value is `-errno`. The caller owns every descriptor it is handed
+// (from `listen_loopback`/`listen_ipv4`/`accept`) and must `close` it. The binding is
+// synchronous and blocking; concurrency is a later slice.
+
+/// Create a TCP socket bound to 127.0.0.1:`port` and listen, returning the
+/// listening descriptor (>= 0) or `-errno`. `port` 0 asks the OS for an ephemeral
+/// port — recover it with `local_port`. `backlog` is the pending-connection queue
+/// length.
+pub extern "C" fn listen_loopback(port: i32, backlog: i32) -> i32 = "cave_net_listen_loopback"
+
+/// Create a TCP socket bound to the explicit numeric IPv4 `address`:`port` and
+/// listen, returning the listening descriptor (>= 0) or `-errno`. Opt-in: the
+/// caller must always supply the address; existing servers keep using
+/// `listen_loopback`.
+///
+/// `address` is strict dotted-decimal IPv4 text (e.g. `"127.0.0.1"`), 1..15
+/// bytes, parsed by libc `inet_pton(AF_INET)` — no hostname or DNS lookup, no
+/// IPv6, no embedded NUL. `"0.0.0.0"` binds the IPv4 wildcard (`INADDR_ANY`),
+/// exposing the listener on EVERY IPv4 interface, including non-loopback ones;
+/// it is used only when passed literally, never as a default or on bad input.
+/// `port` must be 0..65535 (0 asks for an ephemeral port — recover it with
+/// `local_port`); `backlog` must be >= 0. Invalid input returns `-EINVAL`
+/// (`-22`) before any socket is opened; socket/bind/listen failures return their
+/// `-errno` (e.g. `-EADDRINUSE`, `-EADDRNOTAVAIL` for a non-local address), and a
+/// failed bind/listen closes the socket it opened. On success the caller owns the
+/// descriptor: `accept` on it and `close` it. The address buffer is only borrowed
+/// for the call.
+pub extern "C" fn listen_ipv4(address: &str, port: i32, backlog: i32) -> i32 = "cave_net_listen_ipv4"
+
+/// The local TCP port a listening descriptor is bound to, or `-errno`. Use it
+/// after `listen_loopback(0, ...)` to learn the OS-assigned port.
+pub extern "C" fn local_port(fd: i32) -> i32 = "cave_net_local_port"
+
+/// Accept one pending connection, returning the connection descriptor (>= 0) or
+/// `-errno`. Blocks until a client connects, unless the listener is non-blocking
+/// (`set_nonblocking`): then it returns `-11` (`EAGAIN`) when none is pending.
+/// The new descriptor is always blocking, even from a non-blocking listener
+/// (Linux does not carry `O_NONBLOCK` over), so set it again if needed.
+pub extern "C" fn accept(fd: i32) -> i32 = "cave_net_accept"
+
+/// Connect a TCP socket to 127.0.0.1:`port`, returning the connected descriptor
+/// (>= 0) or `-errno`. For a loopback client (e.g. the SMTP client reaching a local
+/// server). The caller owns the descriptor and must `close` it.
+pub extern "C" fn connect_loopback(port: i32) -> i32 = "cave_net_connect_loopback"
+
+/// Resolve `host` (a name or numeric address, its bytes as they are: a
+/// trailing 0 byte is allowed but not needed — a dotted IPv4, a
+/// bracket-free IPv6, `localhost`, or a DNS name) and connect a TCP socket to it on
+/// `port`, returning the connected descriptor (>= 0) or `-errno` (`-1` if resolution
+/// fails). Every resolved address is tried in turn until one connects, so a name that
+/// resolves to both IPv6 and IPv4 still reaches a server on either. The caller owns the
+/// descriptor and must `close` it. Resolution may block and, for a non-local name, uses
+/// DNS (the network); `127.0.0.1`/`localhost` resolve locally.
+pub extern "C" fn connect_host(host: &bytes, port: i32) -> i32 = "cave_net_connect_host"
+
+/// `connect_host`, with the connection attempts bounded by one deadline
+/// `timeout_ms` after the name is resolved (ADR 0212): once it passes, the
+/// result is `-110` (`-ETIMEDOUT`) instead of waiting for the kernel to give
+/// up, which can take minutes for an unreachable address. The time left is
+/// shared evenly by the addresses not yet tried, so an unreachable first
+/// address leaves time for the rest. `timeout_ms` must be at least 1 (`-22`,
+/// `-EINVAL`, otherwise). **Name resolution is not bounded**: a DNS lookup
+/// takes as long as the system resolver allows, before the deadline starts.
+/// With several addresses the first gets only its share, so a live but slow
+/// first address can be abandoned for the next. A signal handler
+/// interrupting an attempt ends that attempt (the next address is tried;
+/// `-4`, `EINTR`, if it was the last). The returned descriptor has no send
+/// or receive timeout set.
+pub extern "C" fn connect_host_within(host: &bytes, port: i32, timeout_ms: i32) -> i32 = "cave_net_connect_host_within"
+
+/// Read up to `len(buf)` bytes from a connection into `buf` (pre-size it).
+/// Returns the count read (`0` = peer closed the connection) or `-1` on error.
+/// May return fewer bytes than offered — loop to read more.
+pub extern "C" fn recv(fd: i32, buf: &mut bytes) -> i64 = "cave_net_recv"
+
+/// Like `recv`, but a failure reports its cause (ADR 0165): returns the count
+/// read (`> 0`), `0` when the peer closed the connection, or `-errno` (`< 0`).
+/// On Linux: `-11` (`EAGAIN`) when nothing arrived within the
+/// `set_recv_timeout` bound or, on a non-blocking descriptor, nothing is ready
+/// yet; `-104` (`ECONNRESET`) for a reset; `-4` (`EINTR`) for a signal. As
+/// with `recv`, pre-size `buf`: on a blocking descriptor an empty buffer
+/// returns `0`. Opt-in; `recv` is unchanged.
+pub extern "C" fn recv_status(fd: i32, buf: &mut bytes) -> i64 = "cave_net_recv_status"
+
+extern "C" fn cave_net_is_would_block(n: i64) -> i32
+extern "C" fn cave_net_is_interrupted(n: i64) -> i32
+extern "C" fn cave_net_is_reset(n: i64) -> i32
+extern "C" fn cave_net_is_aborted(n: i64) -> i32
+
+// Name the negative errno results of `net` calls (ADR 0166), so a program need
+// not hard-code a platform's numbers. Each takes the call's result; convert an
+// `i32` result such as `accept`'s with `as i64`. A non-negative `n` is never
+// any of them.
+
+/// Whether `n` is `-EAGAIN`/`-EWOULDBLOCK`: nothing arrived within the
+/// `set_recv_timeout` bound, or, on a non-blocking descriptor, nothing is ready
+/// yet (also `accept` bounded by a receive timeout).
+pub fn is_would_block(n: i64) -> bool {
+    return cave_net_is_would_block(n) != 0
+}
+
+/// Whether `n` is `-EINTR`: a signal interrupted the call; retry it.
+pub fn is_interrupted(n: i64) -> bool {
+    return cave_net_is_interrupted(n) != 0
+}
+
+/// Whether `n` is `-ECONNRESET`: the peer reset the connection.
+pub fn is_reset(n: i64) -> bool {
+    return cave_net_is_reset(n) != 0
+}
+
+/// Whether `n` is `-ECONNABORTED`: the connection was aborted. BSD and macOS
+/// return it from `accept` for a pending connection reset before it was
+/// accepted; accept the next one. Linux usually returns such a connection
+/// instead, and its first read is a reset (`is_reset`).
+pub fn is_aborted(n: i64) -> bool {
+    return cave_net_is_aborted(n) != 0
+}
+
+/// Write `n` bytes of `buf` starting at `off` to a connection. Returns the count
+/// written, which may be fewer than `n` (a partial write — resume at `off + w`),
+/// or `-1` on error.
+pub extern "C" fn send(fd: i32, buf: &bytes, off: i32, n: i32) -> i64 = "cave_net_send"
+
+/// Like `send`, but a failure reports its cause (ADR 0220): returns the count
+/// written (`>= 0`, possibly fewer than `n`) or `-errno`. On Linux: `-11`
+/// (`EAGAIN`, `is_would_block`) when a non-blocking descriptor's send buffer is
+/// full or a `set_send_timeout` bound passed; `-32` (`EPIPE`) once the peer has
+/// closed; `-104` (`ECONNRESET`, `is_reset`) for a reset; `-22` (`EINVAL`) for a
+/// range outside `buf`. Opt-in; `send` is unchanged.
+pub extern "C" fn send_status(fd: i32, buf: &bytes, off: i32, n: i32) -> i64 = "cave_net_send_status"
+
+/// Close a descriptor. Returns `0` on success, `-1` on error.
+pub extern "C" fn close(fd: i32) -> i32 = "cave_net_close"
+
+/// Shut down the sending half of a connection (`shutdown(2)` with `SHUT_WR`):
+/// the peer reads end-of-stream after everything already sent, and this side can
+/// still `recv`. The descriptor stays open; `close` it afterwards. Returns `0` or
+/// a negative errno (for example `-107`, `ENOTCONN`). The basis of a graceful
+/// close: see Granite's `close_conn_graceful` (ADR 0157).
+pub extern "C" fn shutdown_write(fd: i32) -> i32 = "cave_net_shutdown_write"
+
+/// Ignore `SIGPIPE` process-wide so writing to a disconnected peer returns an
+/// error instead of terminating the process. Call once at server start.
+pub extern "C" fn ignore_sigpipe() -> i32 = "cave_net_ignore_sigpipe"
+
+/// A monotonic clock in milliseconds (unaffected by wall-clock changes). Compute
+/// an absolute deadline as `monotonic_millis() + budget_ms`, and pass the
+/// remaining time to `set_recv_timeout` before each `recv` so a whole phase is
+/// bounded by one deadline regardless of how the bytes trickle in.
+pub extern "C" fn monotonic_millis() -> i64 = "cave_net_monotonic_millis"
+
+/// Bound a single blocking `recv` to `ms` milliseconds (SO_RCVTIMEO): it returns
+/// `-1` instead of blocking longer. `ms == 0` means no timeout; a negative `ms`
+/// is refused (`-1`) and the previous timeout stays in force. So pass the
+/// remaining deadline budget, always at least 1, and treat a spent budget as a
+/// timeout yourself. Returns 0 or -1.
+pub extern "C" fn set_recv_timeout(fd: i32, ms: i32) -> i32 = "cave_net_set_recv_timeout"
+
+/// Bound a single blocking `send` to `ms` milliseconds (SO_SNDTIMEO): it returns
+/// `-1` instead of blocking longer when the peer stops reading. As for
+/// `set_recv_timeout`, `ms == 0` means no timeout and a negative `ms` is
+/// refused (`-1`), leaving the previous timeout. Returns 0 or -1.
+pub extern "C" fn set_send_timeout(fd: i32, ms: i32) -> i32 = "cave_net_set_send_timeout"
+
+/// Disable Nagle's algorithm (TCP_NODELAY) on a connection so small responses and
+/// requests are sent without waiting for a prior ACK, avoiding the ~40 ms
+/// Nagle/delayed-ACK stall per request on a kept-alive connection. Returns 0 or -1.
+pub extern "C" fn set_nodelay(fd: i32) -> i32 = "cave_net_set_nodelay"
+
+/// Cap the send buffer (SO_SNDBUF), disabling autotuning, so a slow-reading peer
+/// makes `send` block — and so reach a write deadline — after a bounded amount in
+/// flight rather than the kernel absorbing a large response. Returns 0 or -1.
+pub extern "C" fn set_sndbuf(fd: i32, bytes: i32) -> i32 = "cave_net_set_sndbuf"
+
+// --- readiness primitive (ADR 0080): one worker, many connections ------------
+//
+// The blocking primitives above serve one connection at a time. To let a single
+// worker wait on several connections at once — so a client that stalls mid-request
+// cannot hold up another that is ready — put each descriptor in non-blocking mode
+// and multiplex them through an epoll instance. This is the minimum readiness
+// surface Magma's event loop builds on; it adds no `-l` flag (epoll is libc).
+
+/// Put a descriptor into non-blocking mode (`O_NONBLOCK`): `accept`/`recv`/`send`
+/// then return `-errno` (`-EAGAIN`) immediately instead of blocking. Required
+/// before multiplexing a descriptor with the epoll calls below. Returns 0 or
+/// `-errno`.
+pub extern "C" fn set_nonblocking(fd: i32) -> i32 = "cave_net_set_nonblocking"
+
+/// Put a descriptor back into blocking mode (clear `O_NONBLOCK`), for example
+/// after a TLS session ends, so Granite's `close_conn_graceful` can drain the
+/// socket (ADR 0157). Returns 0 or `-errno`.
+pub extern "C" fn set_blocking(fd: i32) -> i32 = "cave_net_set_blocking"
+
+/// Create an epoll readiness instance, returning its descriptor (>= 0) or
+/// `-errno`. It is itself a descriptor the caller owns and must `close`. Register
+/// connection descriptors with `epoll_add`, then block in `epoll_wait1` until one
+/// is read-ready or a timeout elapses.
+pub extern "C" fn epoll_create() -> i32 = "cave_net_epoll_create"
+
+/// Register `fd` with the epoll instance `epfd` for read readiness
+/// (level-triggered). A peer hang-up/error is always reported too, so closing a
+/// connection also wakes the loop. Returns 0 or `-errno`.
+pub extern "C" fn epoll_add(epfd: i32, fd: i32) -> i32 = "cave_net_epoll_add"
+
+/// Remove `fd` from the epoll instance `epfd`. Call it before closing a
+/// connection the loop is finished with. Returns 0 or `-errno`.
+pub extern "C" fn epoll_del(epfd: i32, fd: i32) -> i32 = "cave_net_epoll_del"
+
+/// Change what `fd` is watched for: `write != 0` waits for write readiness
+/// (`EPOLLOUT`), otherwise read readiness (`EPOLLIN`). Used to switch a connection
+/// between reading a request and draining a response to a slow reader without
+/// blocking the others. A full close or reset is reported in either mode. A peer
+/// that only shuts down its sending side is reported in read mode, not in write
+/// mode (it may still read), so a peer that never reads again is noticed only by
+/// a per-connection deadline. Returns 0 or `-errno`.
+pub extern "C" fn epoll_mod(epfd: i32, fd: i32, write: i32) -> i32 = "cave_net_epoll_mod"
+
+/// Wait for at most one registered descriptor to become ready (for reading, or
+/// for writing after `epoll_mod(epfd, fd, 1)`), up to
+/// `timeout_ms` (`0` polls without blocking; `< 0` waits indefinitely). Returns
+/// the ready descriptor (>= 0), `-1` on timeout (none became ready), or
+/// `-2 - errno` on error. `EINTR` is retried internally. Returning one descriptor
+/// per call keeps the FFI free of arrays; level-triggered readiness re-reports a
+/// still-ready descriptor on the next call, so a loop drains them one at a time.
+pub extern "C" fn epoll_wait1(epfd: i32, timeout_ms: i32) -> i64 = "cave_net_epoll_wait1"

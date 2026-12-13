@@ -1,0 +1,11 @@
+// Shared and exclusive references; disjoint field borrows at once.
+struct Point { x: i32, y: i32 }
+fn scale(v: &mut i32, k: i32) { *v = *v * k }
+fn sum(p: &Point) -> i32 { return p.x + p.y }
+fn main() -> i32 {
+    var pt = Point { x: 3, y: 4 }
+    scale(&mut pt.x, 10)
+    scale(&mut pt.y, 100)
+    print(sum(&pt)) // 430
+    return 0
+}

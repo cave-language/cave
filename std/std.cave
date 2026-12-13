@@ -1,0 +1,1274 @@
+// The Cave standard library — the canonical `std` module (ADR 0020).
+//
+// `std` is built into the compiler: its source is embedded and injected
+// whenever a program references module `std`, so `use std::Option` resolves
+// with no source-root or `--dep` wiring. For now these types are imported
+// explicitly (`use std::Option`, `use std::Result`); an automatic prelude is a
+// later slice.
+//
+// `Option<T>` and `Result<T, E>` are ordinary generic enums (ADR 0019); nothing
+// about them is special-cased in the type system. The `?` operator (ADR 0020)
+// recognizes `std::Result` by its canonical qualified name.
+
+/// An optional value: either `None` or `Some(value)`.
+pub enum Option<T> {
+    None,
+    Some(T),
+}
+
+/// The result of a fallible operation: `Ok(value)` or `Err(error)`.
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+/// Consume bytes, returning validated text or the original unchanged bytes.
+/// Validation is linear; valid input may be scanned again by `to_str`.
+/// Neither branch copies or allocates the payload.
+pub fn try_to_str(input: bytes) -> Result<str, bytes> {
+    if !is_utf8(input) {
+        return Result::Err(input)
+    }
+    return Result::Ok(to_str(input))
+}
+
+/// Compare two borrowed byte buffers by content: `true` when they have the same
+/// length and the same bytes in order. Operates entirely over borrowed data
+/// (`&bytes`), so neither buffer is consumed — the canonical way to match a key
+/// or token against an expected byte string exactly (not by a prefix or a
+/// single byte). Use `bytes_eq_str` to compare with a borrowed string.
+pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    var i = 0
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Compare two byte buffers in ascending byte order (ADR 0143): `-1` if `a`
+/// sorts before `b`, `0` if they are equal, `1` if it sorts after. Bytes are
+/// compared as unsigned values, first difference first; a proper prefix sorts
+/// first (`"ab"` before `"abc"`). This is the order `sort` in a C locale
+/// gives, not a Unicode collation. Neither buffer is changed.
+pub fn bytes_cmp(a: &[u8], b: &[u8]) -> i32 {
+    var n = len(a)
+    if len(b) < n {
+        n = len(b)
+    }
+    var i = 0
+    while i < n {
+        if a[i] < b[i] {
+            return 0 - 1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+        i = i + 1
+    }
+    if len(a) < len(b) {
+        return 0 - 1
+    }
+    if len(a) > len(b) {
+        return 1
+    }
+    return 0
+}
+
+/// Compare raw borrowed bytes with a borrowed string's UTF-8 bytes. Neither
+/// input is consumed or copied. Runs in linear time and constant auxiliary space;
+/// early exit is not constant-time, so do not use it to compare secrets.
+pub fn bytes_eq_str(b: &[u8], s: &str) -> bool {
+    if len(b) != len(s) {
+        return false
+    }
+    var i = 0
+    while i < len(b) {
+        if b[i] != s[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Compare borrowed bytes, treating ASCII letters `A`-`Z` and `a`-`z` as
+/// equal. Every other byte, including each byte of non-ASCII UTF-8, must match
+/// exactly; no Unicode case folding is done. Neither input is consumed or
+/// copied. Runs in linear time and constant auxiliary space; early exit is not
+/// constant-time, so do not use it to compare secrets.
+pub fn bytes_eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    var i = 0
+    while i < len(a) {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// The ASCII lowercase of one byte: `A`-`Z` become `a`-`z`; every other
+/// byte, including each byte of non-ASCII UTF-8, is returned unchanged
+/// (ADR 0147).
+pub fn ascii_lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 {
+        return c + 32
+    }
+    return c
+}
+
+/// Lowercase ASCII letters `A`-`Z` in place; every other byte is unchanged,
+/// so valid UTF-8 stays valid and no Unicode case folding is done. The length
+/// is unchanged and nothing is allocated. Linear time (ADR 0147).
+pub fn bytes_lower_ascii(b: &mut bytes) {
+    var i = 0
+    while i < len(b) {
+        b[i] = ascii_lower(b[i])
+        i = i + 1
+    }
+}
+
+/// Compare the leading raw input bytes with the UTF-8 bytes of a borrowed
+/// prefix. Neither operand is consumed or changed; no allocation or input
+/// validation occurs. Runs in linear time in the prefix length and constant
+/// auxiliary space. Early exit is not constant-time; do not use for secrets.
+pub fn bytes_starts_with_str(input: &[u8], prefix: &str) -> bool {
+    if len(input) < len(prefix) {
+        return false
+    }
+    var i = 0
+    while i < len(prefix) {
+        if input[i] != prefix[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Find `needle` in `input` at or after byte offset `from`: return the first
+/// offset `i >= from` where `input` holds the UTF-8 bytes of `needle`, or `-1`
+/// when there is none. An empty `needle` is found at `from`. A `from` below 0
+/// or above `len(input)` returns `-1`. Neither operand is consumed or changed;
+/// nothing is allocated. Runs in O(len(input) * len(needle)) time and constant
+/// auxiliary space. Early exit is not constant-time; do not use for secrets
+/// (ADR 0139).
+pub fn bytes_find_str(input: &[u8], needle: &str, from: i32) -> i32 {
+    let n = len(input)
+    let m = len(needle)
+    if from < 0 || from > n {
+        return 0 - 1
+    }
+    if m > n - from {
+        return 0 - 1
+    }
+    let last = n - m
+    var i = from
+    while i <= last {
+        var j = 0
+        var same = true
+        while same && j < m {
+            if input[i + j] != needle[j] {
+                same = false
+            }
+            j = j + 1
+        }
+        if same {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+/// Find the bytes `needle` in `input` at or after byte offset `from` (ADR
+/// 0216): `bytes_find_str` for a needle held as bytes, which need not be
+/// UTF-8. Returns the first offset `i >= from` where `input[i..i+len(needle)]`
+/// equals `needle`, or `-1`. An empty `needle` is found at `from`; a `from`
+/// below 0 or above `len(input)` returns `-1`. Nothing is allocated or
+/// changed; O(len(input) * len(needle)) time. Not constant-time.
+pub fn bytes_find(input: &[u8], needle: &[u8], from: i32) -> i32 {
+    let n = len(input)
+    let m = len(needle)
+    if from < 0 || from > n {
+        return 0 - 1
+    }
+    if m > n - from {
+        return 0 - 1
+    }
+    let last = n - m
+    var i = from
+    while i <= last {
+        var j = 0
+        while j < m && input[i + j] == needle[j] {
+            j = j + 1
+        }
+        if j == m {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+/// Append borrowed bytes in order, preserving the caller's source.
+pub fn append_bytes(out: &mut bytes, b: &[u8]) {
+    let n = len(b)
+    var i = 0
+    while i < n {
+        push(out, b[i])
+        i = i + 1
+    }
+}
+
+/// Append opaque bytes from a borrowed slice in linear time and constant
+/// auxiliary space, without validation or escaping. Inherits `push` allocation
+/// and growth failure behavior.
+pub fn append_byte_slice(out: &mut bytes, source: &[u8]) {
+    let n = len(source)
+    var i = 0
+    while i < n {
+        push(out, source[i])
+        i = i + 1
+    }
+}
+
+/// Discard `count` leading bytes in the caller-owned buffer. Returns false and
+/// leaves it unchanged when count is negative or exceeds its original length.
+/// Valid counts preserve the remaining opaque bytes in order, including zero and
+/// full-length removals. Runs in linear time and constant auxiliary space without
+/// allocating a second buffer.
+pub fn discard_prefix(input: &mut bytes, count: i32) -> bool {
+    let n = len(input)
+    if count < 0 || count > n {
+        return false
+    }
+    // 0 <= d < n - count implies d < n and d + count < n.
+    var d = 0
+    while d < n - count {
+        input[d] = input[d + count]
+        d = d + 1
+    }
+    var removed = 0
+    while removed < count {
+        let _d = pop(input)
+        removed = removed + 1
+    }
+    return true
+}
+
+/// Return an independent owning copy of the input without interpreting its bytes.
+/// Runs in linear time and uses linear storage. The length must fit i32::MAX;
+/// existing sequence allocation and growth failures are not recoverable.
+pub fn clone_bytes(input: &[u8]) -> bytes {
+    var out: bytes = seq_new()
+    append_bytes(&mut out, input)
+    return out
+}
+
+/// A new `bytes` holding a copy of the UTF-8 bytes of borrowed text (ADR 0218).
+/// Unlike `to_bytes`, which moves its `str`, this only borrows, so the text
+/// stays usable. Linear time and storage.
+pub fn bytes_from_str(s: &str) -> bytes {
+    var out: bytes = seq_new()
+    append_str(&mut out, s)
+    return out
+}
+
+/// Append the UTF-8 bytes of a borrowed string in order.
+pub fn append_str(out: &mut bytes, s: &str) {
+    let n = len(s)
+    var i = 0
+    while i < n {
+        push(out, s[i])
+        i = i + 1
+    }
+}
+
+/// Append canonical signed decimal ASCII to the caller-owned destination.
+/// The exclusive borrow may grow or relocate it; 1–20 bytes are appended.
+/// The resulting length must fit i32::MAX. Sequence failure is not recoverable
+/// and may leave a partially appended value.
+pub fn append_i64_decimal(out: &mut bytes, value: i64) {
+    // Keep the magnitude negative: i64::MIN has no positive counterpart.
+    var n = value
+    if n < 0 {
+        push(out, 45 as u8)
+    } else {
+        n = 0 - n
+    }
+    var divisor: i64 = 1000000000000000000
+    var started = false
+    while divisor > 0 {
+        let digit = 0 - (n / divisor)
+        if digit != 0 || started || divisor == 1 {
+            push(out, (digit as u8) + 48)
+            started = true
+        }
+        n = n % divisor
+        divisor = divisor / 10
+    }
+}
+
+/// Append an `f64`'s text (ADR 0196): exactly what `print` writes for it,
+/// without the newline: the shortest digits that read back to the same
+/// value, with `.0` on a whole number (`2.25`, `100.0`, `1e+21`, `-0.0`,
+/// `nan`, `inf`). Appends 3 to 25 bytes.
+pub fn append_f64(out: &mut bytes, value: f64) {
+    let text = f64_text(value)
+    let n = text[31] as i32
+    var i = 0
+    while i < n {
+        push(out, text[i])
+        i += 1
+    }
+}
+
+/// The square root of `x`, correctly rounded (ADR 0197): `sqrt(2.0)` is
+/// `1.4142135623730951`. NaN for a negative `x`; `sqrt(-0.0)` is `-0.0`.
+pub fn sqrt(x: f64) -> f64 {
+    return f64_sqrt(x)
+}
+
+/// The absolute value of `x` (ADR 0197): `fabs(-2.5)` is `2.5` and
+/// `fabs(-0.0)` is `0.0`. NaN stays NaN.
+pub fn fabs(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    if x == 0.0 {
+        return 0.0
+    }
+    return x
+}
+
+/// `x` rounded toward zero to a whole number (ADR 0197): `trunc(-2.7)` is
+/// `-2.0`. Keeps the sign of zero (`trunc(-0.5)` is `-0.0`); NaN and the
+/// infinities are returned unchanged.
+pub fn trunc(x: f64) -> f64 {
+    // From 2^52 up every `f64` is whole; NaN and infinities fail the test.
+    if !(fabs(x) < 4503599627370496.0) {
+        return x
+    }
+    let t = (x as i64) as f64
+    if t == 0.0 {
+        // `x * 0.0` is a zero with the sign of `x`.
+        return x * 0.0
+    }
+    return t
+}
+
+/// The largest whole number not above `x` (ADR 0197): `floor(-2.5)` is
+/// `-3.0`. Keeps the sign of zero; NaN and the infinities are unchanged.
+pub fn floor(x: f64) -> f64 {
+    let t = trunc(x)
+    if t > x {
+        return t - 1.0
+    }
+    return t
+}
+
+/// The smallest whole number not below `x` (ADR 0197): `ceil(2.1)` is
+/// `3.0`, `ceil(-0.5)` is `-0.0`. NaN and the infinities are unchanged.
+pub fn ceil(x: f64) -> f64 {
+    let t = trunc(x)
+    if t < x {
+        return t + 1.0
+    }
+    return t
+}
+
+/// `x` rounded to the nearest whole number, halves away from zero, like C's
+/// `round` (ADR 0197): `round(2.5)` is `3.0`, `round(-2.5)` is `-3.0`, and
+/// `round(0.49999999999999994)` is `0.0`. To round to a number of decimals
+/// for output, use `append_f64_fixed`.
+pub fn round(x: f64) -> f64 {
+    let t = trunc(x)
+    // Exact: below 2^52 both are multiples of the same power of two.
+    let d = x - t
+    if d >= 0.5 {
+        return t + 1.0
+    }
+    if d <= -0.5 {
+        return t - 1.0
+    }
+    return t
+}
+
+/// Append `value` with exactly `decimals` digits after the point (ADR 0196):
+/// `append_f64_fixed(&mut b, 2.0 / 3.0, 2)` appends `0.67`. Rounded
+/// correctly from the exact binary value, ties to even (as C's `%.2f`:
+/// `0.125` with 2 decimals is `0.12`, and `-0.001` is `-0.00`). `decimals`
+/// is 0 to 17; another value traps. Every finite value is written out in
+/// full, as `%.Nf` does (up to 328 bytes); NaN and infinities append `nan`,
+/// `inf`, `-inf`.
+pub fn append_f64_fixed(out: &mut bytes, value: f64, decimals: i32) {
+    let text = f64_fixed_text(value, decimals)
+    let n = (text[334] as i32) * 256 + (text[335] as i32)
+    var i = 0
+    while i < n {
+        push(out, text[i])
+        i += 1
+    }
+}
+
+/// Parse a decimal number (ADR 0196): an optional sign, digits, an optional
+/// `.` and digits, and an optional exponent `e`/`E`, sign and digits, with
+/// nothing else (no spaces, `inf` or `nan`; `.5` and `5.` are rejected).
+/// Returns the nearest `f64`, or `None` for other text or a value too large
+/// to be finite. `std::append_f64`'s text (but `nan`/`inf`) parses back to
+/// the same value.
+pub fn parse_f64(input: &[u8]) -> Option<f64> {
+    let n = len(input)
+    var i = 0
+    if i < n && (input[i] == 43 || input[i] == 45) {
+        i += 1
+    }
+    let int_start = i
+    while i < n && input[i] >= 48 && input[i] <= 57 {
+        i += 1
+    }
+    if i == int_start {
+        return Option::None
+    }
+    if i < n && input[i] == 46 {
+        i += 1
+        let frac_start = i
+        while i < n && input[i] >= 48 && input[i] <= 57 {
+            i += 1
+        }
+        if i == frac_start {
+            return Option::None
+        }
+    }
+    if i < n && (input[i] == 101 || input[i] == 69) {
+        i += 1
+        if i < n && (input[i] == 43 || input[i] == 45) {
+            i += 1
+        }
+        let exp_start = i
+        while i < n && input[i] >= 48 && input[i] <= 57 {
+            i += 1
+        }
+        if i == exp_start {
+            return Option::None
+        }
+    }
+    if i != n {
+        return Option::None
+    }
+    let v = f64_parse_text(input[0:n])
+    // Too large rounds to infinity: not a finite number.
+    if v - v != 0.0 {
+        return Option::None
+    }
+    return Option::Some(v)
+}
+
+/// Parse ASCII decimal digits from a borrowed buffer, rejecting empty, invalid,
+/// or overflowing input. Leading zeros are allowed; the caller retains the buffer.
+pub fn parse_nonnegative_i64(b: &[u8]) -> Option<i64> {
+    let n = len(b)
+    if n == 0 {
+        return Option::None
+    }
+    let threshold: i64 = 922337203685477580
+    var value: i64 = 0
+    var i = 0
+    while i < n {
+        let ch = b[i]
+        if ch < 48 || ch > 57 {
+            return Option::None
+        }
+        let digit = (ch - 48) as i64
+        if value > threshold || (value == threshold && digit > 7) {
+            return Option::None
+        }
+        value = value * 10 + digit
+        i = i + 1
+    }
+    return Option::Some(value)
+}
+
+/// Parse an optional ASCII minus followed by decimal digits from a shared borrow.
+/// Returns None for malformed or out-of-range input; the buffer is unchanged.
+/// Scans once without allocation, using constant auxiliary space.
+pub fn parse_i64_decimal(input: &[u8]) -> Option<i64> {
+    let n = len(input)
+    if n == 0 {
+        return Option::None
+    }
+    var i = 0
+    var negative = false
+    if input[0] == 45 {
+        negative = true
+        i = 1
+    }
+    if i == n {
+        return Option::None
+    }
+    let threshold: i64 = 0 - 922337203685477580
+    var limit: i64 = 7
+    if negative {
+        limit = 8
+    }
+    var value: i64 = 0
+    while i < n {
+        let ch = input[i]
+        if ch < 48 || ch > 57 {
+            return Option::None
+        }
+        let digit = (ch - 48) as i64
+        if value < threshold || (value == threshold && digit > limit) {
+            return Option::None
+        }
+        value = value * 10 - digit
+        i = i + 1
+    }
+    if negative {
+        return Option::Some(value)
+    }
+    return Option::Some(0 - value)
+}
+
+/// A hash map from byte-string keys to `i64` values (ADR 0175).
+///
+/// Entries are stored in insertion order: entry `i` (for `0 <= i <
+/// byte_map_len(&m)`) has key `m.keys[i]` and value `m.values[i]`, so a loop
+/// over `i` visits every entry. Read the fields; change entries only with the
+/// `byte_map_*` functions, since a key changed in place is no longer found.
+/// `slots` is the open-addressing index: 0 is empty, `e + 1` names entry `e`.
+/// Its length is a power of two and at most three quarters full.
+///
+/// Lookups hash the key with 64-bit FNV-1a. The hash is fixed, not seeded,
+/// so keys chosen by an attacker can make every operation linear.
+pub struct ByteMap {
+    keys: [bytes],
+    values: [i64],
+    slots: [i32],
+}
+
+/// An empty map with room for 12 entries before it grows.
+pub fn byte_map_new() -> ByteMap {
+    let keys: [bytes] = seq_new()
+    let values: [i64] = seq_new()
+    return ByteMap { keys: keys, values: values, slots: byte_map_empty_slots(16) }
+}
+
+/// The number of entries.
+pub fn byte_map_len(m: &ByteMap) -> i32 {
+    return len(m.keys)
+}
+
+/// The entry index of `key` (its position in `m.keys` and `m.values`), or
+/// -1 if the map does not hold it. Does not allocate.
+pub fn byte_map_index(m: &ByteMap, key: &[u8]) -> i32 {
+    let at = byte_map_probe(m, key)
+    if at < 0 {
+        return -1
+    }
+    return at
+}
+
+/// The value stored for `key`, if any. Does not allocate.
+pub fn byte_map_get(m: &ByteMap, key: &[u8]) -> Option<i64> {
+    let at = byte_map_probe(m, key)
+    if at < 0 {
+        return Option::None
+    }
+    return Option::Some(m.values[at])
+}
+
+/// Whether the map holds `key`. Does not allocate.
+pub fn byte_map_contains(m: &ByteMap, key: &[u8]) -> bool {
+    return byte_map_probe(m, key) >= 0
+}
+
+/// Set the value for `key`, adding an entry if it is new, and return the
+/// entry index. A new entry copies the key's bytes (one allocation) and may
+/// grow the index; an existing key allocates nothing.
+pub fn byte_map_put(m: &mut ByteMap, key: &[u8], value: i64) -> i32 {
+    let at = byte_map_probe(&*m, key)
+    if at >= 0 {
+        m.values[at] = value
+        return at
+    }
+    return byte_map_insert(&mut *m, key, value, -1 - at)
+}
+
+/// Add `delta` to the value for `key` (wrapping, like `+`), starting from 0
+/// for a new key, and return the entry index. Allocates as `byte_map_put`.
+pub fn byte_map_add(m: &mut ByteMap, key: &[u8], delta: i64) -> i32 {
+    let at = byte_map_probe(&*m, key)
+    if at >= 0 {
+        m.values[at] = m.values[at] + delta
+        return at
+    }
+    return byte_map_insert(&mut *m, key, delta, -1 - at)
+}
+
+// The entry index of `key`, or `-1 - slot` for the empty slot where it
+// would go. The index is never full, so the probe ends.
+fn byte_map_probe(m: &ByteMap, key: &[u8]) -> i32 {
+    let mask = (len(m.slots) - 1) as i64
+    var at = byte_map_hash(key) & mask
+    while true {
+        let s = m.slots[at]
+        if s == 0 {
+            return -1 - (at as i32)
+        }
+        if bytes_eq(&m.keys[s - 1], key) {
+            return s - 1
+        }
+        at = (at + 1) & mask
+    }
+    return -1
+}
+
+fn byte_map_insert(m: &mut ByteMap, key: &[u8], value: i64, slot: i32) -> i32 {
+    push(m.keys, clone_bytes(key))
+    push(m.values, value)
+    let n = len(m.keys)
+    m.slots[slot] = n
+    if n * 4 >= len(m.slots) * 3 {
+        byte_map_grow(&mut *m)
+    }
+    return n - 1
+}
+
+// Double the index and re-place every entry. Entry indices do not change.
+fn byte_map_grow(m: &mut ByteMap) {
+    var slots = byte_map_empty_slots(len(m.slots) * 2)
+    let mask = (len(slots) - 1) as i64
+    var e = 0
+    while e < len(m.keys) {
+        var at = byte_map_hash(&m.keys[e]) & mask
+        while slots[at] != 0 {
+            at = (at + 1) & mask
+        }
+        slots[at] = e + 1
+        e = e + 1
+    }
+    m.slots = slots
+}
+
+fn byte_map_empty_slots(n: i32) -> [i32] {
+    var slots: [i32] = seq_new()
+    var i = 0
+    while i < n {
+        push(slots, 0)
+        i = i + 1
+    }
+    return slots
+}
+
+// 64-bit FNV-1a.
+fn byte_map_hash(key: &[u8]) -> i64 {
+    var h: i64 = -3750763034362895579
+    var i = 0
+    while i < len(key) {
+        h = (h ^ (key[i] as i64)) * 1099511628211
+        i = i + 1
+    }
+    return h
+}
+
+/// A hash map from byte-string keys to values of any type `V` (ADR 0184),
+/// including owning ones: `Map<str>`, `Map<[i64]>`, `Map<Map<i64>>`.
+///
+/// Build one with `std::map_new()` where the type is known
+/// (`var m: Map<str> = std::map_new()`). Entries are stored in insertion
+/// order: entry `i` (for `0 <= i < std::map_len(&m)`) has key `m.keys[i]`
+/// and value `m.values[i]`. Look a key up with `std::map_index` (or
+/// `std::map_index_str` for a `str` key), then read `m.values[i]` (a copy
+/// for `i32`, `i64`, `bool`, ...), borrow it (`let v = &m.values[i]`, or
+/// `&mut m.values[i]` to change it in place), or replace it with
+/// `m.values[i] = v`. Change keys only with the `map_*` functions: a key
+/// changed in place is no longer found. `std::map_remove` removes an entry.
+///
+/// The index is `ByteMap`'s: open addressing with 64-bit FNV-1a, at most
+/// three quarters full. The hash is fixed, not seeded, so keys chosen by an
+/// attacker can make every operation linear.
+pub struct Map<V> {
+    keys: [bytes],
+    values: [V],
+    slots: [i32],
+}
+
+/// An empty map with room for 12 entries before it grows. Its value type
+/// comes from where it is used: `var m: Map<i64> = std::map_new()`.
+pub fn map_new<V>() -> Map<V> {
+    let keys: [bytes] = seq_new()
+    let values: [V] = seq_new()
+    return Map { keys: keys, values: values, slots: byte_map_empty_slots(16) }
+}
+
+/// The number of entries.
+pub fn map_len<V>(m: &Map<V>) -> i32 {
+    return len(m.keys)
+}
+
+/// The entry index of `key`, or -1 if the map does not hold it. Does not
+/// allocate.
+pub fn map_index<V>(m: &Map<V>, key: &[u8]) -> i32 {
+    let at = keyed_probe(&m.keys, &m.slots, key)
+    if at < 0 {
+        return -1
+    }
+    return at
+}
+
+/// `map_index` for a `str` key.
+pub fn map_index_str<V>(m: &Map<V>, key: &str) -> i32 {
+    let at = keyed_probe_str(&m.keys, &m.slots, key)
+    if at < 0 {
+        return -1
+    }
+    return at
+}
+
+/// Whether the map holds `key`. Does not allocate.
+pub fn map_contains<V>(m: &Map<V>, key: &[u8]) -> bool {
+    return keyed_probe(&m.keys, &m.slots, key) >= 0
+}
+
+/// Set the value for `key`, adding an entry if it is new, and return the
+/// entry index. A replaced value is dropped. A new entry copies the key's
+/// bytes (one allocation) and may grow the index.
+pub fn map_put<V>(m: &mut Map<V>, key: &[u8], value: V) -> i32 {
+    let at = keyed_probe(&m.keys, &m.slots, key)
+    if at >= 0 {
+        m.values[at] = value
+        return at
+    }
+    push(m.keys, clone_bytes(key))
+    push(m.values, value)
+    return keyed_place(&m.keys, &mut m.slots, -1 - at)
+}
+
+/// The entry index of `key`, adding an entry with `value` first if the map
+/// does not hold it; `value` is dropped when the key is present. Update the
+/// entry through the index: `m.values[i] = m.values[i] + 1`, or, for a field,
+/// `let w = &mut m.values[i]` then `w.sent = w.sent + 1`. The index is valid
+/// until the next removal.
+pub fn map_index_or_put<V>(m: &mut Map<V>, key: &[u8], value: V) -> i32 {
+    let at = keyed_probe(&m.keys, &m.slots, key)
+    if at >= 0 {
+        return at
+    }
+    push(m.keys, clone_bytes(key))
+    push(m.values, value)
+    return keyed_place(&m.keys, &mut m.slots, -1 - at)
+}
+
+/// `map_put` for a `str` key.
+pub fn map_put_str<V>(m: &mut Map<V>, key: &str, value: V) -> i32 {
+    let at = keyed_probe_str(&m.keys, &m.slots, key)
+    if at >= 0 {
+        m.values[at] = value
+        return at
+    }
+    var k: bytes = seq_new()
+    append_str(&mut k, key)
+    push(m.keys, k)
+    push(m.values, value)
+    return keyed_place(&m.keys, &mut m.slots, -1 - at)
+}
+
+/// Remove `key`'s entry and drop its key and value; return whether the map
+/// held it. The last entry moves into the removed entry's index, so an
+/// index from `map_index` is valid only until the next removal. Does not
+/// allocate.
+pub fn map_remove<V>(m: &mut Map<V>, key: &[u8]) -> bool {
+    let at = keyed_probe(&m.keys, &m.slots, key)
+    if at < 0 {
+        return false
+    }
+    keyed_unplace(&m.keys, &mut m.slots, at)
+    let last = len(m.keys) - 1
+    if at != last {
+        keyed_move(&m.keys, &mut m.slots, last, at)
+        swap(m.keys, at, last)
+        swap(m.values, at, last)
+    }
+    let k = pop(m.keys)
+    let v = pop(m.values)
+    return true
+}
+
+/// `map_remove` for a `str` key.
+pub fn map_remove_str<V>(m: &mut Map<V>, key: &str) -> bool {
+    let at = keyed_probe_str(&m.keys, &m.slots, key)
+    if at < 0 {
+        return false
+    }
+    var k: bytes = seq_new()
+    append_str(&mut k, key)
+    return map_remove(&mut *m, &k)
+}
+
+// The slot that records entry `e` (which must be recorded).
+fn keyed_slot_of(keys: &[bytes], slots: &[i32], e: i32) -> i64 {
+    let mask = (len(slots) - 1) as i64
+    var at = byte_map_hash(&keys[e]) & mask
+    while slots[at] != e + 1 {
+        at = (at + 1) & mask
+    }
+    return at
+}
+
+// Empty the slot recording entry `e`, then shift later entries of its probe
+// run back so every entry stays reachable from its home slot (linear
+// probing's backward-shift deletion).
+fn keyed_unplace(keys: &[bytes], slots: &mut [i32], e: i32) {
+    let mask = (len(slots) - 1) as i64
+    var hole = keyed_slot_of(keys, &*slots, e)
+    slots[hole] = 0
+    var j = (hole + 1) & mask
+    while slots[j] != 0 {
+        let s = slots[j]
+        let home = byte_map_hash(&keys[s - 1]) & mask
+        // An entry may fill the hole unless its home lies cyclically in
+        // (hole, j]: then the hole is before its home.
+        var stays = false
+        if hole <= j {
+            stays = hole < home && home <= j
+        } else {
+            stays = home > hole || home <= j
+        }
+        if !stays {
+            slots[hole] = s
+            slots[j] = 0
+            hole = j
+        }
+        j = (j + 1) & mask
+    }
+}
+
+// Entry `from` is about to move to index `to`: point its slot there.
+fn keyed_move(keys: &[bytes], slots: &mut [i32], from: i32, to: i32) {
+    let at = keyed_slot_of(keys, &*slots, from)
+    slots[at] = to + 1
+}
+
+// The entry index of `key` among `keys`, or `-1 - slot` for the empty slot
+// of `slots` where it would go. The index is never full, so the probe ends.
+fn keyed_probe(keys: &[bytes], slots: &[i32], key: &[u8]) -> i32 {
+    let mask = (len(slots) - 1) as i64
+    var at = byte_map_hash(key) & mask
+    while true {
+        let s = slots[at]
+        if s == 0 {
+            return -1 - (at as i32)
+        }
+        if bytes_eq(&keys[s - 1], key) {
+            return s - 1
+        }
+        at = (at + 1) & mask
+    }
+    return -1
+}
+
+fn keyed_probe_str(keys: &[bytes], slots: &[i32], key: &str) -> i32 {
+    let mask = (len(slots) - 1) as i64
+    var h: i64 = -3750763034362895579
+    for i in 0..len(key) {
+        h = (h ^ (key[i] as i64)) * 1099511628211
+    }
+    var at = h & mask
+    while true {
+        let s = slots[at]
+        if s == 0 {
+            return -1 - (at as i32)
+        }
+        if bytes_eq_str(&keys[s - 1], key) {
+            return s - 1
+        }
+        at = (at + 1) & mask
+    }
+    return -1
+}
+
+// Record the newest entry of `keys` at `slot`, growing the index past three
+// quarters full; return the entry's index.
+fn keyed_place(keys: &[bytes], slots: &mut [i32], slot: i32) -> i32 {
+    let n = len(keys)
+    slots[slot] = n
+    if n * 4 >= len(slots) * 3 {
+        var grown = byte_map_empty_slots(len(slots) * 2)
+        let mask = (len(grown) - 1) as i64
+        for e in 0..n {
+            var at = byte_map_hash(&keys[e]) & mask
+            while grown[at] != 0 {
+                at = (at + 1) & mask
+            }
+            grown[at] = e + 1
+        }
+        *slots = grown
+    }
+    return n - 1
+}
+
+/// Sort in ascending order, in place (ADR 0176). Heapsort: O(n log n)
+/// comparisons in the worst case, no allocation, no recursion.
+pub fn sort_i64(s: &mut [i64]) {
+    var end = len(s)
+    var root = end / 2 - 1
+    while root >= 0 {
+        sift_i64(&mut *s, root, end)
+        root = root - 1
+    }
+    while end > 1 {
+        end = end - 1
+        swap(s, 0, end)
+        sift_i64(&mut *s, 0, end)
+    }
+}
+
+fn sift_i64(s: &mut [i64], start: i32, end: i32) {
+    var root = start
+    while root * 2 + 1 < end {
+        var child = root * 2 + 1
+        if child + 1 < end && s[child] < s[child + 1] {
+            child = child + 1
+        }
+        if s[root] >= s[child] {
+            return
+        }
+        swap(s, root, child)
+        root = child
+    }
+}
+
+/// Sort in ascending order, in place, as `sort_i64` (ADR 0176).
+pub fn sort_i32(s: &mut [i32]) {
+    var end = len(s)
+    var root = end / 2 - 1
+    while root >= 0 {
+        sift_i32(&mut *s, root, end)
+        root = root - 1
+    }
+    while end > 1 {
+        end = end - 1
+        swap(s, 0, end)
+        sift_i32(&mut *s, 0, end)
+    }
+}
+
+fn sift_i32(s: &mut [i32], start: i32, end: i32) {
+    var root = start
+    while root * 2 + 1 < end {
+        var child = root * 2 + 1
+        if child + 1 < end && s[child] < s[child + 1] {
+            child = child + 1
+        }
+        if s[root] >= s[child] {
+            return
+        }
+        swap(s, root, child)
+        root = child
+    }
+}
+
+/// Sort byte strings in ascending `bytes_cmp` order (unsigned bytes, a
+/// prefix first), in place, as `sort_i64` (ADR 0176). Elements are moved,
+/// never copied.
+pub fn sort_bytes(s: &mut [bytes]) {
+    var end = len(s)
+    var root = end / 2 - 1
+    while root >= 0 {
+        sift_bytes(&mut *s, root, end)
+        root = root - 1
+    }
+    while end > 1 {
+        end = end - 1
+        swap(s, 0, end)
+        sift_bytes(&mut *s, 0, end)
+    }
+}
+
+fn sift_bytes(s: &mut [bytes], start: i32, end: i32) {
+    var root = start
+    while root * 2 + 1 < end {
+        var child = root * 2 + 1
+        if child + 1 < end && bytes_cmp(&s[child], &s[child + 1]) < 0 {
+            child = child + 1
+        }
+        if bytes_cmp(&s[root], &s[child]) >= 0 {
+            return
+        }
+        swap(s, root, child)
+        root = child
+    }
+}
+
+/// The sequence `0, 1, ..., n - 1` (empty when `n <= 0`): a starting order
+/// for `sort_order_by_i64`/`sort_order_by_bytes` (ADR 0192).
+pub fn index_order(n: i32) -> [i32] {
+    var out: [i32] = seq_new()
+    var i = 0
+    while i < n {
+        push(out, i)
+        i = i + 1
+    }
+    return out
+}
+
+/// Reorder `order`, a sequence of indices into `keys`, so that
+/// `keys[order[0]], keys[order[1]], ...` ascend (or descend, with
+/// `descending`). Stable: entries with equal keys keep their relative order,
+/// so sorting by a second key and then by the first orders by both (ADR
+/// 0192). An index outside `keys` traps. O(n log n); allocates two `[i32]`
+/// of `len(order)`.
+pub fn sort_order_by_i64(order: &mut [i32], keys: &[i64], descending: bool) {
+    // Every index is checked, so a bad one traps even when no comparison
+    // would reach it.
+    var c = 0
+    while c < len(order) {
+        let _k = &keys[order[c]]
+        c = c + 1
+    }
+    var pos = index_order(len(order))
+    var end = len(pos)
+    var root = end / 2 - 1
+    while root >= 0 {
+        sift_order_i64(&mut pos, &*order, keys, descending, root, end)
+        root = root - 1
+    }
+    while end > 1 {
+        end = end - 1
+        swap(pos, 0, end)
+        sift_order_i64(&mut pos, &*order, keys, descending, 0, end)
+    }
+    reorder(order, &pos)
+}
+
+/// Whether position `x` of `order` sorts after position `y`.
+fn after_i64(order: &[i32], keys: &[i64], descending: bool, x: i32, y: i32) -> bool {
+    let a = keys[order[x]]
+    let b = keys[order[y]]
+    if a != b {
+        if descending {
+            return a < b
+        }
+        return a > b
+    }
+    return x > y
+}
+
+fn sift_order_i64(pos: &mut [i32], order: &[i32], keys: &[i64], descending: bool, start: i32, end: i32) {
+    var root = start
+    while root * 2 + 1 < end {
+        var child = root * 2 + 1
+        if child + 1 < end && after_i64(order, keys, descending, pos[child + 1], pos[child]) {
+            child = child + 1
+        }
+        if !after_i64(order, keys, descending, pos[child], pos[root]) {
+            return
+        }
+        swap(pos, root, child)
+        root = child
+    }
+}
+
+/// The smaller of `a` and `b`, as C's `fmin` (ADR 0199): if one is NaN, the
+/// other; `fmin(-0.0, 0.0)` is `-0.0` (IEEE 754-2019 `minimumNumber`).
+pub fn fmin(a: f64, b: f64) -> f64 {
+    if a != a {
+        return b
+    }
+    if b != b {
+        return a
+    }
+    if a < b {
+        return a
+    }
+    if b < a {
+        return b
+    }
+    // Equal: only the signs of zero can differ; `a * 1.0 + b * 1.0` would
+    // lose them, so pick the negative zero explicitly.
+    if a == 0.0 && 1.0 / a < 0.0 {
+        return a
+    }
+    return b
+}
+
+/// The larger of `a` and `b`, as C's `fmax` (ADR 0199): if one is NaN, the
+/// other; `fmax(-0.0, 0.0)` is `0.0` (IEEE 754-2019 `maximumNumber`).
+pub fn fmax(a: f64, b: f64) -> f64 {
+    if a != a {
+        return b
+    }
+    if b != b {
+        return a
+    }
+    if a > b {
+        return a
+    }
+    if b > a {
+        return b
+    }
+    if a == 0.0 && 1.0 / a > 0.0 {
+        return a
+    }
+    return b
+}
+
+/// `sort_order_by_i64` with `f64` keys (ADR 0199): ascending by value,
+/// stable in both directions, so equal keys (`-0.0` and `0.0`, NaN and NaN)
+/// keep their input order. NaN is the largest key: last, or first with
+/// `descending`.
+pub fn sort_order_by_f64(order: &mut [i32], keys: &[f64], descending: bool) {
+    // Every index is checked, so a bad one traps even when no comparison
+    // would reach it.
+    var c = 0
+    while c < len(order) {
+        let _k = &keys[order[c]]
+        c = c + 1
+    }
+    var pos = index_order(len(order))
+    var end = len(pos)
+    var root = end / 2 - 1
+    while root >= 0 {
+        sift_order_f64(&mut pos, &*order, keys, descending, root, end)
+        root = root - 1
+    }
+    while end > 1 {
+        end = end - 1
+        swap(pos, 0, end)
+        sift_order_f64(&mut pos, &*order, keys, descending, 0, end)
+    }
+    reorder(order, &pos)
+}
+
+/// Whether position `x` of `order` sorts after position `y` (NaN is the
+/// largest key; equal keys keep their positions).
+fn after_f64(order: &[i32], keys: &[f64], descending: bool, x: i32, y: i32) -> bool {
+    let a = keys[order[x]]
+    let b = keys[order[y]]
+    let a_nan = a != a
+    let b_nan = b != b
+    if a_nan != b_nan {
+        // Exactly one is NaN: it is the larger key.
+        if descending {
+            return b_nan
+        }
+        return a_nan
+    }
+    if !a_nan && a != b {
+        if descending {
+            return a < b
+        }
+        return a > b
+    }
+    return x > y
+}
+
+fn sift_order_f64(pos: &mut [i32], order: &[i32], keys: &[f64], descending: bool, start: i32, end: i32) {
+    var root = start
+    while root * 2 + 1 < end {
+        var child = root * 2 + 1
+        if child + 1 < end && after_f64(order, keys, descending, pos[child + 1], pos[child]) {
+            child = child + 1
+        }
+        if !after_f64(order, keys, descending, pos[child], pos[root]) {
+            return
+        }
+        swap(pos, root, child)
+        root = child
+    }
+}
+
+/// Sort `values` ascending in place (ADR 0199): `sort_order_by_f64` on
+/// their indices, then the values rearranged. NaN goes last. O(n log n);
+/// allocates three `[i32]` and one `[f64]` of `len(values)`.
+pub fn sort_f64(values: &mut [f64]) {
+    var order = index_order(len(values))
+    sort_order_by_f64(&mut order, &*values, false)
+    var sorted: [f64] = seq_new()
+    var i = 0
+    while i < len(order) {
+        push(sorted, values[order[i]])
+        i = i + 1
+    }
+    i = 0
+    while i < len(sorted) {
+        values[i] = sorted[i]
+        i = i + 1
+    }
+}
+
+/// `sort_order_by_i64` with byte-string keys in `bytes_cmp` order (ADR 0192).
+pub fn sort_order_by_bytes(order: &mut [i32], keys: &[bytes], descending: bool) {
+    // Every index is checked, so a bad one traps even when no comparison
+    // would reach it.
+    var c = 0
+    while c < len(order) {
+        let _k = &keys[order[c]]
+        c = c + 1
+    }
+    var pos = index_order(len(order))
+    var end = len(pos)
+    var root = end / 2 - 1
+    while root >= 0 {
+        sift_order_bytes(&mut pos, &*order, keys, descending, root, end)
+        root = root - 1
+    }
+    while end > 1 {
+        end = end - 1
+        swap(pos, 0, end)
+        sift_order_bytes(&mut pos, &*order, keys, descending, 0, end)
+    }
+    reorder(order, &pos)
+}
+
+fn after_bytes(order: &[i32], keys: &[bytes], descending: bool, x: i32, y: i32) -> bool {
+    let c = bytes_cmp(&keys[order[x]], &keys[order[y]])
+    if c != 0 {
+        if descending {
+            return c < 0
+        }
+        return c > 0
+    }
+    return x > y
+}
+
+fn sift_order_bytes(pos: &mut [i32], order: &[i32], keys: &[bytes], descending: bool, start: i32, end: i32) {
+    var root = start
+    while root * 2 + 1 < end {
+        var child = root * 2 + 1
+        if child + 1 < end && after_bytes(order, keys, descending, pos[child + 1], pos[child]) {
+            child = child + 1
+        }
+        if !after_bytes(order, keys, descending, pos[child], pos[root]) {
+            return
+        }
+        swap(pos, root, child)
+        root = child
+    }
+}
+
+/// `order[i] = old order[pos[i]]` for every `i`.
+fn reorder(order: &mut [i32], pos: &[i32]) {
+    var out: [i32] = seq_new()
+    var i = 0
+    while i < len(pos) {
+        push(out, order[pos[i]])
+        i = i + 1
+    }
+    i = 0
+    while i < len(out) {
+        order[i] = out[i]
+        i = i + 1
+    }
+}

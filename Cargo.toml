@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cave-diagnostics",
+    "crates/cave-syntax",
+    "crates/cave-sema",
+    "crates/cave-ir",
+    "crates/cave-codegen-c",
+    "crates/cave-cli",
+]
+
+[workspace.package]
+version = "0.1.0-beta.1"
+edition = "2021"
+rust-version = "1.74"
+license = "MIT OR Apache-2.0"
+repository = ""
+publish = false
+
+[workspace.lints.rust]
+# Pure compiler crates forbid unsafe; see individual crates. Keep warnings honest.
+unused_must_use = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

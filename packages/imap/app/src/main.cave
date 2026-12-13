@@ -1,0 +1,324 @@
+// `imap-check` — open a read-only IMAP session with the `imap` Quarry (ADR 0065/0066)
+// and run CAPABILITY / EXAMINE / LOGOUT against a preauthenticated server, its first
+// consumer.
+//
+//   imap-check <port> <ca> <hostname> <mailbox> <uid> [timeout_ms] [user] [pass]
+//       Resolve and connect to <hostname>:<port> over implicit TLS, verifying the
+//       server certificate against <ca> (a PEM path; empty string = system trust store)
+//       and requiring it to match <hostname>. With no <user>, require a `* PREAUTH`
+//       greeting; with a non-empty <user>, accept an `* OK` greeting and LOGIN <user>
+//       <pass> (read-only credentials). The documented way to pass the password is a
+//       <pass> of `-`, which reads it from stdin (one line) so it stays out of the
+//       process's argument list; a literal <pass> argument is DEPRECATED (it is visible
+//       in the process list) and prints a warning. Then CAPABILITY and EXAMINE <mailbox>
+//       (read-only). If <uid> is 0, LOGOUT and print the mailbox summary metadata to
+//       stdout as one line:
+//           EXISTS=<n|none> UIDVALIDITY=<n|none> UIDNEXT=<n|none>
+//       Otherwise UID FETCH <uid> (UID BODY.PEEK[HEADER]) (bounded to 64 KiB), LOGOUT,
+//       and write the fetched header block (raw bytes) to stdout. <timeout_ms> (default
+//       5000) bounds the handshake and each whole command response.
+//
+// Exit status: 0 on success; otherwise the typed error's code (1 connect, 2 untrusted
+// certificate, 3 hostname mismatch, 4 timeout, 5 transport, 6 protocol, 7 reply too
+// long, 8 not preauthenticated, 9 bad metadata, 10 no FETCH record named the UID, 12
+// authentication failed, 13 credential contained CR/LF/NUL); usage errors exit 11.
+
+use std::Result
+use args::count
+use args::get
+use fs::read
+use fs::write_all
+use imap::Session
+use imap::ImapError
+use imap::Mailbox
+use imap::connect_implicit
+use imap::connect_auth
+use imap::login
+use imap::capability
+use imap::examine
+use imap::uid_fetch_header
+use imap::logout
+use imap::close_session
+use imap::err_code
+use imap::mailbox_has_exists
+use imap::mailbox_exists
+use imap::mailbox_has_uidvalidity
+use imap::mailbox_uidvalidity
+use imap::mailbox_has_uidnext
+use imap::mailbox_uidnext
+
+fn put_str(out: &mut bytes, s: &str) {
+    var i = 0
+    while i < len(s) {
+        push(out, s[i])
+        i = i + 1
+    }
+}
+
+// Append the decimal digits of the non-negative `n` onto `out`.
+fn append_uint(out: &mut bytes, n: i64) {
+    if n == 0 {
+        push(out, 48)
+        return
+    }
+    var digits: bytes = seq_new()
+    var v = n
+    while v > 0 {
+        let q = v / 10
+        let d = v - q * 10
+        push(digits, (48 + d) as u8)
+        v = q
+    }
+    var i = len(digits) - 1
+    while i >= 0 {
+        push(out, digits[i])
+        i = i - 1
+    }
+}
+
+// `<label>=<value>`, or `<label>=none` when the field is absent.
+fn put_field(out: &mut bytes, label: &str, has: bool, val: i64) {
+    put_str(&mut *out, label)
+    push(out, 61) // '='
+    if has {
+        append_uint(&mut *out, val)
+    } else {
+        let none = "none"
+        put_str(&mut *out, &none)
+    }
+}
+
+// Write the mailbox summary to stdout as one line.
+fn emit_metadata(m: &Mailbox) {
+    var out: bytes = seq_new()
+    let le = "EXISTS"
+    put_field(&mut out, &le, mailbox_has_exists(m), mailbox_exists(m))
+    push(out, 32)
+    let lv = "UIDVALIDITY"
+    put_field(&mut out, &lv, mailbox_has_uidvalidity(m), mailbox_uidvalidity(m))
+    push(out, 32)
+    let ln = "UIDNEXT"
+    put_field(&mut out, &ln, mailbox_has_uidnext(m), mailbox_uidnext(m))
+    push(out, 10)
+    let _w = write_all(1, &out)
+}
+
+// The read-only dialogue. Propagates the first failing step; on success yields the
+// mailbox metadata from EXAMINE (returned only after its tagged OK).
+fn converse(s: &mut Session, mailbox: &str) -> Result<Mailbox, ImapError> {
+    let _c = capability(&mut *s)?
+    let m = examine(&mut *s, mailbox)?
+    let _l = logout(&mut *s)?
+    return Result::Ok(m)
+}
+
+// The largest header block `imap-check` will accept, in bytes.
+fn fetch_cap() -> i32 {
+    return 65536
+}
+
+// CAPABILITY, EXAMINE (select read-only), UID FETCH the header block of `uid`, LOGOUT.
+// Yields the fetched header bytes (returned only after FETCH's tagged OK).
+fn converse_fetch(s: &mut Session, mailbox: &str, uid: i64) -> Result<bytes, ImapError> {
+    let _c = capability(&mut *s)?
+    let _e = examine(&mut *s, mailbox)?
+    let hdr = uid_fetch_header(&mut *s, uid, fetch_cap())?
+    let _l = logout(&mut *s)?
+    return Result::Ok(hdr)
+}
+
+// The read-only work over an established (and, in auth mode, logged-in) session:
+// UID FETCH the header for `uid` (written to stdout), or EXAMINE metadata when `uid`
+// is 0. Returns the process exit code.
+fn do_session(s: &mut Session, mailbox: &str, uid: i64) -> i32 {
+    if uid > 0 {
+        match converse_fetch(&mut *s, mailbox, uid) {
+            Ok(hdr) => {
+                let _w = write_all(1, &hdr)
+                return 0
+            }
+            Err(e) => {
+                return err_code(e)
+            }
+        }
+    }
+    match converse(&mut *s, mailbox) {
+        Ok(m) => {
+            emit_metadata(&m)
+            return 0
+        }
+        Err(e) => {
+            return err_code(e)
+        }
+    }
+}
+
+fn run(port: i32, ca: &str, host: &str, mailbox: &str, uid: i64, timeout: i32, user: &str, pass: &str) -> i32 {
+    // A non-empty user selects authenticated access: `* OK` greeting, then LOGIN.
+    // Otherwise the preauthenticated path (`* PREAUTH`, no credentials).
+    if len(user) > 0 {
+        match connect_auth(port, ca, host, timeout) {
+            Ok(sess) => {
+                var s = sess
+                var rc = 0
+                match login(&mut s, user, pass) {
+                    Ok(x) => {
+                        rc = do_session(&mut s, mailbox, uid)
+                    }
+                    Err(e) => {
+                        rc = err_code(e)
+                    }
+                }
+                close_session(&s)
+                return rc
+            }
+            Err(e) => {
+                return err_code(e)
+            }
+        }
+    }
+    match connect_implicit(port, ca, host, timeout) {
+        Ok(sess) => {
+            var s = sess
+            let rc = do_session(&mut s, mailbox, uid)
+            close_session(&s)
+            return rc
+        }
+        Err(e) => {
+            return err_code(e)
+        }
+    }
+}
+
+// Read one line (the password) from stdin into `out`, without the trailing newline —
+// an input path that keeps the password out of the process's argument list. Reads up to
+// the first LF (a CR before it is stripped) or EOF.
+fn read_secret_stdin(out: &mut bytes) {
+    var chunk: bytes = seq_new()
+    var z = 0
+    while z < 4096 {
+        push(chunk, 0)
+        z = z + 1
+    }
+    var reading = true
+    while reading {
+        let n = read(0, &mut chunk)
+        if n <= 0 {
+            reading = false
+        } else {
+            var i = 0
+            while i < (n as i32) && reading {
+                let c = chunk[i]
+                if c == 10 {
+                    reading = false // end of the first line
+                } else {
+                    push(out, c)
+                }
+                i = i + 1
+            }
+        }
+    }
+    if len(out) > 0 && out[len(out) - 1] == 13 {
+        let _d = pop(out) // strip a trailing CR (CRLF line ending)
+    }
+}
+
+fn parse_uint(b: &bytes, dflt: i64) -> i64 {
+    let n = len(b)
+    if n == 0 || n > 18 {
+        return dflt
+    }
+    var v: i64 = 0
+    var i = 0
+    while i < n {
+        let ch = b[i]
+        if ch < 48 || ch > 57 {
+            return dflt
+        }
+        v = v * 10 + ((ch - 48) as i64)
+        i = i + 1
+    }
+    return v
+}
+
+fn main() -> i32 {
+    let argc = count()
+    if argc < 6 {
+        return 11
+    }
+    var pb: bytes = seq_new()
+    var cab: bytes = seq_new()
+    var hb: bytes = seq_new()
+    var mbx: bytes = seq_new()
+    var ub: bytes = seq_new()
+    let g1 = get(1, &mut pb)
+    let g2 = get(2, &mut cab)
+    let g3 = get(3, &mut hb)
+    let g4 = get(4, &mut mbx)
+    let g5 = get(5, &mut ub)
+    if !g1 || !g2 || !g3 || !g4 || !g5 {
+        return 11
+    }
+    if !is_utf8(pb) || !is_utf8(cab) || !is_utf8(hb) || !is_utf8(mbx) || !is_utf8(ub) {
+        return 11
+    }
+    let port = parse_uint(&pb, 0) as i32
+    if port <= 0 {
+        return 11
+    }
+    let ca = to_str(cab)
+    let host = to_str(hb)
+    let mailbox = to_str(mbx)
+    // UID 0 means "no fetch" — run only CAPABILITY/EXAMINE/LOGOUT and print metadata.
+    let uid = parse_uint(&ub, 0)
+    var timeout = 5000
+    if argc >= 7 {
+        var ob: bytes = seq_new()
+        let g6 = get(6, &mut ob)
+        if g6 {
+            timeout = parse_uint(&ob, 5000) as i32
+        }
+    }
+    // Optional <user> <pass> (argv 7, 8): a non-empty user selects authenticated access
+    // (an `* OK` greeting + LOGIN); omitted/empty uses the preauthenticated path. A
+    // <pass> of `-` reads the password from stdin instead of the argument list, so it
+    // never appears in the process's arguments.
+    var usr: bytes = seq_new()
+    var pwd: bytes = seq_new()
+    if argc >= 8 {
+        let gu = get(7, &mut usr)
+        if !gu || !is_utf8(usr) {
+            return 11
+        }
+    }
+    if argc >= 9 {
+        let gp = get(8, &mut pwd)
+        if !gp || !is_utf8(pwd) {
+            return 11
+        }
+    }
+    var passbytes: bytes = seq_new()
+    if len(pwd) == 1 && pwd[0] == 45 {
+        read_secret_stdin(&mut passbytes) // `-`: read the password from stdin
+    } else {
+        if len(pwd) > 0 {
+            // DEPRECATED: a password in argv is visible in the process list. Warn and
+            // keep working; the documented path is `-` (read from stdin).
+            var warn: bytes = seq_new()
+            let w = "imap-check: warning: passing the password as an argument is deprecated and visible in the process list; use '-' to read it from stdin\n"
+            put_str(&mut warn, &w)
+            let _e = write_all(2, &warn)
+        }
+        var i = 0
+        while i < len(pwd) {
+            push(passbytes, pwd[i])
+            i = i + 1
+        }
+    }
+    if !is_utf8(passbytes) {
+        return 11
+    }
+    let user = to_str(usr)
+    let pass = to_str(passbytes)
+    return run(port, &ca, &host, &mailbox, uid, timeout, &user, &pass)
+}

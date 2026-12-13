@@ -1,0 +1,5 @@
+use format::fmt
+
+pub fn hello() -> i32 {
+    return 40 + fmt()
+}

@@ -1,0 +1,45 @@
+// Owning file handles (ADR 0028): `fs::File` is a move-only handle that owns one
+// descriptor and closes it exactly once on scope exit. `open_file`/`create_file`
+// return `Result<File, FsError>`; the normal I/O path borrows the handle with
+// `read_file(&f, ...)` / `write_file(&f, ...)` — no raw descriptor is exposed.
+//
+// This example opens `/dev/null` read-only (stable, no file creation, so it is
+// idempotent and part of the sanitizer sweep under both placements), reads it
+// (end-of-file -> 0), and lets the handle drop — which closes the descriptor.
+// It also takes the typed-error path on a missing file. No `--link`.
+
+use fs::open_file
+use fs::read_file
+use fs::FsError
+use std::Result
+
+fn main() -> i32 {
+    let p = "/dev/null"
+    let r = open_file(&p)
+    match r {
+        Ok(f) => {
+            let z = "    "
+            var buf = to_bytes(z)
+            let n = read_file(&f, &mut buf) // /dev/null -> 0 (EOF)
+            if n < 0 {
+                return 1
+            }
+            // `f` drops at the end of this arm, closing the descriptor once.
+        }
+        Err(e) => {
+            return 1
+        }
+    }
+
+    // A missing path yields a typed error and no open handle to clean up.
+    let missing = "/nonexistent/cave/path"
+    let r2 = open_file(&missing)
+    match r2 {
+        Ok(f) => {
+            return 1 // not expected (f would drop/close here)
+        }
+        Err(e) => {
+            return 0
+        }
+    }
+}

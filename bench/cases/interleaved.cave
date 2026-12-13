@@ -1,0 +1,12 @@
+// Two long-lived sequences growing interleaved. Adaptive -> heap: data-stack
+// abandonment makes forced placement ~5x slower, ~2.3x RSS.
+fn main() -> i32 {
+    var a: [i32] = seq_new()
+    var b: [i32] = seq_new()
+    var n = 0
+    while n < 3000000 { push(a, n)
+        push(b, n)
+        n = n + 1 }
+    print(a[2999999] + b[2999999])
+    return 0
+}

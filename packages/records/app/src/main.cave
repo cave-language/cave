@@ -1,0 +1,3540 @@
+// `records` — a minimal, EXPERIMENTAL SQLite-backed web application (A3). It is
+// a small but genuine consumer that composes accepted pieces without adding new
+// platform capability:
+//   * std `sqlite` (ADR 0048) — open/exec/prepare/bind/step and the owned
+//     `column_text` reader — for persistent storage with parameterized SQL;
+//   * Granite's typed layer — exact routes, `read_typed_request` (bounded
+//     fixed-length bodies), `new_response`/`add_header`/`send_response`;
+//   * Granite `listen`, which binds 127.0.0.1 only (std `net`);
+//   * Quartz text escaping and confined templates — stored text is escaped for
+//     HTML text nodes.
+//
+//   records serve <db> <portfile> [port] [timeout_ms]
+//       Open (creating if absent) the SQLite database <db>, listen on 127.0.0.1
+//       (port 0 = OS-assigned, the default) and publish the bound port in
+//       <portfile> (created exclusively; it must not already exist) as decimal
+//       digits followed by "\n" — the port is published only once that newline
+//       is present. Serve until killed. One process, one connection at a time.
+//       The database must use SQLite's UTF-8 text encoding (the default for a
+//       new file); a UTF-16 database is refused at startup, as is an existing
+//       `records` table whose definition is not exactly this app's, and a
+//       database not backed by a named file (an empty <db>, `:memory:`), which
+//       would lose every acknowledged record when the process exits.
+//       A POST answers 303 only when its INSERT or UPDATE changed exactly one row and
+//       that row, read back in the same transaction, holds the submitted values.
+//       SIGPIPE and SIGXFSZ are ignored (std `fs::ignore_write_signals`), so an
+//       exceeded file-size limit is a returned write error, not process death.
+//
+//   records adduser <db> <username>
+//       Add a user (ADR 0103). The password is the first line of standard
+//       input (1 to 1024 bytes; a trailing CR LF or LF is dropped); it is
+//       stored only as an Argon2id PHC string (`password::hash`). Usernames
+//       are 1 to 64 of a-z 0-9 _ . -. Exit 0, 2 for bad input, 1 for an
+//       existing username or a storage error.
+//
+//   records claim <db> <username>
+//       Give every unowned record to an existing user (ADR 0104). Records
+//       from a database made before ADR 0104 are migrated at startup with no
+//       owner, and nobody sees them until claimed. Exit 0 (also when nothing
+//       was unowned), 2 for bad usage, 1 for an unknown user or a storage
+//       error.
+//
+//   records backup <db> <dest>
+//       Write a consistent copy of an existing Records database to the new
+//       file <dest> with SQLite `VACUUM INTO`, safe while the server runs
+//       (ADR 0105). <dest> must not exist; the copy is checked. Run with
+//       umask 077: it holds password hashes. Exit 0, 2 for bad usage, 1 on
+//       any failure.
+//
+// Every /records route below needs a signed-in user and sees only that
+// user's records (ADR 0104). Without one, an HTML GET is 303 -> /login, a
+// JSON GET is a JSON 401, and a POST is 401; nothing is read or created.
+// Another user's record answers exactly as a missing one (404).
+//
+// Routes:
+//   GET  /records        200 HTML list of the user's records (newest first, at most 200)
+//   GET  /records.json   200 JSON array of the user's ids and titles (newest first, at most 200)
+//   GET  /records.json?title=<value> or ?note=<value>  exact filters; 400/422 if invalid
+//   GET  /records.json?before=<id>  older records; 400 if cursor is invalid
+//   GET  /records/<id>.json  200 JSON detail; 404 if absent or invalid
+//   GET  /records?before=<id>  older records; 400 if cursor is invalid
+//   GET  /records?title=<value> or ?note=<value>  exact filters; 400/422 if invalid
+//   Filters and the HTML cursor may be combined in any order.
+//   POST /records        application/x-www-form-urlencoded `title=..&note=..`:
+//                        303 See Other -> /records/<id> on success;
+//                        400 malformed form encoding, 422 invalid field values
+//   GET  /records/<id>   200 HTML for one record; 404 if absent or not a
+//                        canonical positive decimal id in SQLite's rowid range
+//                        (1..=9223372036854775807)
+//   POST /records/<id>  update using the same form rules; 303, 400, 422 or 404
+//   GET  /records/<id>/edit  200 edit form; 404 if absent or invalid
+//   GET  /records/<id>/delete  200 confirmation; 404 if absent or invalid
+//   POST /records/<id>/delete  303 to /records; 404 if absent or invalid
+//   GET  /login          200 sign-in form, or who is signed in and a sign-out form
+//   POST /login          `username=..&password=..&csrf=..`: 303 -> /records with a
+//                        new session cookie; 401 bad credentials (the same for an
+//                        unknown user); 429 + Retry-After while backing off;
+//                        400/403/413/415/422 as for record forms
+//   POST /logout         `csrf=..`: 303 -> /login, session deleted, cookie cleared
+//   other /login (405, Allow: GET, POST) and /logout (405, Allow: POST) verbs
+//   other /records and /records/<id> verbs 405 (Allow: GET, POST); other
+//   /records/<id>/edit and /records/<id>.json verbs 405 (Allow: GET);
+//   other /records/<id>/delete verbs 405 (Allow: GET, POST); anything else 404
+//   storage failure      500; a failed HTTP read gets Granite's code (400/408/
+//                        413/431) or no response when the peer went away.
+//
+// Sessions and CSRF (ADR 0101; design ADR 0098): a GET of a page with a form
+// creates a server-side session when the request has none, setting a
+// `__Host-sid` cookie; since ADR 0104 the only such page open to anonymous
+// visitors is /login. Only
+// `sha256(id)` is stored, with the session's CSRF token, in a `sessions`
+// table. Every state-changing POST (create, update, delete) needs a live
+// session, an `Origin` that is absent or this server's own, and a `csrf` form
+// field equal to the session's token; otherwise it is 403 and nothing
+// changes. Sessions expire after 30 minutes idle or 12 hours in all. At most
+// 10,000 live sessions are kept: at the cap the least recently seen anonymous
+// session is evicted, and only when all are signed in is it 503 (ADR 0103).
+//
+// Users (ADR 0103): sign-in verifies an Argon2id hash, and on success the
+// session is replaced by a new one bound to the user (rotation); a user keeps
+// at most 10 sessions. Failed sign-ins are counted per username, known or
+// not; after 5, each attempt waits 1, 2, 4, ... up to 900 seconds (429). Per
+// username only, so an attacker can keep a known user locked out until the
+// backoff is keyed by client as well as username (ADR 0103 amendment). Security events go to a bounded `audit` table with no
+// secrets.
+//
+// Ownership (ADR 0104): each record has an `owner_id`, the user who created
+// it, and every query binds the signed-in user's id; ownership is checked in
+// SQL, never by filtering afterwards. A user is the whole tenant: there are
+// no shared accounts or roles.
+//
+// No TLS, no roles, no sharing: this is a loopback-only example, NOT
+// production software.
+//
+// Exit status: 0 normal, 1 startup failure (signal setup, database
+// open/backing file/encoding/schema, listen, or port-file publication; each
+// but signal setup names its cause on stderr, ADR 0105), 2 usage.
+
+use args::count
+use args::get
+use std::Result
+use std::bytes_starts_with_str
+use fs::create_file
+use fs::write_file
+use fs::into_fd
+use fs::close_fd
+use fs::truncate_fd
+use fs::ignore_write_signals
+use fs::write_all
+use sqlite::Db
+use sqlite::Stmt
+use sqlite::open
+use sqlite::close
+use sqlite::exec
+use sqlite::prepare
+use sqlite::bind_int
+use sqlite::bind_text
+use sqlite::step
+use sqlite::column_int
+use sqlite::column_text
+use sqlite::finalize
+use sqlite::changes
+use sqlite::row
+use sqlite::done
+use granite::listen
+use granite::port_of
+use granite::accept_conn
+use granite::close_conn
+use granite::close_conn_graceful
+use granite::append_str
+use granite::append_decimal
+use granite::Conn
+use granite::conn_plain
+use granite::Route
+use granite::Request
+use granite::ReadResult
+use granite::RouteMatch
+use granite::Response
+use granite::add_route
+use granite::DynamicRoute
+use granite::add_dynamic_route
+use granite::ok
+use granite::read_dynamic_request
+use granite::request_captures
+use granite::capture_value
+use granite::request_route
+use granite::request_method
+use granite::request_target
+use granite::request_body
+use granite::request_media_type_is
+use granite::response_keep
+use granite::set_close
+use granite::failure_code
+use granite::new_response
+use granite::add_header
+use granite::send_response
+use granite::send_failure_response
+use granite::parse_form
+use granite::FormResult
+use granite::form_allowed_names
+use granite::form_optional
+use granite::form_text_length_valid
+use granite::SessionCookie
+use granite::append_bytes
+use granite::request_session_cookie
+use granite::set_session_cookie
+use granite::is_session_token
+use granite::origin_allowed
+use granite::clear_session_cookie
+use fs::read
+use fs::create_new
+use fs::open_regular_file
+use quartz::append_html_text
+use quartz::page_open
+use quartz::page_close
+use quartz::append_html_text_element
+use quartz::render_template
+use quartz::append_json_string
+use quartz::append_json_i64
+
+// --- limits -----------------------------------------------------------------
+
+// Largest accepted request body (the whole urlencoded form), in bytes.
+fn max_form() -> i32 {
+    return 4096
+}
+
+// Title: 1..=100 bytes of UTF-8 after decoding, no control characters.
+fn max_title() -> i32 {
+    return 100
+}
+
+// Note: 0..=1000 bytes of UTF-8 after decoding; TAB/LF/CR allowed.
+fn max_note() -> i32 {
+    return 1000
+}
+
+// Requests served on one keep-alive connection before it is closed.
+fn max_reqs() -> i32 {
+    return 100
+}
+
+// Rows rendered by GET /records.
+fn list_limit() -> i64 {
+    return 200
+}
+
+// Route ids (Cave has no function values).
+fn r_list() -> i32 {
+    return 1
+}
+
+fn r_json_list() -> i32 {
+    return 3
+}
+
+fn r_create() -> i32 {
+    return 2
+}
+
+fn r_show() -> i32 { return 4 }
+fn r_update() -> i32 { return 5 }
+fn r_edit() -> i32 { return 6 }
+fn r_delete_page() -> i32 { return 7 }
+fn r_delete() -> i32 { return 8 }
+fn r_login_page() -> i32 { return 9 }
+fn r_login() -> i32 { return 10 }
+fn r_logout() -> i32 { return 11 }
+
+// --- small byte helpers -------------------------------------------------------
+
+fn bytes_eq_str(b: &bytes, s: &str) -> bool {
+    if len(b) != len(s) {
+        return false
+    }
+    var i = 0
+    while i < len(b) {
+        if b[i] != s[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Parse a decimal of 1..=9 digits; `dflt` on anything else.
+fn parse_small(b: &bytes, dflt: i32) -> i32 {
+    let n = len(b)
+    if n == 0 || n > 9 {
+        return dflt
+    }
+    var v = 0
+    var i = 0
+    while i < n {
+        let ch = b[i]
+        if ch < 48 || ch > 57 {
+            return dflt
+        }
+        v = v * 10 + ((ch - 48) as i32)
+        i = i + 1
+    }
+    return v
+}
+
+// Publish `port` in a new file at `path` as "<digits>\n". True only when every
+// byte was written and the descriptor closed cleanly. On a write failure the
+// file is truncated to empty (best effort; std has no unlink) — and since the
+// trailing newline is the last byte written, a partial write never looks like
+// a published port.
+fn write_port_file(path: &str, port: i32) -> bool {
+    var b: bytes = seq_new()
+    append_decimal(&mut b, port as i64)
+    push(b, 10)
+    match create_file(path) {
+        Ok(f) => {
+            var off = 0
+            var ok = true
+            while ok && off < len(b) {
+                var rest: bytes = seq_new()
+                var i = off
+                while i < len(b) {
+                    push(rest, b[i])
+                    i = i + 1
+                }
+                let w = write_file(&f, &rest)
+                if w <= 0 {
+                    ok = false
+                } else {
+                    off = off + (w as i32)
+                }
+            }
+            let fd = into_fd(f)
+            if !ok {
+                let _t = truncate_fd(fd, 0)
+            }
+            if close_fd(fd) != 0 {
+                ok = false
+            }
+            return ok
+        }
+        Err(e) => {
+            return false
+        }
+    }
+}
+
+// --- form decoding (application/x-www-form-urlencoded) -------------------------
+//
+// Strict and minimal: the body is `name=value` pairs joined by `&`; `+` decodes
+// to a space and `%XX` (two hex digits) to that byte. An empty pair, a pair with
+// no `=`, a bad `%` escape, an unknown or repeated field name is malformed (400).
+// Decoded values must be valid UTF-8 and satisfy the field rules (else 422).
+
+// Whether `b` contains a control byte. TAB, LF and CR are allowed iff
+// `allow_space_ctl`.
+fn has_control(b: &bytes, allow_space_ctl: bool) -> bool {
+    var i = 0
+    while i < len(b) {
+        let c = b[i]
+        if c == 127 {
+            return true
+        }
+        if c < 32 {
+            if !(allow_space_ctl && (c == 9 || c == 10 || c == 13)) {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Preserve byte-length error precedence for invalid UTF-8 without passing invalid
+// text to to_str. The ASCII stand-in has exactly the same byte length.
+fn field_length_valid(value: &bytes, min_bytes: i32, max_bytes: i32) -> bool {
+    var copy: bytes = seq_new()
+    let valid_utf8 = is_utf8(*value)
+    var i = 0
+    while i < len(value) {
+        if valid_utf8 {
+            push(copy, value[i])
+        } else {
+            push(copy, 97)
+        }
+        i = i + 1
+    }
+    let text = to_str(copy)
+    return form_text_length_valid(&text, min_bytes, max_bytes)
+}
+
+// Decode and validate a form body into `title`/`note`. Returns 0 if valid, or
+// the HTTP status to answer (400 malformed, 422 invalid) with a short reason in
+// `why`.
+// `allow_csrf` admits one `csrf` field (form submissions; never query
+// filters), copied to `csrf`.
+fn decode_form(body: &bytes, title: &mut bytes, note: &mut bytes, why: &mut bytes, allow_csrf: bool, csrf: &mut bytes) -> i32 {
+    let n = len(body)
+    var have_title = false
+    var have_note = false
+    var have_csrf = false
+    let tn = "title"
+    let nn = "note"
+    let cn = "csrf"
+    var allowed: [bytes] = seq_new()
+    let allowed_title = "title"
+    let allowed_note = "note"
+    push(allowed, to_bytes(allowed_title))
+    push(allowed, to_bytes(allowed_note))
+    if allow_csrf {
+        let allowed_csrf = "csrf"
+        push(allowed, to_bytes(allowed_csrf))
+    }
+    var i = 0
+    var more = n > 0
+    while more {
+        var end = i
+        while end < n && body[end] != 38 {
+            end = end + 1
+        }
+        var eq = i
+        while eq < end && body[eq] != 61 {
+            eq = eq + 1
+        }
+        if end == i || eq == end {
+            let m = "malformed form: every field must be name=value"
+            append_str(&mut *why, &m)
+            return 400
+        }
+        // Granite requires printable raw bytes. Escape the other raw bytes so
+        // its decoder retains the original records syntax and decoded bytes.
+        let hex = "0123456789ABCDEF"
+        let digits = to_bytes(hex)
+        var pair: bytes = seq_new()
+        var j = i
+        while j < end {
+            let c = body[j]
+            if c < 33 || c > 126 {
+                push(pair, 37)
+                push(pair, digits[(c / 16) as i32])
+                push(pair, digits[(c % 16) as i32])
+            } else {
+                push(pair, c)
+            }
+            j = j + 1
+        }
+        match parse_form(&pair, 1, max_form()) {
+            Rejected(e) => {
+                let m = "malformed form: bad percent-escape"
+                append_str(&mut *why, &m)
+                return 400
+            }
+            Parsed(f) => {
+                match form_allowed_names(&f, &allowed) {
+                    Ok(valid) => {
+                        if !valid {
+                            let m = "malformed form: unknown field"
+                            append_str(&mut *why, &m)
+                            return 400
+                        }
+                    }
+                    Err(e) => { return 400 }
+                }
+                match form_optional(&f, &tn) {
+                    Ok(v) => {
+                        match v {
+                            Some(value) => {
+                                if have_title {
+                                    let m = "malformed form: repeated field title"
+                                    append_str(&mut *why, &m)
+                                    return 400
+                                }
+                                have_title = true
+                                var k = 0
+                                while k < len(value) {
+                                    push(title, value[k])
+                                    k = k + 1
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    Err(e) => { return 400 }
+                }
+                match form_optional(&f, &cn) {
+                    Ok(v) => {
+                        match v {
+                            Some(value) => {
+                                if have_csrf {
+                                    let m = "malformed form: repeated field csrf"
+                                    append_str(&mut *why, &m)
+                                    return 400
+                                }
+                                have_csrf = true
+                                var k = 0
+                                while k < len(value) {
+                                    push(csrf, value[k])
+                                    k = k + 1
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    Err(e) => { return 400 }
+                }
+                match form_optional(&f, &nn) {
+                    Ok(v) => {
+                        match v {
+                            Some(value) => {
+                                if have_note {
+                                    let m = "malformed form: repeated field note"
+                                    append_str(&mut *why, &m)
+                                    return 400
+                                }
+                                have_note = true
+                                var k = 0
+                                while k < len(value) {
+                                    push(note, value[k])
+                                    k = k + 1
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    Err(e) => { return 400 }
+                }
+            }
+        }
+        if end >= n {
+            more = false
+        }
+        i = end + 1
+    }
+    if !have_title || len(title) == 0 {
+        let m = "title is required"
+        append_str(&mut *why, &m)
+        return 422
+    }
+    if !field_length_valid(&*title, 0, max_title()) {
+        let m = "title must be at most 100 bytes"
+        append_str(&mut *why, &m)
+        return 422
+    }
+    if !field_length_valid(&*note, 0, max_note()) {
+        let m = "note must be at most 1000 bytes"
+        append_str(&mut *why, &m)
+        return 422
+    }
+    if !is_utf8(*title) || !is_utf8(*note) {
+        let m = "fields must be valid UTF-8"
+        append_str(&mut *why, &m)
+        return 422
+    }
+    if has_control(&*title, false) || has_control(&*note, true) {
+        let m = "fields must not contain control characters"
+        append_str(&mut *why, &m)
+        return 422
+    }
+    return 0
+}
+
+// --- storage ------------------------------------------------------------------
+
+// Whether the database's text encoding is UTF-8. The schema's CHECK limits
+// measure `CAST(.. AS BLOB)` bytes in the database encoding, which equal the
+// validator's UTF-8 byte counts only for a UTF-8 database, so any other
+// encoding (or a failure to read it) is refused at startup.
+fn db_is_utf8(db: &Db) -> bool {
+    let q = "PRAGMA encoding"
+    let want = "UTF-8"
+    var ok = false
+    match prepare(db, &q) {
+        Ok(st) => {
+            if step(&st) == row() {
+                match column_text(&st, 0) {
+                    Ok(o) => {
+                        match o {
+                            Some(s) => {
+                                let sb = to_bytes(s)
+                                ok = bytes_eq_str(&sb, &want)
+                            }
+                            None => {}
+                        }
+                    }
+                    Err(e) => {}
+                }
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    return ok
+}
+
+// Whether the connection's `main` database is backed by a named file. SQLite
+// opens an in-memory database for `:memory:` (or a `mode=memory` URI) and a
+// private temporary on-disk database for an empty filename; both report an
+// empty `file` in `PRAGMA database_list` and both vanish when the connection
+// closes, so records acknowledged with 303 would be lost on restart. Such a
+// database (or a failure to read the pragma) is refused at startup. The check
+// asks SQLite which file it actually opened rather than pattern-matching the
+// path argument.
+fn db_is_file_backed(db: &Db) -> bool {
+    let q = "PRAGMA database_list"
+    let main_n = "main"
+    var ok = false
+    match prepare(db, &q) {
+        Ok(st) => {
+            var going = true
+            while going {
+                if step(&st) != row() {
+                    going = false
+                } else {
+                    // Columns: seq, name, file.
+                    match column_text(&st, 1) {
+                        Ok(o) => {
+                            match o {
+                                Some(nm) => {
+                                    let nb = to_bytes(nm)
+                                    if bytes_eq_str(&nb, &main_n) {
+                                        going = false
+                                        match column_text(&st, 2) {
+                                            Ok(fo) => {
+                                                match fo {
+                                                    Some(f) => {
+                                                        ok = len(f) > 0
+                                                    }
+                                                    None => {}
+                                                }
+                                            }
+                                            Err(e) => {}
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        Err(e) => {
+                            going = false
+                        }
+                    }
+                }
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    return ok
+}
+
+// The `records` table definition after `CREATE TABLE`. `id INTEGER PRIMARY KEY`
+// makes `id` an alias of SQLite's rowid, which is what lets an inserted row be
+// found at `/records/<last_insert_rowid()>`.
+fn table_def() -> str {
+    let s = "records (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL CHECK(length(CAST(title AS BLOB)) BETWEEN 1 AND 100), note TEXT NOT NULL CHECK(length(CAST(note AS BLOB)) <= 1000), owner_id INTEGER NOT NULL)"
+    let b = to_bytes(s)
+    return to_str(b)
+}
+
+// The definition before ADR 0104, without `owner_id`. Such a table is
+// migrated at startup: its rows are kept with owner 0 (no user), so nobody
+// sees them until `records claim` assigns them.
+fn table_def_0103() -> str {
+    let s = "records (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL CHECK(length(CAST(title AS BLOB)) BETWEEN 1 AND 100), note TEXT NOT NULL CHECK(length(CAST(note AS BLOB)) <= 1000))"
+    let b = to_bytes(s)
+    return to_str(b)
+}
+
+// Move an unowned (pre-ADR 0104) `records` table into the owned definition
+// in one transaction, keeping ids and the AUTOINCREMENT high-water mark so no
+// id is reused. 0, or 1 on failure (nothing changed).
+fn migrate_records(db: &Db) -> i32 {
+    let begin = "BEGIN IMMEDIATE"
+    if exec(db, &begin) != 0 {
+        return 1
+    }
+    let rename = "ALTER TABLE records RENAME TO records_pre_0104"
+    var ok = exec(db, &rename) == 0
+    if ok {
+        let def = table_def()
+        var ddl: bytes = seq_new()
+        let c1 = "CREATE TABLE "
+        append_str(&mut ddl, &c1)
+        append_str(&mut ddl, &def)
+        let ddl_s = to_str(ddl)
+        ok = exec(db, &ddl_s) == 0
+    }
+    if ok {
+        let copy = "INSERT INTO records (id, title, note, owner_id) SELECT id, title, note, 0 FROM records_pre_0104"
+        ok = exec(db, &copy) == 0
+    }
+    // The rename moved the old high-water mark to `records_pre_0104`; it is
+    // at least every copied id, so it replaces whatever the copy recorded.
+    if ok {
+        let seq_drop = "DELETE FROM sqlite_sequence WHERE name = 'records'"
+        ok = exec(db, &seq_drop) == 0
+    }
+    if ok {
+        let seq_move = "UPDATE sqlite_sequence SET name = 'records' WHERE name = 'records_pre_0104'"
+        ok = exec(db, &seq_move) == 0
+    }
+    if ok {
+        let drop = "DROP TABLE records_pre_0104"
+        ok = exec(db, &drop) == 0
+    }
+    if !ok {
+        let rb = "ROLLBACK"
+        let _r = exec(db, &rb)
+        return 1
+    }
+    let commit = "COMMIT"
+    if exec(db, &commit) != 0 {
+        let rb = "ROLLBACK"
+        let _r = exec(db, &rb)
+        return 1
+    }
+    return 0
+}
+
+// Create the table if absent, then require that the stored definition is
+// exactly this app's. `CREATE TABLE IF NOT EXISTS` silently keeps a
+// pre-existing table of any shape (e.g. `id INT PRIMARY KEY`, which does NOT
+// alias the rowid, so an insert would store `id = NULL` and the returned URL
+// would never resolve), so any other definition is refused. SQLite records the
+// statement text in `sqlite_master.sql` as `CREATE TABLE ` followed by the
+// original text from the table name on (the `IF NOT EXISTS` clause dropped).
+// 0 on success, nonzero on a storage error or an incompatible table.
+fn ensure_schema(db: &Db) -> i32 {
+    let records = "records"
+    let old_def = table_def_0103()
+    if table_sql_is(db, &records, &old_def) {
+        if migrate_records(db) != 0 {
+            return 1
+        }
+    }
+    let def = table_def()
+    let rc = ensure_table(db, &records, &def)
+    if rc != 0 {
+        return rc
+    }
+    let sessions = "sessions"
+    // ADR 0103: an ADR 0101 sessions table (anonymous sessions only, no
+    // `user_id`) is dropped and recreated; its sessions end.
+    let old = sessions_def_0101()
+    if table_sql_is(db, &sessions, &old) {
+        let drop = "DROP TABLE sessions"
+        if exec(db, &drop) != 0 {
+            return 1
+        }
+    }
+    let sdef = sessions_def()
+    let rc2 = ensure_table(db, &sessions, &sdef)
+    if rc2 != 0 {
+        return rc2
+    }
+    let users = "users"
+    let udef = users_def()
+    let rc3 = ensure_table(db, &users, &udef)
+    if rc3 != 0 {
+        return rc3
+    }
+    let failures = "login_failures"
+    let fdef = login_failures_def()
+    let rc4 = ensure_table(db, &failures, &fdef)
+    if rc4 != 0 {
+        return rc4
+    }
+    let audit_t = "audit"
+    let adef = audit_def()
+    return ensure_table(db, &audit_t, &adef)
+}
+
+// Whether table `name` exists with exactly the definition `def`.
+fn table_sql_is(db: &Db, name: &str, def: &str) -> bool {
+    var want: bytes = seq_new()
+    let c2 = "CREATE TABLE "
+    append_str(&mut want, &c2)
+    append_str(&mut want, def)
+    let ws = to_str(want)
+    let q = "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?"
+    var same = false
+    match prepare(db, &q) {
+        Ok(st) => {
+            if bind_text(&st, 1, name) == 0 && step(&st) == row() {
+                match column_text(&st, 0) {
+                    Ok(o) => {
+                        match o {
+                            Some(t) => {
+                                let tb = to_bytes(t)
+                                same = bytes_eq_str(&tb, &ws)
+                            }
+                            None => {}
+                        }
+                    }
+                    Err(e) => {}
+                }
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    return same
+}
+
+fn ensure_table(db: &Db, name: &str, def: &str) -> i32 {
+    var ddl: bytes = seq_new()
+    let c1 = "CREATE TABLE IF NOT EXISTS "
+    append_str(&mut ddl, &c1)
+    append_str(&mut ddl, def)
+    let ddl_s = to_str(ddl)
+    let rc = exec(db, &ddl_s)
+    if rc != 0 {
+        return rc
+    }
+    var want: bytes = seq_new()
+    let c2 = "CREATE TABLE "
+    append_str(&mut want, &c2)
+    append_str(&mut want, def)
+    let ws = to_str(want)
+    let q = "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?"
+    var ok = false
+    match prepare(db, &q) {
+        Ok(st) => {
+            if bind_text(&st, 1, name) == 0 && step(&st) == row() {
+                match column_text(&st, 0) {
+                    Ok(o) => {
+                        match o {
+                            Some(s) => {
+                                let sb = to_bytes(s)
+                                ok = bytes_eq_str(&sb, &ws)
+                            }
+                            None => {}
+                        }
+                    }
+                    Err(e) => {}
+                }
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    if !ok {
+        return 1
+    }
+    return 0
+}
+
+// --- sessions (ADR 0101, 0103) ------------------------------------------------
+
+fn sessions_def() -> str {
+    let s = "sessions (id_hash TEXT PRIMARY KEY NOT NULL CHECK(length(id_hash) = 64), csrf TEXT NOT NULL CHECK(length(csrf) = 64), created INTEGER NOT NULL, seen INTEGER NOT NULL, user_id INTEGER)"
+    let b = to_bytes(s)
+    return to_str(b)
+}
+
+// The ADR 0101 definition, without `user_id`. A table with exactly this
+// definition holds only anonymous sessions and is replaced at startup.
+fn sessions_def_0101() -> str {
+    let s = "sessions (id_hash TEXT PRIMARY KEY NOT NULL CHECK(length(id_hash) = 64), csrf TEXT NOT NULL CHECK(length(csrf) = 64), created INTEGER NOT NULL, seen INTEGER NOT NULL)"
+    let b = to_bytes(s)
+    return to_str(b)
+}
+
+fn users_def() -> str {
+    let s = "users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE CHECK(length(username) BETWEEN 1 AND 64), pw_hash TEXT NOT NULL, created INTEGER NOT NULL)"
+    let b = to_bytes(s)
+    return to_str(b)
+}
+
+fn login_failures_def() -> str {
+    let s = "login_failures (username TEXT PRIMARY KEY NOT NULL, failures INTEGER NOT NULL, last INTEGER NOT NULL)"
+    let b = to_bytes(s)
+    return to_str(b)
+}
+
+fn audit_def() -> str {
+    let s = "audit (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, event TEXT NOT NULL, user_id INTEGER, username TEXT)"
+    let b = to_bytes(s)
+    return to_str(b)
+}
+
+// Live sessions kept at most. At the cap the least recently seen anonymous
+// sessions are evicted; only when every live session is signed in is
+// creation refused with 503.
+fn max_sessions() -> i64 {
+    return 10000
+}
+
+// Live sessions per user; signing in again evicts that user's oldest.
+fn max_user_sessions() -> i64 {
+    return 10
+}
+
+// The session state of one request. `have` means a live session; `id` is the
+// presented cookie id when `have`; `csrf` is its token; `user_id` its signed-in
+// user (0 for anonymous). `new_id` is non-empty only when this request created
+// a session, so the response must set the cookie; `port` names this server's
+// own origins.
+struct Sess {
+    have: bool,
+    id: bytes,
+    csrf: bytes,
+    user_id: i64,
+    new_id: bytes,
+    port: i32,
+    // Set by a handler once a page that should carry the new cookie has
+    // succeeded. A session created for a request that then failed (404, 500)
+    // is deleted and no cookie is sent.
+    page_ok: bool,
+    // Set when the response must clear the cookie (logout).
+    clear: bool,
+}
+
+// The stored form of a session id: lowercase hex SHA-256. The id itself is
+// never stored, so a copy of the database yields no usable cookie.
+fn id_digest(id: &bytes) -> Result<str, i32> {
+    match digest::sha256(id) {
+        Ok(d) => {
+            return Result::Ok(digest::to_hex(&d))
+        }
+        Err(e) => {
+            return Result::Err(0 - 1)
+        }
+    }
+}
+
+// Run one statement binding `h` as parameter 1; true when it completes.
+fn exec_with_hash(db: &Db, sql: &str, h: &str) -> bool {
+    var ok = false
+    match prepare(db, sql) {
+        Ok(st) => {
+            if bind_text(&st, 1, h) == 0 && step(&st) == done() {
+                ok = true
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    return ok
+}
+
+// Run one statement binding integers `a` (and `b` when `n == 2`); true when it
+// completes.
+fn exec_with_ints(db: &Db, sql: &str, a: i64, b: i64, n: i32) -> bool {
+    var ok = false
+    match prepare(db, sql) {
+        Ok(st) => {
+            var bound = bind_int(&st, 1, a) == 0
+            if n == 2 {
+                bound = bound && bind_int(&st, 2, b) == 0
+            }
+            if bound && step(&st) == done() {
+                ok = true
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    return ok
+}
+
+// One integer from a query binding integer `a` as parameter 1 (when `bind`),
+// or -1 on any failure.
+fn query_int(db: &Db, sql: &str, a: i64, bind: bool) -> i64 {
+    var v: i64 = 0 - 1
+    match prepare(db, sql) {
+        Ok(st) => {
+            var bound = true
+            if bind {
+                bound = bind_int(&st, 1, a) == 0
+            }
+            if bound && step(&st) == row() {
+                v = column_int(&st, 0)
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    return v
+}
+
+// Look up the live session whose id is `id`: the SELECT itself excludes rows
+// 30 minutes idle or 12 hours old, so an expired session is never accepted.
+// On a hit the CSRF token is copied to `csrf_out`, the user id (0 for
+// anonymous) to `user_out`, and the last-seen time is refreshed. Deleting this
+// id's expired row and the refresh are best effort: a failed write (e.g. a
+// full disk) only shortens the session's life, it does not fail a read.
+// 1 found, 0 none, -1 on a storage error.
+fn session_lookup(db: &Db, id: &bytes, csrf_out: &mut bytes, user_out: &mut i64) -> i32 {
+    var h = ""
+    match id_digest(id) {
+        Ok(x) => { h = x }
+        Err(e) => { return 0 - 1 }
+    }
+    let expire = "DELETE FROM sessions WHERE id_hash = ? AND (seen < CAST(strftime('%s','now') AS INTEGER) - 1800 OR created < CAST(strftime('%s','now') AS INTEGER) - 43200)"
+    let _expired = exec_with_hash(db, &expire, &h)
+    let q = "SELECT csrf, coalesce(user_id, 0) FROM sessions WHERE id_hash = ? AND seen >= CAST(strftime('%s','now') AS INTEGER) - 1800 AND created >= CAST(strftime('%s','now') AS INTEGER) - 43200"
+    var found = 0 - 1
+    match prepare(db, &q) {
+        Ok(st) => {
+            if bind_text(&st, 1, &h) == 0 {
+                let sr = step(&st)
+                if sr == row() {
+                    match column_text(&st, 0) {
+                        Ok(o) => {
+                            match o {
+                                Some(t) => {
+                                    let tb = to_bytes(t)
+                                    if is_session_token(&tb) {
+                                        append_bytes(&mut *csrf_out, &tb)
+                                        *user_out = column_int(&st, 1)
+                                        found = 1
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        Err(e) => {}
+                    }
+                } else if sr == done() {
+                    found = 0
+                }
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    if found == 1 {
+        let touch = "UPDATE sessions SET seen = CAST(strftime('%s','now') AS INTEGER) WHERE id_hash = ?"
+        let _touched = exec_with_hash(db, &touch, &h)
+    }
+    return found
+}
+
+// Create a session for `user_id` (0 for anonymous):
+// - sweep every expired row;
+// - at `max_sessions()` live rows, evict the least recently seen anonymous
+//   sessions, and refuse (503) only if that leaves no room;
+// - for a user, evict their oldest sessions beyond `max_user_sessions() - 1`;
+// - store sha256(new id) with a fresh CSRF token.
+// The new id goes to `id_out`, the token to `csrf_out`. 0 on success, 503
+// when full, -1 on a storage or randomness failure.
+fn session_create(db: &Db, user_id: i64, id_out: &mut bytes, csrf_out: &mut bytes) -> i32 {
+    let sweep = "DELETE FROM sessions WHERE seen < CAST(strftime('%s','now') AS INTEGER) - 1800 OR created < CAST(strftime('%s','now') AS INTEGER) - 43200"
+    if exec(db, &sweep) != 0 {
+        return 0 - 1
+    }
+    let cq = "SELECT count(*) FROM sessions"
+    var live = query_int(db, &cq, 0, false)
+    if live < 0 {
+        return 0 - 1
+    }
+    if live >= max_sessions() {
+        let evict = "DELETE FROM sessions WHERE id_hash IN (SELECT id_hash FROM sessions WHERE user_id IS NULL ORDER BY seen, created LIMIT ?)"
+        if !exec_with_ints(db, &evict, live - max_sessions() + 1, 0, 1) {
+            return 0 - 1
+        }
+        live = query_int(db, &cq, 0, false)
+        if live < 0 {
+            return 0 - 1
+        }
+        if live >= max_sessions() {
+            return 503
+        }
+    }
+    if user_id > 0 {
+        let uq = "SELECT count(*) FROM sessions WHERE user_id = ?"
+        let mine = query_int(db, &uq, user_id, true)
+        if mine < 0 {
+            return 0 - 1
+        }
+        if mine >= max_user_sessions() {
+            let ue = "DELETE FROM sessions WHERE id_hash IN (SELECT id_hash FROM sessions WHERE user_id = ? ORDER BY seen, created LIMIT ?)"
+            if !exec_with_ints(db, &ue, user_id, mine - max_user_sessions() + 1, 2) {
+                return 0 - 1
+            }
+        }
+    }
+    var id = ""
+    var token = ""
+    match crypto::token_hex(32) {
+        Ok(t) => { id = t }
+        Err(e) => { return 0 - 1 }
+    }
+    match crypto::token_hex(32) {
+        Ok(t) => { token = t }
+        Err(e) => { return 0 - 1 }
+    }
+    let idb = to_bytes(id)
+    var h = ""
+    match id_digest(&idb) {
+        Ok(x) => { h = x }
+        Err(e) => { return 0 - 1 }
+    }
+    let ins = "INSERT INTO sessions (id_hash, csrf, created, seen, user_id) VALUES (?, ?, CAST(strftime('%s','now') AS INTEGER), CAST(strftime('%s','now') AS INTEGER), NULLIF(?, 0))"
+    var ok = false
+    match prepare(db, &ins) {
+        Ok(st) => {
+            if bind_text(&st, 1, &h) == 0 && bind_text(&st, 2, &token) == 0 && bind_int(&st, 3, user_id) == 0 && step(&st) == done() && changes(db) == 1 {
+                ok = true
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    if !ok {
+        return 0 - 1
+    }
+    append_bytes(&mut *id_out, &idb)
+    let tb = to_bytes(token)
+    append_bytes(&mut *csrf_out, &tb)
+    return 0
+}
+
+// Make sure the request has a session (creating an anonymous one when it has
+// none). 0 on success, 503 when full, 500 on a failure.
+fn ensure_session(db: &Db, s: &mut Sess) -> i32 {
+    if s.have {
+        return 0
+    }
+    var id: bytes = seq_new()
+    var token: bytes = seq_new()
+    let rc = session_create(db, 0, &mut id, &mut token)
+    if rc == 503 {
+        return 503
+    }
+    if rc != 0 {
+        return 500
+    }
+    s.have = true
+    s.csrf = token
+    s.new_id = id
+    return 0
+}
+
+// Delete the session whose id is `id` (best effort).
+fn session_delete(db: &Db, id: &bytes) -> bool {
+    match id_digest(id) {
+        Ok(h) => {
+            let del = "DELETE FROM sessions WHERE id_hash = ?"
+            return exec_with_hash(db, &del, &h)
+        }
+        Err(e) => {
+            return false
+        }
+    }
+}
+
+// This server's own origins: `http://127.0.0.1:<port>` or
+// `http://localhost:<port>`.
+fn origin_is_own(req: &Request, port: i32) -> bool {
+    var a: bytes = seq_new()
+    let pa = "http://127.0.0.1:"
+    append_str(&mut a, &pa)
+    append_decimal(&mut a, port as i64)
+    var b: bytes = seq_new()
+    let pb = "http://localhost:"
+    append_str(&mut b, &pb)
+    append_decimal(&mut b, port as i64)
+    let sa = to_str(a)
+    let sb = to_str(b)
+    return origin_allowed(req, &sa) || origin_allowed(req, &sb)
+}
+
+// The CSRF gate for a state-changing request: a live session, an own or
+// absent Origin, and a submitted token equal to the session's under
+// `crypto::equal`. 0 to proceed, else 403.
+fn csrf_gate(req: &Request, s: &Sess, submitted: &bytes) -> i32 {
+    if !s.have || !is_session_token(&s.csrf) {
+        return 403
+    }
+    if !origin_is_own(req, s.port) {
+        return 403
+    }
+    let expected = &s.csrf
+    if !crypto::equal(submitted, expected) {
+        return 403
+    }
+    return 0
+}
+
+// --- users, login throttling and audit (ADR 0103) ----------------------------
+
+// Audit rows kept at most; older rows are deleted as new ones arrive.
+fn max_audit_rows() -> i64 {
+    return 100000
+}
+
+// Rows in `login_failures` kept at most; the oldest are evicted beyond it.
+fn max_failure_rows() -> i64 {
+    return 10000
+}
+
+// Failures allowed before backoff starts.
+fn free_failures() -> i64 {
+    return 5
+}
+
+// The wait, in seconds, after `failures` consecutive failures: none up to
+// `free_failures()`, then 1, 2, 4, ... seconds, at most 900.
+fn backoff_seconds(failures: i64) -> i64 {
+    if failures < free_failures() {
+        return 0
+    }
+    var w: i64 = 1
+    var k = free_failures()
+    while k < failures && w < 900 {
+        w = w * 2
+        k = k + 1
+    }
+    if w > 900 {
+        return 900
+    }
+    return w
+}
+
+// Append one audit event (best effort; never fails a request). `user_id` 0
+// and an empty `username` are stored as NULL. No secret is ever recorded.
+fn audit(db: &Db, event: &str, user_id: i64, username: &str) {
+    let ins = "INSERT INTO audit (at, event, user_id, username) VALUES (CAST(strftime('%s','now') AS INTEGER), ?, NULLIF(?, 0), NULLIF(?, ''))"
+    match prepare(db, &ins) {
+        Ok(st) => {
+            if bind_text(&st, 1, event) == 0 && bind_int(&st, 2, user_id) == 0 && bind_text(&st, 3, username) == 0 {
+                let _s = step(&st)
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    let trim = "DELETE FROM audit WHERE id <= (SELECT max(id) FROM audit) - ?"
+    let _t = exec_with_ints(db, &trim, max_audit_rows(), 0, 1)
+}
+
+// A username: 1 to 64 bytes of lowercase ASCII letters, digits, `_`, `.`
+// and `-`. The narrow alphabet needs no Unicode normalization and no escaping
+// in logs.
+fn username_valid(u: &bytes) -> bool {
+    let n = len(*u)
+    if n < 1 || n > 64 {
+        return false
+    }
+    var i = 0
+    while i < n {
+        let c = u[i]
+        let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 45
+        if !ok {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Seconds the caller must still wait before another attempt for `username`,
+// or 0. -1 on a storage error.
+fn login_wait(db: &Db, username: &str) -> i64 {
+    let q = "SELECT failures, last, CAST(strftime('%s','now') AS INTEGER) FROM login_failures WHERE username = ?"
+    var wait: i64 = 0 - 1
+    match prepare(db, &q) {
+        Ok(st) => {
+            if bind_text(&st, 1, username) == 0 {
+                let sr = step(&st)
+                if sr == row() {
+                    let f = column_int(&st, 0)
+                    let last = column_int(&st, 1)
+                    let now = column_int(&st, 2)
+                    let until = last + backoff_seconds(f)
+                    wait = 0
+                    if until > now {
+                        wait = until - now
+                    }
+                } else if sr == done() {
+                    wait = 0
+                }
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    return wait
+}
+
+// Count one failed attempt for `username` (best effort), sweeping rows idle
+// for a day and evicting the oldest beyond `max_failure_rows()`.
+fn note_failure(db: &Db, username: &str) {
+    let up = "INSERT INTO login_failures (username, failures, last) VALUES (?, 1, CAST(strftime('%s','now') AS INTEGER)) ON CONFLICT(username) DO UPDATE SET failures = failures + 1, last = excluded.last"
+    let _u = exec_with_text(db, &up, username)
+    let sweep = "DELETE FROM login_failures WHERE last < CAST(strftime('%s','now') AS INTEGER) - 86400"
+    let _s = exec(db, &sweep)
+    let trim = "DELETE FROM login_failures WHERE username IN (SELECT username FROM login_failures ORDER BY last LIMIT max(0, (SELECT count(*) FROM login_failures) - ?))"
+    let _t = exec_with_ints(db, &trim, max_failure_rows(), 0, 1)
+}
+
+// Run one statement binding text `t` as parameter 1; true when it completes.
+fn exec_with_text(db: &Db, sql: &str, t: &str) -> bool {
+    var ok = false
+    match prepare(db, sql) {
+        Ok(st) => {
+            if bind_text(&st, 1, t) == 0 && step(&st) == done() {
+                ok = true
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    return ok
+}
+
+// A PHC string for a password nobody knows, verified against when the
+// username does not exist so that the response takes as long as for a wrong
+// password (ADR 0098). It uses the default parameters.
+fn dummy_hash() -> str {
+    let s = "$argon2id$v=19$m=19456,t=2,p=1$3D8lgcZmc3K4P+L0iMsyiA$ajqi2hOnbtmZsgm2dtrfx8W/DTeVkwRYQ+lUyAt8pzA"
+    let b = to_bytes(s)
+    return to_str(b)
+}
+
+// The stored hash and id of `username`: 1 found, 0 none, -1 on a storage
+// error.
+fn user_lookup(db: &Db, username: &str, hash_out: &mut bytes, id_out: &mut i64) -> i32 {
+    let q = "SELECT id, pw_hash FROM users WHERE username = ?"
+    var found = 0 - 1
+    match prepare(db, &q) {
+        Ok(st) => {
+            if bind_text(&st, 1, username) == 0 {
+                let sr = step(&st)
+                if sr == row() {
+                    match column_text(&st, 1) {
+                        Ok(o) => {
+                            match o {
+                                Some(t) => {
+                                    let tb = to_bytes(t)
+                                    append_bytes(&mut *hash_out, &tb)
+                                    *id_out = column_int(&st, 0)
+                                    found = 1
+                                }
+                                None => {}
+                            }
+                        }
+                        Err(e) => {}
+                    }
+                } else if sr == done() {
+                    found = 0
+                }
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    return found
+}
+
+// The username of user `id` into `out`; false when absent or on an error.
+fn username_of(db: &Db, id: i64, out: &mut bytes) -> bool {
+    let q = "SELECT username FROM users WHERE id = ?"
+    var ok = false
+    match prepare(db, &q) {
+        Ok(st) => {
+            if bind_int(&st, 1, id) == 0 && step(&st) == row() {
+                match column_text(&st, 0) {
+                    Ok(o) => {
+                        match o {
+                            Some(t) => {
+                                let tb = to_bytes(t)
+                                append_bytes(&mut *out, &tb)
+                                ok = true
+                            }
+                            None => {}
+                        }
+                    }
+                    Err(e) => {}
+                }
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    return ok
+}
+
+// Insert one record in a transaction and return its new id, or a negative code.
+fn insert_record(db: &Db, owner: i64, title: &str, note: &str) -> i64 {
+    // Defense in depth (ADR 0104): no session has owner 0 or less, and
+    // unowned rows have owner 0, so such an owner never reaches a query.
+    if owner <= 0 {
+        return 0 - 3
+    }
+    let begin = "BEGIN IMMEDIATE"
+    if exec(db, &begin) != 0 {
+        return 0 - 1
+    }
+    var id: i64 = 0 - 2
+    // Check both binds: a failed bind aborts the insert rather than allowing
+    // an unbound parameter to become SQL NULL.
+    let ins = "INSERT INTO records (title, note, owner_id) VALUES (?, ?, ?)"
+    match prepare(db, &ins) {
+        Ok(st) => {
+            var bound = bind_text(&st, 1, title) == 0
+            if bound {
+                bound = bind_text(&st, 2, note) == 0
+            }
+            if bound {
+                bound = bind_int(&st, 3, owner) == 0
+            }
+            var sr = 0 - 1
+            if bound {
+                sr = step(&st)
+            }
+            let _f = finalize(st)
+            // The statement must have inserted exactly one row. A statement
+            // that completes WITHOUT inserting (e.g. a BEFORE INSERT trigger
+            // using RAISE(IGNORE)) leaves `last_insert_rowid()` at an OLDER
+            // row, so finding a row there proves nothing about this submission;
+            // SQLite reports 0 changes for it, which is refused here.
+            if sr == done() && changes(db) == 1 {
+                // Read the new row back, inside the transaction, by the column
+                // the show route queries AND by the submitted values: the id is
+                // returned (and committed) only if `/records/<id>` will show
+                // exactly what was submitted — even if the table was replaced
+                // behind the server's back after the startup check, or a
+                // trigger rewrote or removed the row.
+                let q = "SELECT id FROM records WHERE id = last_insert_rowid() AND title = ? AND note = ? AND owner_id = ?"
+                match prepare(db, &q) {
+                    Ok(st2) => {
+                        var rb_ok = bind_text(&st2, 1, title) == 0
+                        if rb_ok {
+                            rb_ok = bind_text(&st2, 2, note) == 0
+                        }
+                        if rb_ok {
+                            rb_ok = bind_int(&st2, 3, owner) == 0
+                        }
+                        if rb_ok && step(&st2) == row() {
+                            id = column_int(&st2, 0)
+                        }
+                        let _f2 = finalize(st2)
+                    }
+                    Err(e) => {}
+                }
+            }
+        }
+        Err(e) => {}
+    }
+    if id <= 0 {
+        let rb = "ROLLBACK"
+        let _r = exec(db, &rb)
+        return 0 - 3
+    }
+    let commit = "COMMIT"
+    if exec(db, &commit) != 0 {
+        let rb = "ROLLBACK"
+        let _r = exec(db, &rb)
+        return 0 - 4
+    }
+    return id
+}
+
+// SQLite's total_changes() includes trigger and foreign-key actions on this
+// connection, unlike changes(). A failed query must fail the update closed.
+fn total_changes(db: &Db) -> i64 {
+    let q = "SELECT total_changes()"
+    var count: i64 = 0 - 1
+    match prepare(db, &q) {
+        Ok(st) => {
+            if step(&st) == row() { count = column_int(&st, 0) }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    return count
+}
+
+// Update an existing row atomically. Return 1 on success, 0 if absent,
+// and -1 on a storage failure. Read back the submitted values before commit.
+fn update_record(db: &Db, owner: i64, id: i64, title: &str, note: &str) -> i32 {
+    // Defense in depth (ADR 0104): no session has owner 0 or less, and
+    // unowned rows have owner 0, so such an owner never reaches a query.
+    if owner <= 0 {
+        return 0
+    }
+    let begin = "BEGIN IMMEDIATE"
+    if exec(db, &begin) != 0 { return 0 - 1 }
+    var exists = 0 - 1
+    let lookup = "SELECT id FROM records WHERE id = ? AND owner_id = ?"
+    match prepare(db, &lookup) {
+        Ok(st) => {
+            if bind_int(&st, 1, id) == 0 && bind_int(&st, 2, owner) == 0 {
+                let sr = step(&st)
+                if sr == row() { exists = 1 } else if sr == done() { exists = 0 }
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    var ok = false
+    let before = total_changes(db)
+    if exists == 1 && before >= 0 {
+        let update = "UPDATE records SET title = ?, note = ? WHERE id = ? AND owner_id = ?"
+        match prepare(db, &update) {
+            Ok(st) => {
+                var bound = bind_text(&st, 1, title) == 0
+                if bound { bound = bind_text(&st, 2, note) == 0 }
+                if bound { bound = bind_int(&st, 3, id) == 0 }
+                if bound { bound = bind_int(&st, 4, owner) == 0 }
+                var sr = 0 - 1
+                if bound { sr = step(&st) }
+                let _f = finalize(st)
+                let after = total_changes(db)
+                if sr == done() && changes(db) == 1 && after > before && after - before == 1 {
+                    let q = "SELECT id FROM records WHERE id = ? AND title = ? AND note = ? AND owner_id = ?"
+                    match prepare(db, &q) {
+                        Ok(check) => {
+                            var b = bind_int(&check, 1, id) == 0
+                            if b { b = bind_text(&check, 2, title) == 0 }
+                            if b { b = bind_text(&check, 3, note) == 0 }
+                            if b { b = bind_int(&check, 4, owner) == 0 }
+                            if b && step(&check) == row() { ok = true }
+                            let _f2 = finalize(check)
+                        }
+                        Err(e) => {}
+                    }
+                }
+            }
+            Err(e) => {}
+        }
+    }
+    if !ok {
+        let rollback = "ROLLBACK"
+        let _r = exec(db, &rollback)
+        if exists == 0 { return 0 }
+        return 0 - 1
+    }
+    let commit = "COMMIT"
+    if exec(db, &commit) != 0 {
+        let rollback = "ROLLBACK"
+        let _r = exec(db, &rollback)
+        return 0 - 1
+    }
+    return 1
+}
+
+// Delete exactly one existing row, rolling back unexpected trigger writes.
+// Return 1 on success, 0 if absent, and -1 on storage failure.
+fn delete_record(db: &Db, owner: i64, id: i64) -> i32 {
+    // Defense in depth (ADR 0104): no session has owner 0 or less, and
+    // unowned rows have owner 0, so such an owner never reaches a query.
+    if owner <= 0 {
+        return 0
+    }
+    let begin = "BEGIN IMMEDIATE"
+    if exec(db, &begin) != 0 { return 0 - 1 }
+    var exists = 0 - 1
+    let lookup = "SELECT id FROM records WHERE id = ? AND owner_id = ?"
+    match prepare(db, &lookup) {
+        Ok(st) => {
+            if bind_int(&st, 1, id) == 0 && bind_int(&st, 2, owner) == 0 {
+                let sr = step(&st)
+                if sr == row() { exists = 1 } else if sr == done() { exists = 0 }
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    var ok = false
+    let before = total_changes(db)
+    if exists == 1 && before >= 0 {
+        let q = "DELETE FROM records WHERE id = ? AND owner_id = ?"
+        match prepare(db, &q) {
+            Ok(st) => {
+                var sr = 0 - 1
+                if bind_int(&st, 1, id) == 0 && bind_int(&st, 2, owner) == 0 { sr = step(&st) }
+                let _f = finalize(st)
+                let after = total_changes(db)
+                if sr == done() && changes(db) == 1 && after > before && after - before == 1 {
+                    ok = true
+                }
+            }
+            Err(e) => {}
+        }
+    }
+    if !ok {
+        let rollback = "ROLLBACK"
+        let _r = exec(db, &rollback)
+        if exists == 0 && before >= 0 { return 0 }
+        return 0 - 1
+    }
+    let commit = "COMMIT"
+    if exec(db, &commit) != 0 {
+        let rollback = "ROLLBACK"
+        let _r = exec(db, &rollback)
+        return 0 - 1
+    }
+    return 1
+}
+
+// Append the escaped TEXT column `col` to `out`. False on a read error.
+fn put_text_col(st: &Stmt, col: i32, out: &mut bytes) -> bool {
+    match column_text(st, col) {
+        Ok(o) => {
+            match o {
+                Some(s) => {
+                    append_html_text(&mut *out, &s)
+                }
+                None => {}
+            }
+            return true
+        }
+        Err(e) => {
+            return false
+        }
+    }
+}
+
+// Render a list link's text separately from its numeric URL. A failed or
+// oversized render contributes no bytes; the existing text escaper is the fallback.
+fn put_list_title(st: &Stmt, out: &mut bytes) -> bool {
+    match column_text(st, 1) {
+        Ok(o) => {
+            match o {
+                Some(s) => {
+                    var names: [str] = seq_new()
+                    var values: [str] = seq_new()
+                    let name = "title"
+                    push(names, name)
+                    push(values, s)
+                    let template = "{{title}}"
+                    match render_template(&template, &names, &values, 495) {
+                        Ok(rendered) => { let text = to_str(rendered); append_str(&mut *out, &text) }
+                        Err(e) => { append_html_text(&mut *out, &values[0]) }
+                    }
+                }
+                None => {}
+            }
+            return true
+        }
+        Err(e) => { return false }
+    }
+}
+
+// HTML normalizes literal CR and removes the first newline in a textarea.
+// Emit CR as a character reference and supply a disposable initial newline.
+fn put_textarea_col(st: &Stmt, col: i32, out: &mut bytes) -> bool {
+    match column_text(st, col) {
+        Ok(o) => {
+            push(out, 10)
+            match o {
+                Some(s) => {
+                    let data = to_bytes(s)
+                    var part: bytes = seq_new()
+                    var i = 0
+                    while i < len(data) {
+                        if data[i] == 13 {
+                            let text = to_str(part)
+                            append_html_text(&mut *out, &text)
+                            let cr = "&#13;"
+                            append_str(&mut *out, &cr)
+                            part = seq_new()
+                        } else {
+                            push(part, data[i])
+                        }
+                        i = i + 1
+                    }
+                    let text = to_str(part)
+                    append_html_text(&mut *out, &text)
+                }
+                None => {}
+            }
+            return true
+        }
+        Err(e) => { return false }
+    }
+}
+
+// --- HTML rendering -------------------------------------------------------------
+// Only literals below are markup; every stored string goes through
+// Quartz text escaping or a confined text template. Decimal ids and percent-encoded
+// filter values are also placed in href attributes.
+
+fn record_link(out: &mut bytes, id: i64) {
+    let a = "<a href=\"/records/"
+    append_str(&mut *out, &a)
+    append_decimal(&mut *out, id)
+    let b = "\">"
+    append_str(&mut *out, &b)
+}
+
+// Encode decoded query values byte by byte for an HTML href.
+fn append_query_value(out: &mut bytes, value: &str) {
+    let hex = "0123456789ABCDEF"
+    let digits = to_bytes(hex)
+    var i = 0
+    while i < len(value) {
+        let c = value[i]
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 126 {
+            push(out, c)
+        } else {
+            push(out, 37)
+            push(out, digits[(c / 16) as i32])
+            push(out, digits[(c % 16) as i32])
+        }
+        i = i + 1
+    }
+}
+
+// Render the list page. False on a storage error.
+// The hidden CSRF field for a POST form. The token is 64 lowercase hex
+// characters, so it needs no escaping.
+fn append_csrf_field(out: &mut bytes, csrf: &str) {
+    let a = "<input type=\"hidden\" name=\"csrf\" value=\""
+    append_str(&mut *out, &a)
+    append_str(&mut *out, csrf)
+    let b = "\">\n"
+    append_str(&mut *out, &b)
+}
+
+fn render_list(db: &Db, owner: i64, before: i64, title: &str, note: &str, have_note: bool, csrf: &str, out: &mut bytes) -> bool {
+    // Defense in depth (ADR 0104): no session has owner 0 or less, and
+    // unowned rows have owner 0, so such an owner never reaches a query.
+    if owner <= 0 {
+        return false
+    }
+    let count_q = "SELECT count(*) FROM records WHERE owner_id = ?"
+    var total: i64 = 0
+    var count_ok = false
+    match prepare(db, &count_q) {
+        Ok(st) => {
+            if bind_int(&st, 1, owner) == 0 && step(&st) == row() {
+                total = column_int(&st, 0)
+                count_ok = step(&st) == done()
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    if !count_ok {
+        return false
+    }
+    let h = "Records"
+    page_open(&mut *out, &h)
+    let count_label = "<p>Total records: "
+    append_str(&mut *out, &count_label)
+    append_decimal(&mut *out, total)
+    let count_end = "</p>\n"
+    append_str(&mut *out, &count_end)
+    let filter = "<form method=\"get\" action=\"/records\">\n<label>Filter by exact title <textarea name=\"title\" maxlength=\"100\" required>"
+    append_str(&mut *out, &filter)
+    append_html_text(&mut *out, title)
+    let filter_end = "</textarea></label>\n<button type=\"submit\">Filter</button>\n<a href=\"/records\">Reset</a>\n</form>\n"
+    append_str(&mut *out, &filter_end)
+    let ul = "<ul>\n"
+    append_str(&mut *out, &ul)
+    var sql: bytes = seq_new()
+    let base = "SELECT id, title FROM records WHERE owner_id = ?"
+    append_str(&mut sql, &base)
+    if len(title) > 0 { let clause = " AND title = ?"; append_str(&mut sql, &clause) }
+    if have_note { let clause = " AND note = ?"; append_str(&mut sql, &clause) }
+    if before > 0 { let clause = " AND id < ?"; append_str(&mut sql, &clause) }
+    let tail = " ORDER BY id DESC LIMIT ?"
+    append_str(&mut sql, &tail)
+    let q = to_str(sql)
+    var ok = false
+    var last_id: i64 = 0
+    var has_older = false
+    match prepare(db, &q) {
+        Ok(st) => {
+            var bound = bind_int(&st, 1, owner) == 0
+            var idx = 2
+            if bound && len(title) > 0 { bound = bind_text(&st, idx, title) == 0; idx = idx + 1 }
+            if bound && have_note { bound = bind_text(&st, idx, note) == 0; idx = idx + 1 }
+            if bound && before > 0 { bound = bind_int(&st, idx, before) == 0; idx = idx + 1 }
+            if bound { bound = bind_int(&st, idx, list_limit() + 1) == 0 }
+            var going = bound
+            ok = bound
+            var rendered: i64 = 0
+            while going {
+                let sr = step(&st)
+                if sr == row() {
+                    if rendered == list_limit() {
+                        has_older = true
+                        going = false
+                    } else {
+                        last_id = column_int(&st, 0)
+                        rendered = rendered + 1
+                        let li = "<li>"
+                        append_str(&mut *out, &li)
+                        record_link(&mut *out, last_id)
+                        if !put_list_title(&st, &mut *out) {
+                            ok = false
+                            going = false
+                        }
+                        let lc = "</a></li>\n"
+                        append_str(&mut *out, &lc)
+                    }
+                } else {
+                    if sr != done() {
+                        ok = false
+                    }
+                    going = false
+                }
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    let end_list = "</ul>\n"
+    append_str(&mut *out, &end_list)
+    if ok && has_older {
+        let link = "<a href=\"/records?before="
+        append_str(&mut *out, &link)
+        append_decimal(&mut *out, last_id)
+        if len(title) > 0 {
+            let field = "&amp;title="
+            append_str(&mut *out, &field)
+            append_query_value(&mut *out, title)
+        }
+        if have_note {
+            let field = "&amp;note="
+            append_str(&mut *out, &field)
+            append_query_value(&mut *out, note)
+        }
+        let link_end = "\">Older records</a>\n"
+        append_str(&mut *out, &link_end)
+    }
+    let form_open = "<h2>New record</h2>\n<form method=\"post\" action=\"/records\">\n"
+    append_str(&mut *out, &form_open)
+    append_csrf_field(&mut *out, csrf)
+    let form = "<label>Title <input name=\"title\" maxlength=\"100\" required></label>\n<label>Note <textarea name=\"note\" maxlength=\"1000\"></textarea></label>\n<button type=\"submit\">Add</button>\n</form>\n"
+    append_str(&mut *out, &form)
+    page_close(&mut *out)
+    return ok
+}
+
+// Render a standalone JSON array using the same ordered, bounded selection.
+// Discard the entire output on any storage failure.
+fn render_json_list(db: &Db, owner: i64, before: i64, title: &str, note: &str, have_note: bool, out: &mut bytes) -> bool {
+    // Defense in depth (ADR 0104): no session has owner 0 or less, and
+    // unowned rows have owner 0, so such an owner never reaches a query.
+    if owner <= 0 {
+        return false
+    }
+    var sql: bytes = seq_new()
+    let base = "SELECT id, title FROM records WHERE owner_id = ?"
+    append_str(&mut sql, &base)
+    if len(title) > 0 { let clause = " AND title = ?"; append_str(&mut sql, &clause) }
+    if have_note { let clause = " AND note = ?"; append_str(&mut sql, &clause) }
+    if before > 0 { let clause = " AND id < ?"; append_str(&mut sql, &clause) }
+    let tail = " ORDER BY id DESC LIMIT ?"
+    append_str(&mut sql, &tail)
+    let q = to_str(sql)
+    var ok = false
+    match prepare(db, &q) {
+        Ok(st) => {
+            var bound = bind_int(&st, 1, owner) == 0
+            var idx = 2
+            if bound && len(title) > 0 { bound = bind_text(&st, idx, title) == 0; idx = idx + 1 }
+            if bound && have_note { bound = bind_text(&st, idx, note) == 0; idx = idx + 1 }
+            if bound && before > 0 { bound = bind_int(&st, idx, before) == 0; idx = idx + 1 }
+            if bound { bound = bind_int(&st, idx, list_limit()) == 0 }
+            if bound {
+                push(out, 91)
+                var first = true
+                var going = true
+                ok = true
+                while going {
+                    let sr = step(&st)
+                    if sr == row() {
+                        if !first {
+                            push(out, 44)
+                        }
+                        first = false
+                        let prefix = "{\"id\":"
+                        append_str(&mut *out, &prefix)
+                        append_json_i64(&mut *out, column_int(&st, 0))
+                        let title_key = ",\"title\":"
+                        append_str(&mut *out, &title_key)
+                        match column_text(&st, 1) {
+                            Ok(o) => {
+                                match o {
+                                    Some(title) => {
+                                        append_json_string(&mut *out, &title)
+                                    }
+                                    None => { ok = false }
+                                }
+                            }
+                            Err(e) => { ok = false }
+                        }
+                        push(out, 125)
+                        if !ok { going = false }
+                    } else {
+                        if sr != done() { ok = false }
+                        going = false
+                    }
+                }
+                push(out, 93)
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    return ok
+}
+
+// Render one JSON record, discarding partial output on a storage error.
+fn render_json_show(db: &Db, owner: i64, id: i64, out: &mut bytes) -> i32 {
+    // Defense in depth (ADR 0104): no session has owner 0 or less, and
+    // unowned rows have owner 0, so such an owner never reaches a query.
+    if owner <= 0 {
+        return 0
+    }
+    let q = "SELECT title, note FROM records WHERE id = ? AND owner_id = ?"
+    var res = 0 - 1
+    match prepare(db, &q) {
+        Ok(st) => {
+            if bind_int(&st, 1, id) == 0 && bind_int(&st, 2, owner) == 0 {
+                let sr = step(&st)
+                if sr == row() {
+                    match column_text(&st, 0) {
+                        Ok(t) => {
+                            match t {
+                                Some(title) => {
+                                    match column_text(&st, 1) {
+                                        Ok(n) => {
+                                            match n {
+                                                Some(note) => {
+                                                    let prefix = "{\"id\":"
+                                                    append_str(&mut *out, &prefix)
+                                                    append_json_i64(&mut *out, id)
+                                                    let title_key = ",\"title\":"
+                                                    append_str(&mut *out, &title_key)
+                                                    append_json_string(&mut *out, &title)
+                                                    let note_key = ",\"note\":"
+                                                    append_str(&mut *out, &note_key)
+                                                    append_json_string(&mut *out, &note)
+                                                    push(out, 125)
+                                                    res = 1
+                                                }
+                                                None => {}
+                                            }
+                                        }
+                                        Err(e) => {}
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        Err(e) => {}
+                    }
+                } else if sr == done() {
+                    res = 0
+                }
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    return res
+}
+
+// Render one record. 1 found, 0 absent, negative on a storage error.
+fn render_show(db: &Db, owner: i64, id: i64, out: &mut bytes) -> i32 {
+    // Defense in depth (ADR 0104): no session has owner 0 or less, and
+    // unowned rows have owner 0, so such an owner never reaches a query.
+    if owner <= 0 {
+        return 0
+    }
+    let q = "SELECT title, note FROM records WHERE id = ? AND owner_id = ?"
+    var res = 0 - 1
+    match prepare(db, &q) {
+        Ok(st) => {
+            // An unbound parameter is NULL, which matches no row: both binds
+            // failing closed gives 404, never another owner's record.
+            let _b = bind_int(&st, 1, id)
+            let _o = bind_int(&st, 2, owner)
+            let sr = step(&st)
+            if sr == row() {
+                let h = "Record"
+                page_open(&mut *out, &h)
+                let a = "<p>id "
+                append_str(&mut *out, &a)
+                append_decimal(&mut *out, id)
+                let b = "</p>\n<h2>"
+                append_str(&mut *out, &b)
+                let t_ok = put_text_col(&st, 0, &mut *out)
+                let c = "</h2>\n<pre>"
+                append_str(&mut *out, &c)
+                let n_ok = put_text_col(&st, 1, &mut *out)
+                let d = "</pre>\n<p><a href=\"/records/"
+                append_str(&mut *out, &d)
+                append_decimal(&mut *out, id)
+                let e = "/edit\">Edit</a></p>\n<p><a href=\"/records/"
+                append_str(&mut *out, &e)
+                append_decimal(&mut *out, id)
+                let f = "/delete\">Delete</a></p>\n<p><a href=\"/records\">All records</a></p>\n"
+                append_str(&mut *out, &f)
+                page_close(&mut *out)
+                if t_ok && n_ok {
+                    res = 1
+                }
+            } else if sr == done() {
+                res = 0
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    return res
+}
+
+// Render stored values as text nodes, never as attribute values.
+fn render_edit(db: &Db, owner: i64, id: i64, csrf: &str, out: &mut bytes) -> i32 {
+    // Defense in depth (ADR 0104): no session has owner 0 or less, and
+    // unowned rows have owner 0, so such an owner never reaches a query.
+    if owner <= 0 {
+        return 0
+    }
+    let q = "SELECT title, note FROM records WHERE id = ? AND owner_id = ?"
+    var res = 0 - 1
+    match prepare(db, &q) {
+        Ok(st) => {
+            if bind_int(&st, 1, id) == 0 && bind_int(&st, 2, owner) == 0 {
+                let sr = step(&st)
+                if sr == row() {
+                    let h = "Edit record"
+                    page_open(&mut *out, &h)
+                    let a = "<form method=\"post\" action=\"/records/"
+                    append_str(&mut *out, &a)
+                    append_decimal(&mut *out, id)
+                    let b0 = "\">\n"
+                    append_str(&mut *out, &b0)
+                    append_csrf_field(&mut *out, csrf)
+                    let b = "<label>Title <textarea name=\"title\" maxlength=\"100\" required>"
+                    append_str(&mut *out, &b)
+                    let t_ok = put_textarea_col(&st, 0, &mut *out)
+                    let c = "</textarea></label>\n<label>Note <textarea name=\"note\" maxlength=\"1000\">"
+                    append_str(&mut *out, &c)
+                    let n_ok = put_textarea_col(&st, 1, &mut *out)
+                    let d = "</textarea></label>\n<button type=\"submit\">Save</button>\n</form>\n"
+                    append_str(&mut *out, &d)
+                    page_close(&mut *out)
+                    if t_ok && n_ok { res = 1 }
+                } else if sr == done() {
+                    res = 0
+                }
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    return res
+}
+
+// Confirm a deletion using escaped text nodes and a canonical numeric id.
+fn render_delete(db: &Db, owner: i64, id: i64, csrf: &str, out: &mut bytes) -> i32 {
+    // Defense in depth (ADR 0104): no session has owner 0 or less, and
+    // unowned rows have owner 0, so such an owner never reaches a query.
+    if owner <= 0 {
+        return 0
+    }
+    let q = "SELECT title, note FROM records WHERE id = ? AND owner_id = ?"
+    var res = 0 - 1
+    match prepare(db, &q) {
+        Ok(st) => {
+            if bind_int(&st, 1, id) == 0 && bind_int(&st, 2, owner) == 0 {
+                let sr = step(&st)
+                if sr == row() {
+                    let h = "Delete record?"
+                    page_open(&mut *out, &h)
+                    let a = "<p>id "
+                    append_str(&mut *out, &a)
+                    append_decimal(&mut *out, id)
+                    let b = "</p>\n<h2>"
+                    append_str(&mut *out, &b)
+                    let t_ok = put_text_col(&st, 0, &mut *out)
+                    let c = "</h2>\n<pre>"
+                    append_str(&mut *out, &c)
+                    let n_ok = put_text_col(&st, 1, &mut *out)
+                    let d = "</pre>\n<form method=\"post\" action=\"/records/"
+                    append_str(&mut *out, &d)
+                    append_decimal(&mut *out, id)
+                    let e0 = "/delete\">\n"
+                    append_str(&mut *out, &e0)
+                    append_csrf_field(&mut *out, csrf)
+                    let e = "<button type=\"submit\">Delete</button>\n</form>\n<p><a href=\"/records/"
+                    append_str(&mut *out, &e)
+                    append_decimal(&mut *out, id)
+                    let f = "\">Cancel</a></p>\n"
+                    append_str(&mut *out, &f)
+                    page_close(&mut *out)
+                    if t_ok && n_ok { res = 1 }
+                } else if sr == done() {
+                    res = 0
+                }
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    return res
+}
+
+fn suffixed_id(target: &bytes, suffix: &str) -> i64 {
+    let pre = "/records/"
+    let n = len(target)
+    if !bytes_starts_with_str(target, &pre) || n <= len(pre) + len(suffix) { return 0 }
+    var i = 0
+    while i < len(suffix) {
+        if target[n - len(suffix) + i] != suffix[i] { return 0 }
+        i = i + 1
+    }
+    var id_target: bytes = seq_new()
+    i = 0
+    while i < n - len(suffix) {
+        push(id_target, target[i])
+        i = i + 1
+    }
+    return show_id(&id_target)
+}
+
+// The id of `GET /records/<id>`: a canonical positive decimal (no sign, no
+// leading zero, nothing after it) within SQLite's rowid range, i.e. at most
+// 9223372036854775807: every id SQLite can assign, and so every id this app
+// publishes in a Location header or list link, is accepted. 0 if not of that
+// form (a larger value is rejected before any arithmetic).
+fn show_id(target: &bytes) -> i64 {
+    let pre = "/records/"
+    if !bytes_starts_with_str(target, &pre) {
+        return 0
+    }
+    return parse_id(target, len(pre))
+}
+
+// Parse the entire suffix as a canonical positive SQLite rowid.
+fn parse_id(target: &bytes, start: i32) -> i64 {
+    let n = len(target) - start
+    if n < 1 || n > 19 || target[start] == 48 {
+        return 0
+    }
+    var i = start
+    while i < len(target) {
+        let ch = target[i]
+        if ch < 48 || ch > 57 {
+            return 0
+        }
+        i = i + 1
+    }
+    if n == 19 {
+        // Equal length: lexicographic order is numeric order.
+        let max = "9223372036854775807"
+        var k = 0
+        var decided = false
+        while !decided && k < 19 {
+            let a = target[start + k]
+            let m = max[k]
+            if a > m {
+                return 0
+            }
+            if a < m {
+                decided = true
+            }
+            k = k + 1
+        }
+    }
+    var v: i64 = 0
+    i = start
+    while i < len(target) {
+        v = v * 10 + ((target[i] - 48) as i64)
+        i = i + 1
+    }
+    return v
+}
+
+// --- HTTP handling --------------------------------------------------------------
+
+fn html_ct() -> str {
+    let s = "text/html; charset=utf-8"
+    let b = to_bytes(s)
+    return to_str(b)
+}
+
+// A small HTML error page with an escaped message.
+fn error_page(status: i32, msg: &str) -> Response {
+    var body: bytes = seq_new()
+    let h = "Error"
+    page_open(&mut body, &h)
+    // Messages are bounded literals or bounded form validation diagnostics.
+    let tag = "p"
+    let _rendered = append_html_text_element(&mut body, &tag, msg)
+    let b = "\n<p><a href=\"/records\">All records</a></p>\n"
+    append_str(&mut body, &b)
+    page_close(&mut body)
+    let ct = html_ct()
+    return new_response(status, &ct, body)
+}
+
+// A rejected state-changing request: no live session, a foreign Origin, or a
+// missing or wrong CSRF token. Nothing was changed.
+fn forbidden() -> Response {
+    let m = "forbidden: missing or expired session, or invalid CSRF token"
+    return error_page(403, &m)
+}
+
+// Whether `hay` contains `needle`.
+fn contains_str(hay: &bytes, needle: &str) -> bool {
+    var nb: bytes = seq_new()
+    append_str(&mut nb, needle)
+    let n = len(*hay)
+    let m = len(nb)
+    var i = 0
+    while i + m <= n {
+        var k = 0
+        var same = true
+        while same && k < m {
+            if hay[i + k] != nb[k] {
+                same = false
+            }
+            k = k + 1
+        }
+        if same {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Audit `authz_denied` when record `id` exists but belongs to another owner.
+// The response stays the same 404 as for a missing record, so existence is
+// not revealed to the caller.
+fn note_denied(db: &Db, user_id: i64, id: i64) {
+    let q = "SELECT count(*) FROM records WHERE id = ? AND owner_id != ?"
+    var other = false
+    match prepare(db, &q) {
+        Ok(st) => {
+            if bind_int(&st, 1, id) == 0 && bind_int(&st, 2, user_id) == 0 && step(&st) == row() {
+                other = column_int(&st, 0) > 0
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    if other {
+        let ev = "authz_denied"
+        let none = ""
+        audit(db, &ev, user_id, &none)
+    }
+}
+
+// `forbidden()` with a `csrf_reject` audit event.
+fn reject(db: &Db, s: &Sess) -> Response {
+    let ev = "csrf_reject"
+    let none = ""
+    audit(db, &ev, s.user_id, &none)
+    return forbidden()
+}
+
+// --- login and logout (ADR 0103) ----------------------------------------------
+
+// GET /login: the sign-in form, or, when signed in, who is signed in and a
+// sign-out form. Creates an anonymous session when there is none.
+fn login_page(db: &Db, sess: &mut Sess) -> Response {
+    let rc = ensure_session(db, &mut *sess)
+    if rc != 0 { return session_failure(rc) }
+    let tok_ref = &sess.csrf
+    let tok_copy = std::clone_bytes(tok_ref)
+    let tok = to_str(tok_copy)
+    var page: bytes = seq_new()
+    if sess.user_id > 0 {
+        var name: bytes = seq_new()
+        if !username_of(db, sess.user_id, &mut name) {
+            let m = "storage error"
+            return error_page(500, &m)
+        }
+        let h = "Signed in"
+        page_open(&mut page, &h)
+        let a = "<p>Signed in as "
+        append_str(&mut page, &a)
+        let ns = to_str(name)
+        append_html_text(&mut page, &ns)
+        let b = "</p>\n<form method=\"post\" action=\"/logout\">\n"
+        append_str(&mut page, &b)
+        append_csrf_field(&mut page, &tok)
+        let c = "<button type=\"submit\">Sign out</button>\n</form>\n"
+        append_str(&mut page, &c)
+    } else {
+        let h = "Sign in"
+        page_open(&mut page, &h)
+        let a = "<form method=\"post\" action=\"/login\">\n"
+        append_str(&mut page, &a)
+        append_csrf_field(&mut page, &tok)
+        let b = "<label>Username <input name=\"username\" maxlength=\"64\" autocomplete=\"username\" required></label>\n<label>Password <input type=\"password\" name=\"password\" maxlength=\"1024\" autocomplete=\"current-password\" required></label>\n<button type=\"submit\">Sign in</button>\n</form>\n"
+        append_str(&mut page, &b)
+    }
+    let back = "<p><a href=\"/records\">All records</a></p>\n"
+    append_str(&mut page, &back)
+    page_close(&mut page)
+    sess.page_ok = true
+    let ct = html_ct()
+    return new_response(200, &ct, page)
+}
+
+// Read the fields of a login form: exactly one each of `username`,
+// `password` and `csrf`, and nothing else. 0, or 400 for a malformed form.
+fn decode_login(body: &bytes, user: &mut bytes, pw: &mut bytes, csrf: &mut bytes) -> i32 {
+    match parse_form(body, 3, max_form()) {
+        Parsed(f) => {
+            var allowed: [bytes] = seq_new()
+            let a1 = "username"
+            let a2 = "password"
+            let a3 = "csrf"
+            push(allowed, to_bytes(a1))
+            push(allowed, to_bytes(a2))
+            push(allowed, to_bytes(a3))
+            match form_allowed_names(&f, &allowed) {
+                Ok(ok) => {
+                    if !ok { return 400 }
+                }
+                Err(e) => { return 400 }
+            }
+            let un = "username"
+            let pn = "password"
+            let cn = "csrf"
+            var have = 0
+            match form_optional(&f, &un) {
+                Ok(v) => {
+                    match v {
+                        Some(x) => { append_bytes(&mut *user, &x)
+                            have = have + 1 }
+                        None => {}
+                    }
+                }
+                Err(e) => { return 400 }
+            }
+            match form_optional(&f, &pn) {
+                Ok(v) => {
+                    match v {
+                        Some(x) => { append_bytes(&mut *pw, &x)
+                            have = have + 1 }
+                        None => {}
+                    }
+                }
+                Err(e) => { return 400 }
+            }
+            match form_optional(&f, &cn) {
+                Ok(v) => {
+                    match v {
+                        Some(x) => { append_bytes(&mut *csrf, &x) }
+                        None => {}
+                    }
+                }
+                Err(e) => { return 400 }
+            }
+            if have != 2 {
+                return 400
+            }
+            return 0
+        }
+        Rejected(e) => {
+            return 400
+        }
+    }
+}
+
+// The single response for an unknown username and a wrong password.
+fn bad_credentials() -> Response {
+    let m = "invalid username or password"
+    return error_page(401, &m)
+}
+
+// POST /login. The order of checks:
+// - size (413), media type (415) and form shape (400);
+// - the CSRF gate (403);
+// - username and password shape (422);
+// - the per-username backoff (429 with `Retry-After`; nothing is hashed);
+// - then exactly one Argon2id verify, against the user's hash or, for an
+//   unknown username, a dummy hash, so both take the same time.
+// A failure counts against the username (known or not) and answers 401. A
+// success clears the count, deletes the current session and creates a new
+// one for the user (rotation), answering 303 to /records with the new cookie.
+fn handle_login(db: &Db, req: &Request, sess: &mut Sess) -> Response {
+    let body = request_body(req)
+    if len(body) > max_form() {
+        let m = "form too large"
+        return error_page(413, &m)
+    }
+    let media_type = "application/x-www-form-urlencoded"
+    if !request_media_type_is(req, &media_type) {
+        let m = "unsupported media type"
+        return error_page(415, &m)
+    }
+    var user: bytes = seq_new()
+    var pw: bytes = seq_new()
+    var csrf: bytes = seq_new()
+    if decode_login(&body, &mut user, &mut pw, &mut csrf) != 0 {
+        let m = "malformed form: expected username, password and csrf"
+        return error_page(400, &m)
+    }
+    if csrf_gate(req, &*sess, &csrf) != 0 {
+        return reject(db, &*sess)
+    }
+    if !username_valid(&user) || len(pw) < 1 || len(pw) > password::max_password_bytes() {
+        let m = "username must be 1 to 64 of a-z 0-9 _ . - and password 1 to 1024 bytes"
+        return error_page(422, &m)
+    }
+    let us = to_str(user)
+    let wait = login_wait(db, &us)
+    if wait < 0 {
+        let m = "storage error"
+        return error_page(500, &m)
+    }
+    if wait > 0 {
+        let ev = "login_throttled"
+        audit(db, &ev, 0, &us)
+        let m = "too many failed attempts; try again later"
+        var resp = error_page(429, &m)
+        var ra: bytes = seq_new()
+        append_decimal(&mut ra, wait)
+        let rn = "Retry-After"
+        let rs = to_str(ra)
+        add_header(&mut resp, &rn, &rs)
+        return resp
+    }
+    var stored: bytes = seq_new()
+    var uid: i64 = 0
+    let found = user_lookup(db, &us, &mut stored, &mut uid)
+    if found < 0 {
+        let m = "storage error"
+        return error_page(500, &m)
+    }
+    var ok = false
+    if found == 0 {
+        let d = dummy_hash()
+        append_str(&mut stored, &d)
+    }
+    let stored_s = to_str(stored)
+    match password::verify(&pw, &stored_s) {
+        Ok(matched) => { ok = matched && found == 1 }
+        Err(e) => { ok = false }
+    }
+    if !ok {
+        note_failure(db, &us)
+        let ev = "login_fail"
+        audit(db, &ev, 0, &us)
+        return bad_credentials()
+    }
+    // Success: rotate the session.
+    let clear = "DELETE FROM login_failures WHERE username = ?"
+    let _c = exec_with_text(db, &clear, &us)
+    let old_ref = &sess.id
+    let _d = session_delete(db, old_ref)
+    var id: bytes = seq_new()
+    var token: bytes = seq_new()
+    let rc = session_create(db, uid, &mut id, &mut token)
+    if rc != 0 {
+        sess.have = false
+        sess.clear = true
+        return session_failure(rc)
+    }
+    sess.have = true
+    sess.csrf = token
+    sess.user_id = uid
+    sess.new_id = id
+    sess.page_ok = true
+    if password::needs_rehash(&stored_s) {
+        match password::hash(&pw) {
+            Ok(fresh) => {
+                let upd = "UPDATE users SET pw_hash = ? WHERE id = ?"
+                match prepare(db, &upd) {
+                    Ok(st) => {
+                        if bind_text(&st, 1, &fresh) == 0 && bind_int(&st, 2, uid) == 0 {
+                            let _s = step(&st)
+                        }
+                        let _f = finalize(st)
+                    }
+                    Err(e) => {}
+                }
+            }
+            Err(e) => {}
+        }
+    }
+    let ev = "login_ok"
+    audit(db, &ev, uid, &us)
+    var page: bytes = seq_new()
+    let h = "Signed in"
+    page_open(&mut page, &h)
+    let a = "<p><a href=\"/records\">All records</a></p>\n"
+    append_str(&mut page, &a)
+    page_close(&mut page)
+    let ct = html_ct()
+    var resp = new_response(303, &ct, page)
+    let ln = "Location"
+    let lv = "/records"
+    add_header(&mut resp, &ln, &lv)
+    return resp
+}
+
+// POST /logout: the CSRF gate (the body is exactly one `csrf` field), then the
+// session is deleted and the cookie cleared; 303 to /login.
+fn handle_logout(db: &Db, req: &Request, sess: &mut Sess) -> Response {
+    let body = request_body(req)
+    var submitted: bytes = seq_new()
+    match parse_form(&body, 1, 128) {
+        Parsed(f) => {
+            let cn = "csrf"
+            match form_optional(&f, &cn) {
+                Ok(v) => {
+                    match v {
+                        Some(value) => { submitted = value }
+                        None => {}
+                    }
+                }
+                Err(e) => {}
+            }
+        }
+        Rejected(e) => {}
+    }
+    if csrf_gate(req, &*sess, &submitted) != 0 {
+        return reject(db, &*sess)
+    }
+    let old_ref = &sess.id
+    let _d = session_delete(db, old_ref)
+    let ev = "logout"
+    let none = ""
+    audit(db, &ev, sess.user_id, &none)
+    sess.have = false
+    sess.clear = true
+    var page: bytes = seq_new()
+    let h = "Signed out"
+    page_open(&mut page, &h)
+    let a = "<p><a href=\"/login\">Sign in</a></p>\n"
+    append_str(&mut page, &a)
+    page_close(&mut page)
+    let ct = html_ct()
+    var resp = new_response(303, &ct, page)
+    let ln = "Location"
+    let lv = "/login"
+    add_header(&mut resp, &ln, &lv)
+    return resp
+}
+
+// The status for a session that could not be created: 503 at the cap, else 500.
+fn session_failure(rc: i32) -> Response {
+    if rc == 503 {
+        let m = "too many sessions; try again later"
+        return error_page(503, &m)
+    }
+    let m = "storage error"
+    return error_page(500, &m)
+}
+
+// JSON errors share the same string encoder as successful JSON responses.
+fn json_error(status: i32, msg: &str) -> Response {
+    var body: bytes = seq_new()
+    let prefix = "{\"error\":"
+    append_str(&mut body, &prefix)
+    append_json_string(&mut body, msg)
+    let suffix = "}"
+    append_str(&mut body, &suffix)
+    let ct = "application/json; charset=utf-8"
+    return new_response(status, &ct, body)
+}
+
+fn handle_submission(db: &Db, req: &Request, update_id: i64, sess: &Sess) -> Response {
+    let body = request_body(req)
+    if len(body) > max_form() {
+        let m = "form too large"
+        return error_page(413, &m)
+    }
+    let media_type = "application/x-www-form-urlencoded"
+    if !request_media_type_is(req, &media_type) {
+        let m = "unsupported media type"
+        return error_page(415, &m)
+    }
+    var title: bytes = seq_new()
+    var note: bytes = seq_new()
+    var why: bytes = seq_new()
+    var csrf: bytes = seq_new()
+    let st = decode_form(&body, &mut title, &mut note, &mut why, true, &mut csrf)
+    if st != 0 {
+        let w = to_str(why)
+        return error_page(st, &w)
+    }
+    if csrf_gate(req, sess, &csrf) != 0 {
+        return reject(db, sess)
+    }
+    let ts = to_str(title)
+    let ns = to_str(note)
+    var id = update_id
+    if update_id == 0 {
+        id = insert_record(db, sess.user_id, &ts, &ns)
+    } else {
+        let result = update_record(db, sess.user_id, update_id, &ts, &ns)
+        if result == 0 {
+            note_denied(db, sess.user_id, update_id)
+            let m = "no such record"
+            return error_page(404, &m)
+        }
+        if result < 0 { id = 0 }
+    }
+    if id <= 0 {
+        let m = "storage error"
+        return error_page(500, &m)
+    }
+    var loc: bytes = seq_new()
+    let pre = "/records/"
+    append_str(&mut loc, &pre)
+    append_decimal(&mut loc, id)
+    var page: bytes = seq_new()
+    var h = "Created"
+    if update_id > 0 { h = "Updated" }
+    page_open(&mut page, &h)
+    record_link(&mut page, id)
+    let a = "View record</a>\n"
+    append_str(&mut page, &a)
+    page_close(&mut page)
+    let ct = html_ct()
+    var resp = new_response(303, &ct, page)
+    let ln = "Location"
+    let ls = to_str(loc)
+    add_header(&mut resp, &ln, &ls)
+    return resp
+}
+
+fn handle(db: &Db, req: &Request, sess: &mut Sess) -> Response {
+    var id = 0
+    match request_route(req) {
+        Matched(r) => {
+            id = r
+        }
+        NoMatch => {
+            id = 0
+        }
+    }
+    if id == r_login_page() {
+        return login_page(db, &mut *sess)
+    }
+    if id == r_login() {
+        return handle_login(db, req, &mut *sess)
+    }
+    if id == r_logout() {
+        return handle_logout(db, req, &mut *sess)
+    }
+    // Deny by default (ADR 0104): a GET or POST under /records needs a
+    // signed-in user. Those are the only methods that reach a record; any
+    // other method still gets its 405 below, which reveals nothing. HTML GETs
+    // are sent to the sign-in page, JSON GETs get a JSON 401, and POSTs a 401
+    // page. Nothing is read or created first.
+    let gm = request_method(req)
+    let get_s = "GET"
+    let post_s = "POST"
+    if sess.user_id <= 0 && (bytes_eq_str(&gm, &get_s) || bytes_eq_str(&gm, &post_s)) {
+        let gate_target = request_target(req)
+        let rp = "/records"
+        if bytes_starts_with_str(&gate_target, &rp) {
+            let json_s = ".json"
+            if bytes_eq_str(&gm, &get_s) && contains_str(&gate_target, &json_s) {
+                let m = "sign in required"
+                return json_error(401, &m)
+            }
+            if bytes_eq_str(&gm, &get_s) {
+                var page: bytes = seq_new()
+                let h = "Sign in required"
+                page_open(&mut page, &h)
+                let a = "<p><a href=\"/login\">Sign in</a></p>\n"
+                append_str(&mut page, &a)
+                page_close(&mut page)
+                let ct = html_ct()
+                var resp = new_response(303, &ct, page)
+                let ln = "Location"
+                let lv = "/login"
+                add_header(&mut resp, &ln, &lv)
+                return resp
+            }
+            let m = "sign in required"
+            return error_page(401, &m)
+        }
+    }
+    if id == r_list() {
+        let rc = ensure_session(db, &mut *sess)
+        if rc != 0 { return session_failure(rc) }
+        let tok_ref = &sess.csrf
+        let tok_copy = std::clone_bytes(tok_ref)
+        let tok = to_str(tok_copy)
+        var page: bytes = seq_new()
+        let title = ""
+        if !render_list(db, sess.user_id, 0, &title, &title, false, &tok, &mut page) {
+            let m = "storage error"
+            return error_page(500, &m)
+        }
+        sess.page_ok = true
+        let ct = html_ct()
+        return new_response(200, &ct, page)
+    }
+    if id == r_json_list() {
+        var body: bytes = seq_new()
+        let ct = "application/json; charset=utf-8"
+        let title = ""
+        if !render_json_list(db, sess.user_id, 0, &title, &title, false, &mut body) {
+            let msg = "storage error"
+            return json_error(500, &msg)
+        }
+        return new_response(200, &ct, body)
+    }
+    if id == r_create() {
+        return handle_submission(db, req, 0, &*sess)
+    }
+    let method = request_method(req)
+    let target = request_target(req)
+    let get_m = "GET"
+    let json_title_pre = "/records.json?title="
+    let json_note_pre = "/records.json?note="
+    let json_cursor_pre = "/records.json?before="
+    let cursor_pre = "/records?before="
+    let title_pre = "/records?title="
+    let note_pre = "/records?note="
+    let is_json = bytes_starts_with_str(&target, &json_title_pre) || bytes_starts_with_str(&target, &json_note_pre) || bytes_starts_with_str(&target, &json_cursor_pre)
+    if bytes_eq_str(&method, &get_m) && (is_json || bytes_starts_with_str(&target, &cursor_pre) || bytes_starts_with_str(&target, &title_pre) || bytes_starts_with_str(&target, &note_pre)) {
+        var prefix_len = 9
+        if is_json { prefix_len = 14 }
+        let before_name = "before="
+        let title_name = "title="
+        let note_name = "note="
+        var cursor: bytes = seq_new()
+        var form: bytes = seq_new()
+        var have_cursor = false
+        var have_title = false
+        var have_note = false
+        var bad = false
+        var i = prefix_len
+        var more = true
+        while more {
+            var part: bytes = seq_new()
+            while i < len(target) && target[i] != 38 { push(part, target[i]); i = i + 1 }
+            if bytes_starts_with_str(&part, &before_name) && !have_cursor {
+                have_cursor = true
+                var j = len(before_name)
+                while j < len(part) { push(cursor, part[j]); j = j + 1 }
+            } else if bytes_starts_with_str(&part, &title_name) && !have_title {
+                have_title = true
+                if len(form) > 0 { push(form, 38) }
+                var j = 0
+                while j < len(part) { push(form, part[j]); j = j + 1 }
+            } else if bytes_starts_with_str(&part, &note_name) && !have_note {
+                have_note = true
+                if len(form) > 0 { push(form, 38) }
+                var j = 0
+                while j < len(part) { push(form, part[j]); j = j + 1 }
+            } else { bad = true }
+            if i == len(target) { more = false } else { i = i + 1 }
+        }
+        if bad {
+            var m = "malformed title filter"
+            if bytes_starts_with_str(&target, &cursor_pre) { m = "invalid before cursor" }
+            if is_json { return json_error(400, &m) }
+            return error_page(400, &m)
+        }
+        var before: i64 = 0
+        if have_cursor {
+            before = parse_id(&cursor, 0)
+            if before == 0 {
+                let m = "invalid before cursor"
+                if is_json { return json_error(400, &m) }
+                return error_page(400, &m)
+            }
+        }
+        if len(form) > max_form() {
+            let m = "title filter too large"
+            if is_json { return json_error(413, &m) }
+            return error_page(413, &m)
+        }
+        var title: bytes = seq_new()
+        var note: bytes = seq_new()
+        if have_title || have_note {
+            if !have_title {
+                let dummy = "&title=x"
+                append_str(&mut form, &dummy)
+            }
+            var why: bytes = seq_new()
+            var unused_csrf: bytes = seq_new()
+            let status = decode_form(&form, &mut title, &mut note, &mut why, false, &mut unused_csrf)
+            if status != 0 {
+                let msg = to_str(why)
+                if is_json { return json_error(status, &msg) }
+                return error_page(status, &msg)
+            }
+        }
+        if !have_title { title = seq_new() }
+        let title_text = to_str(title)
+        let note_text = to_str(note)
+        var body: bytes = seq_new()
+        if is_json {
+            if !render_json_list(db, sess.user_id, before, &title_text, &note_text, have_note, &mut body) {
+                let m = "storage error"
+                return json_error(500, &m)
+            }
+            let ct = "application/json; charset=utf-8"
+            return new_response(200, &ct, body)
+        }
+        let rc = ensure_session(db, &mut *sess)
+        if rc != 0 { return session_failure(rc) }
+        let tok_ref = &sess.csrf
+        let tok_copy = std::clone_bytes(tok_ref)
+        let tok = to_str(tok_copy)
+        if !render_list(db, sess.user_id, before, &title_text, &note_text, have_note, &tok, &mut body) {
+            let m = "storage error"
+            return error_page(500, &m)
+        }
+        sess.page_ok = true
+        let ct = html_ct()
+        return new_response(200, &ct, body)
+    }
+    var rid = show_id(&target)
+    let edit_suffix = "/edit"
+    let delete_suffix = "/delete"
+    let json_suffix = ".json"
+    var eid = suffixed_id(&target, &edit_suffix)
+    var did = suffixed_id(&target, &delete_suffix)
+    let jid = suffixed_id(&target, &json_suffix)
+    // Captures are owned copies. Invalid captures, including JSON segments,
+    // retain the legacy target parser's behavior.
+    if id >= r_show() && id <= r_delete() {
+        let captures = request_captures(req)
+        if len(captures) == 1 {
+            let value = capture_value(&captures[0])
+            let captured_id = parse_id(&value, 0)
+            if captured_id > 0 {
+                if id == r_show() || id == r_update() { rid = captured_id }
+                if id == r_edit() { eid = captured_id }
+                if id == r_delete_page() || id == r_delete() { did = captured_id }
+            }
+        }
+    }
+    let post_m = "POST"
+    if jid > 0 && bytes_eq_str(&method, &get_m) {
+        var body: bytes = seq_new()
+        let found = render_json_show(db, sess.user_id, jid, &mut body)
+        let ct = "application/json; charset=utf-8"
+        if found == 1 { return new_response(200, &ct, body) }
+        if found == 0 {
+            note_denied(db, sess.user_id, jid)
+            let msg = "no such record"
+            return json_error(404, &msg)
+        }
+        let msg = "storage error"
+        return json_error(500, &msg)
+    }
+    if did > 0 && bytes_eq_str(&method, &post_m) {
+        // The confirmation form carries only the CSRF field; no Content-Type
+        // is required, but the body must be exactly one valid form field.
+        let body = request_body(req)
+        var submitted: bytes = seq_new()
+        match parse_form(&body, 1, 128) {
+            Parsed(f) => {
+                let cn = "csrf"
+                match form_optional(&f, &cn) {
+                    Ok(v) => {
+                        match v {
+                            Some(value) => { submitted = value }
+                            None => {}
+                        }
+                    }
+                    Err(e) => {}
+                }
+            }
+            Rejected(e) => {}
+        }
+        if csrf_gate(req, &*sess, &submitted) != 0 {
+            return reject(db, &*sess)
+        }
+        let result = delete_record(db, sess.user_id, did)
+        if result == 0 {
+            note_denied(db, sess.user_id, did)
+            let m = "no such record"
+            return error_page(404, &m)
+        }
+        if result < 0 {
+            let m = "storage error"
+            return error_page(500, &m)
+        }
+        var page: bytes = seq_new()
+        let h = "Deleted"
+        page_open(&mut page, &h)
+        page_close(&mut page)
+        let ct = html_ct()
+        var resp = new_response(303, &ct, page)
+        let ln = "Location"
+        let loc = "/records"
+        add_header(&mut resp, &ln, &loc)
+        return resp
+    }
+    if did > 0 && bytes_eq_str(&method, &get_m) {
+        var page: bytes = seq_new()
+        let rc = ensure_session(db, &mut *sess)
+        if rc != 0 { return session_failure(rc) }
+        let tok_ref = &sess.csrf
+        let tok_copy = std::clone_bytes(tok_ref)
+        let tok = to_str(tok_copy)
+        let found = render_delete(db, sess.user_id, did, &tok, &mut page)
+        if found == 1 {
+            sess.page_ok = true
+            let ct = html_ct()
+            return new_response(200, &ct, page)
+        }
+        if found == 0 {
+            note_denied(db, sess.user_id, did)
+            let m = "no such record"
+            return error_page(404, &m)
+        }
+        let m = "storage error"
+        return error_page(500, &m)
+    }
+    if rid > 0 && bytes_eq_str(&method, &post_m) {
+        return handle_submission(db, req, rid, &*sess)
+    }
+    if eid > 0 && bytes_eq_str(&method, &get_m) {
+        var page: bytes = seq_new()
+        let rc = ensure_session(db, &mut *sess)
+        if rc != 0 { return session_failure(rc) }
+        let tok_ref = &sess.csrf
+        let tok_copy = std::clone_bytes(tok_ref)
+        let tok = to_str(tok_copy)
+        let found = render_edit(db, sess.user_id, eid, &tok, &mut page)
+        if found == 1 {
+            sess.page_ok = true
+            let ct = html_ct()
+            return new_response(200, &ct, page)
+        }
+        if found == 0 {
+            note_denied(db, sess.user_id, eid)
+            let m = "no such record"
+            return error_page(404, &m)
+        }
+        let m = "storage error"
+        return error_page(500, &m)
+    }
+    if rid > 0 && bytes_eq_str(&method, &get_m) {
+        var page: bytes = seq_new()
+        let found = render_show(db, sess.user_id, rid, &mut page)
+        if found == 1 {
+            let ct = html_ct()
+            return new_response(200, &ct, page)
+        }
+        if found == 0 {
+            note_denied(db, sess.user_id, rid)
+            let m = "no such record"
+            return error_page(404, &m)
+        }
+        let m = "storage error"
+        return error_page(500, &m)
+    }
+    let login_t = "/login"
+    let logout_t = "/logout"
+    if bytes_eq_str(&target, &login_t) || bytes_eq_str(&target, &logout_t) {
+        let m = "method not allowed"
+        var resp = error_page(405, &m)
+        let an = "Allow"
+        if bytes_eq_str(&target, &login_t) {
+            let av = "GET, POST"
+            add_header(&mut resp, &an, &av)
+        } else {
+            let av = "POST"
+            add_header(&mut resp, &an, &av)
+        }
+        return resp
+    }
+    // A well-formed record id's edit, delete and JSON paths answer 405 for
+    // other methods, as its detail path does (whether or not the record
+    // exists): GET for edit and JSON, GET and POST for delete.
+    if eid > 0 || did > 0 || jid > 0 {
+        let m = "method not allowed"
+        var resp = error_page(405, &m)
+        let an = "Allow"
+        if did > 0 {
+            let av = "GET, POST"
+            add_header(&mut resp, &an, &av)
+        } else {
+            let av = "GET"
+            add_header(&mut resp, &an, &av)
+        }
+        return resp
+    }
+    let list_t = "/records"
+    let json_t = "/records.json"
+    if bytes_eq_str(&target, &list_t) || bytes_eq_str(&target, &json_t) || rid > 0 {
+        let m = "method not allowed"
+        var resp = error_page(405, &m)
+        let an = "Allow"
+        if bytes_eq_str(&target, &json_t) {
+            let av = "GET"
+            add_header(&mut resp, &an, &av)
+        } else {
+            let av = "GET, POST"
+            add_header(&mut resp, &an, &av)
+        }
+        return resp
+    }
+    let m = "not found"
+    return error_page(404, &m)
+}
+
+// Resolve the request's session (a valid cookie naming a live row), handle the
+// request, and set the cookie when the handler created a session.
+fn respond_to(db: &Db, req: &Request, port: i32) -> Response {
+    var sess = Sess { have: false, id: seq_new(), csrf: seq_new(), user_id: 0, new_id: seq_new(), port: port, page_ok: false, clear: false }
+    match request_session_cookie(req) {
+        Present(id) => {
+            var token: bytes = seq_new()
+            var uid: i64 = 0
+            let found = session_lookup(db, &id, &mut token, &mut uid)
+            if found < 0 {
+                let m = "storage error"
+                return error_page(500, &m)
+            }
+            sess.have = found == 1
+            sess.csrf = token
+            sess.user_id = uid
+            sess.id = id
+        }
+        Absent => {}
+        Invalid => {}
+    }
+    var resp = handle(db, req, &mut sess)
+    if sess.clear {
+        clear_session_cookie(&mut resp)
+    }
+    if len(sess.new_id) > 0 {
+        let id_ref = &sess.new_id
+        if sess.page_ok {
+            let id_copy = std::clone_bytes(id_ref)
+            let ids = to_str(id_copy)
+            set_session_cookie(&mut resp, &ids)
+        } else {
+            // The page failed after its session was created: remove the row
+            // (best effort; it would expire anyway) and set no cookie.
+            match id_digest(id_ref) {
+                Ok(h) => {
+                    let del = "DELETE FROM sessions WHERE id_hash = ?"
+                    let _gone = exec_with_hash(db, &del, &h)
+                }
+                Err(e) => {}
+            }
+        }
+    }
+    return resp
+}
+
+fn serve_conn(db: &Db, c: &Conn, table: &[Route], dynamic: &[DynamicRoute], tmo: i32, port: i32) {
+    var carry: bytes = seq_new()
+    var served = 0
+    var open_c = true
+    while open_c {
+        let first = served == 0
+        match read_dynamic_request(c, tmo, tmo, first, max_form(), &mut carry, table, dynamic) {
+            Ready(req) => {
+                served = served + 1
+                var resp = respond_to(db, &req, port)
+                if served >= max_reqs() {
+                    set_close(&mut resp)     // tell the client, then close (ADR 0156)
+                }
+                let w = send_response(c, tmo, &req, &resp)
+                if w != 0 || !response_keep(&req, &resp) {
+                    open_c = false
+                }
+            }
+            Failed(f) => {
+                let code = failure_code(&f)
+                if code != 0 {
+                    var m: bytes = seq_new()
+                    let p = "request rejected ("
+                    append_str(&mut m, &p)
+                    append_decimal(&mut m, code as i64)
+                    let q = ")"
+                    append_str(&mut m, &q)
+                    let ms = to_str(m)
+                    let resp = error_page(code, &ms)
+                    let _w = send_failure_response(c, tmo, &f, &resp)
+                }
+                open_c = false
+            }
+        }
+    }
+}
+
+// Report a startup failure on stderr and return exit status 1 (ADR 0105:
+// under systemd, stderr is the journal). Best effort: a failed write still
+// returns 1.
+fn startup_error(message: str) -> i32 {
+    var b: bytes = seq_new()
+    append_str(&mut b, &message)
+    let _w = write_all(2, &b)
+    return 1
+}
+
+fn run_server(dbpath: &str, portfile: &str, port: i32, tmo: i32) -> i32 {
+    // Before any file write: make SIGPIPE/SIGXFSZ non-fatal so an exceeded
+    // file-size limit (port file or database) is a returned error — exit 1 at
+    // startup, HTTP 500 while serving — instead of killing the process.
+    if ignore_write_signals() != 0 {
+        return 1
+    }
+    match open(dbpath) {
+        Ok(db) => {
+            // First, so every later check also waits out a lock.
+            if !set_busy_timeout(&db) {
+                let _c = close(db)
+                return startup_error("records: cannot set the database's busy timeout\n")
+            }
+            if !db_is_file_backed(&db) {
+                let _c = close(db)
+                return startup_error("records: the database must be a named file (not empty or :memory:)\n")
+            }
+            if !db_is_utf8(&db) {
+                let _c = close(db)
+                return startup_error("records: the file is not an SQLite database, or does not use SQLite's UTF-8 text encoding\n")
+            }
+            if ensure_schema(&db) != 0 {
+                let _c = close(db)
+                return startup_error("records: the database's tables are not this app's, or creating or migrating them failed\n")
+            }
+            var table: [Route] = seq_new()
+            var dynamic: [DynamicRoute] = seq_new()
+            let get_m = "GET"
+            let post_m = "POST"
+            let list_t = "/records"
+            let json_t = "/records.json"
+            add_route(&mut table, &get_m, &json_t, r_json_list())
+            add_route(&mut table, &get_m, &list_t, r_list())
+            add_route(&mut table, &post_m, &list_t, r_create())
+            let login_t = "/login"
+            let logout_t = "/logout"
+            add_route(&mut table, &get_m, &login_t, r_login_page())
+            add_route(&mut table, &post_m, &login_t, r_login())
+            add_route(&mut table, &post_m, &logout_t, r_logout())
+            let detail = "/records/{id}"
+            let edit = "/records/{id}/edit"
+            let delete = "/records/{id}/delete"
+            let route1 = add_dynamic_route(&mut dynamic, &get_m, &detail, r_show())
+            let route2 = add_dynamic_route(&mut dynamic, &post_m, &detail, r_update())
+            let route3 = add_dynamic_route(&mut dynamic, &get_m, &edit, r_edit())
+            let route4 = add_dynamic_route(&mut dynamic, &get_m, &delete, r_delete_page())
+            let route5 = add_dynamic_route(&mut dynamic, &post_m, &delete, r_delete())
+            if route1 != ok() || route2 != ok() || route3 != ok() || route4 != ok() || route5 != ok() {
+                let _c = close(db)
+                return startup_error("records: internal error: route setup failed\n")
+            }
+            let lfd = listen(port)
+            if lfd < 0 {
+                let _c = close(db)
+                return startup_error("records: cannot listen on 127.0.0.1 at that port\n")
+            }
+            let own_port = port_of(lfd)
+            if !write_port_file(portfile, own_port) {
+                let _l = close_conn(lfd)
+                let _c = close(db)
+                return startup_error("records: cannot write the port file (it must not already exist)\n")
+            }
+            var running = true
+            while running {
+                let fd = accept_conn(lfd)
+                if fd < 0 {
+                    running = false
+                } else {
+                    let conn = conn_plain(fd)
+                    serve_conn(&db, &conn, &table, &dynamic, tmo, own_port)
+                    // Graceful close (ADR 0157): a client that pipelined past
+                    // the limit gets a clean end-of-stream, not a reset.
+                    let _cc = close_conn_graceful(fd, 1000)
+                }
+            }
+            let _l = close_conn(lfd)
+            let _c = close(db)
+            return 0
+        }
+        Err(e) => {
+            return startup_error("records: cannot open the database\n")
+        }
+    }
+}
+
+fn arg_str(i: i32, out: &mut bytes) -> bool {
+    let g = get(i, &mut *out)
+    return g && is_utf8(*out)
+}
+
+// A database or backup path argument. An SQLite library built with URI
+// filenames enabled reads a name starting with `file:` as a URI, so
+// `file:x.db` would open `x.db` instead. Prefixing `./` keeps such a name a
+// literal relative path. Every other name, including `:memory:` and the empty
+// name, is passed unchanged (ADR 0105 amendment).
+fn db_path_arg(i: i32, out: &mut bytes) -> bool {
+    var raw: bytes = seq_new()
+    if !arg_str(i, &mut raw) {
+        return false
+    }
+    let uri = "file:"
+    if bytes_starts_with_str(&raw, &uri) {
+        let dot = "./"
+        append_str(&mut *out, &dot)
+    }
+    append_bytes(&mut *out, &raw)
+    return true
+}
+
+// How long a statement waits for another connection's lock before failing
+// with SQLITE_BUSY: a write during `records backup`, or a backup during a
+// write. One server thread waits, so keep it short (ADR 0105 amendment).
+fn set_busy_timeout(db: &Db) -> bool {
+    let q = "PRAGMA busy_timeout = 2000"
+    return exec(db, &q) == 0
+}
+
+struct Config {
+    db: str,
+    portfile: str,
+    port: i32,
+    timeout: i32,
+}
+
+fn config_error(message: str) -> i32 {
+    // Preserve the usage exit code even when stderr cannot be written.
+    if ignore_write_signals() != 0 {
+        return 2
+    }
+    var b: bytes = seq_new()
+    append_str(&mut b, &message)
+    let _w = write_all(2, &b)
+    return 2
+}
+
+fn parse_config() -> Result<Config, i32> {
+    let argc = count()
+    if argc < 4 {
+        return Result::Err(config_error("records: usage: serve <db> <portfile> [port] [timeout_ms]\n       records adduser <db> <username> (password on stdin)\n       records claim <db> <username>\n       records backup <db> <dest>\n"))
+    }
+    var vb: bytes = seq_new()
+    let serve = "serve"
+    if !get(1, &mut vb) || !bytes_eq_str(&vb, &serve) {
+        return Result::Err(config_error("records: expected serve command\n"))
+    }
+    var dbb: bytes = seq_new()
+    var pfb: bytes = seq_new()
+    if !db_path_arg(2, &mut dbb) || !arg_str(3, &mut pfb) {
+        return Result::Err(config_error("records: database and port file paths must be UTF-8\n"))
+    }
+    var port = 0
+    if argc >= 5 {
+        var pb: bytes = seq_new()
+        let _g = get(4, &mut pb)
+        port = parse_small(&pb, 0 - 1)
+        if port < 0 || port > 65535 {
+            return Result::Err(config_error("records: port must be 1 to 9 decimal digits in 0..65535\n"))
+        }
+    }
+    var tmo = 5000
+    if argc >= 6 {
+        var tb: bytes = seq_new()
+        let _g = get(5, &mut tb)
+        tmo = parse_small(&tb, 0 - 1)
+        if tmo < 1 {
+            return Result::Err(config_error("records: timeout must be 1 to 9 decimal digits in 1..999999999\n"))
+        }
+    }
+    let dbs = to_str(dbb)
+    let pfs = to_str(pfb)
+    return Result::Ok(Config { db: dbs, portfile: pfs, port: port, timeout: tmo })
+}
+
+// `records adduser <db> <username>` (ADR 0103): read the password from
+// standard input, up to the first newline (a trailing `\r\n` or `\n` is
+// dropped), hash it with `password::hash` and store a new user. Exit 0 on
+// success, 2 for a usage or input error, and 1 for a storage error or an
+// existing username. The password never appears in arguments, output or the
+// database.
+fn run_adduser() -> i32 {
+    if count() != 4 {
+        return config_error("records: usage: adduser <db> <username> (password on stdin)\n")
+    }
+    var dbb: bytes = seq_new()
+    var ub: bytes = seq_new()
+    if !db_path_arg(2, &mut dbb) || !get(3, &mut ub) {
+        return config_error("records: database path must be UTF-8\n")
+    }
+    if !username_valid(&ub) {
+        return config_error("records: username must be 1 to 64 of a-z 0-9 _ . -\n")
+    }
+    // Read at most max + 3 bytes: enough to see an overlong password.
+    let limit = password::max_password_bytes() + 3
+    var input: bytes = seq_new()
+    var more = true
+    while more && len(input) < limit {
+        var chunk: bytes = seq_new()
+        var k = 0
+        while k < limit - len(input) {
+            push(chunk, 0 as u8)
+            k = k + 1
+        }
+        let n = read(0, &mut chunk)
+        if n < 0 {
+            return config_error("records: cannot read the password from stdin\n")
+        }
+        if n == 0 {
+            more = false
+        } else {
+            var j = 0
+            while j < (n as i32) {
+                push(input, chunk[j])
+                if chunk[j] == 10 {
+                    more = false
+                }
+                j = j + 1
+            }
+        }
+    }
+    var pw: bytes = seq_new()
+    var i = 0
+    while i < len(input) && input[i] != 10 {
+        push(pw, input[i])
+        i = i + 1
+    }
+    if len(pw) > 0 && pw[len(pw) - 1] == 13 {
+        var trimmed: bytes = seq_new()
+        var t = 0
+        while t < len(pw) - 1 {
+            push(trimmed, pw[t])
+            t = t + 1
+        }
+        pw = trimmed
+    }
+    if len(pw) < 1 || len(pw) > password::max_password_bytes() {
+        return config_error("records: password must be 1 to 1024 bytes on the first line of stdin\n")
+    }
+    var hashed = ""
+    match password::hash(&pw) {
+        Ok(h) => { hashed = h }
+        Err(e) => {
+            return 1
+        }
+    }
+    let dbs = to_str(dbb)
+    let us = to_str(ub)
+    if ignore_write_signals() != 0 {
+        return 1
+    }
+    match open(&dbs) {
+        Ok(db) => {
+            if !set_busy_timeout(&db) || !db_is_file_backed(&db) || !db_is_utf8(&db) || ensure_schema(&db) != 0 {
+                let _c = close(db)
+                return 1
+            }
+            let ins = "INSERT INTO users (username, pw_hash, created) VALUES (?, ?, CAST(strftime('%s','now') AS INTEGER))"
+            var ok = false
+            match prepare(&db, &ins) {
+                Ok(st) => {
+                    if bind_text(&st, 1, &us) == 0 && bind_text(&st, 2, &hashed) == 0 && step(&st) == done() && changes(&db) == 1 {
+                        ok = true
+                    }
+                    let _f = finalize(st)
+                }
+                Err(e) => {}
+            }
+            if ok {
+                let ev = "user_added"
+                let uq = "SELECT id FROM users WHERE username = ?"
+                var uid: i64 = 0
+                match prepare(&db, &uq) {
+                    Ok(st) => {
+                        if bind_text(&st, 1, &us) == 0 && step(&st) == row() {
+                            uid = column_int(&st, 0)
+                        }
+                        let _f = finalize(st)
+                    }
+                    Err(e) => {}
+                }
+                audit(&db, &ev, uid, &us)
+            }
+            let _c = close(db)
+            if !ok {
+                // The message is written like a usage error, but this is exit 1.
+                let _w = config_error("records: could not add the user (it may already exist)\n")
+                return 1
+            }
+            return 0
+        }
+        Err(e) => {
+            return 1
+        }
+    }
+}
+
+// `records claim <db> <username>` (ADR 0104): give every unowned record
+// (owner 0, from a database created before ADR 0104) to an existing user.
+// Prints nothing; exit 0 (also when there was nothing to claim), 2 for a
+// usage error, 1 for an unknown user or a storage error.
+fn run_claim() -> i32 {
+    if count() != 4 {
+        return config_error("records: usage: claim <db> <username>\n")
+    }
+    var dbb: bytes = seq_new()
+    var ub: bytes = seq_new()
+    if !db_path_arg(2, &mut dbb) || !get(3, &mut ub) {
+        return config_error("records: database path must be UTF-8\n")
+    }
+    if !username_valid(&ub) {
+        return config_error("records: username must be 1 to 64 of a-z 0-9 _ . -\n")
+    }
+    let dbs = to_str(dbb)
+    let us = to_str(ub)
+    if ignore_write_signals() != 0 {
+        return 1
+    }
+    match open(&dbs) {
+        Ok(db) => {
+            if !set_busy_timeout(&db) || !db_is_file_backed(&db) || !db_is_utf8(&db) || ensure_schema(&db) != 0 {
+                let _c = close(db)
+                return 1
+            }
+            var hash: bytes = seq_new()
+            var uid: i64 = 0
+            let found = user_lookup(&db, &us, &mut hash, &mut uid)
+            var ok = false
+            if found == 1 {
+                let upd = "UPDATE records SET owner_id = ? WHERE owner_id = 0"
+                ok = exec_with_ints(&db, &upd, uid, 0, 1)
+                if ok {
+                    let ev = "records_claimed"
+                    audit(&db, &ev, uid, &us)
+                }
+            }
+            let _c = close(db)
+            if !ok {
+                let _w = config_error("records: no such user, or a storage error\n")
+                return 1
+            }
+            return 0
+        }
+        Err(e) => {
+            return 1
+        }
+    }
+}
+
+// Whether `PRAGMA quick_check` reports exactly "ok".
+fn quick_check_ok(db: &Db) -> bool {
+    let q = "PRAGMA quick_check"
+    var ok = false
+    match prepare(db, &q) {
+        Ok(st) => {
+            if step(&st) == row() {
+                match column_text(&st, 0) {
+                    Ok(o) => {
+                        match o {
+                            Some(t) => {
+                                let want = "ok"
+                                let tb = to_bytes(t)
+                                ok = bytes_eq_str(&tb, &want) && step(&st) == done()
+                            }
+                            None => {}
+                        }
+                    }
+                    Err(e) => {}
+                }
+            }
+            let _f = finalize(st)
+        }
+        Err(e) => {}
+    }
+    return ok
+}
+
+// `records backup <db> <dest>` (ADR 0105): write a consistent copy of an
+// existing Records database to the new file <dest> with `VACUUM INTO`, which
+// reads in one transaction, so it is safe while the server runs. <dest> is
+// created exclusively first (an existing file or symlink is refused, never
+// overwritten); the copy is then opened and checked. Prints nothing; exit 0,
+// 2 for bad usage, 1 when <db> is missing or not a current Records database,
+// <dest> exists, or the copy or its check fails (a failed copy may leave
+// <dest> behind, possibly empty; it is never reported as a backup).
+// Files are created with mode 0644 less the umask: run with umask 077, since
+// the copy holds password hashes.
+fn run_backup() -> i32 {
+    if count() != 4 {
+        return config_error("records: usage: backup <db> <dest>\n")
+    }
+    var dbb: bytes = seq_new()
+    var destb: bytes = seq_new()
+    if !db_path_arg(2, &mut dbb) || !db_path_arg(3, &mut destb) || len(dbb) == 0 || len(destb) == 0 {
+        return config_error("records: paths must be non-empty UTF-8\n")
+    }
+    let dbs = to_str(dbb)
+    let dests = to_str(destb)
+    if ignore_write_signals() != 0 {
+        return 1
+    }
+    // Refuse a missing source rather than letting SQLite create it.
+    match open_regular_file(&dbs) {
+        Ok(f) => {}
+        Err(e) => {
+            let _w = config_error("records: no such database file\n")
+            return 1
+        }
+    }
+    var ok = false
+    match open(&dbs) {
+        Ok(db) => {
+            let records = "records"
+            let def = table_def()
+            if set_busy_timeout(&db) && db_is_file_backed(&db) && db_is_utf8(&db) && table_sql_is(&db, &records, &def) {
+                match create_new(&dests) {
+                    Ok(fd) => {
+                        let _c = close_fd(fd)
+                        let vac = "VACUUM INTO ?"
+                        ok = exec_with_text(&db, &vac, &dests)
+                    }
+                    Err(e) => {
+                        let _c = close(db)
+                        let _w = config_error("records: the destination exists or cannot be created\n")
+                        return 1
+                    }
+                }
+            }
+            let _c = close(db)
+        }
+        Err(e) => {}
+    }
+    if ok {
+        ok = false
+        match open(&dests) {
+            Ok(copy) => {
+                let records = "records"
+                let def = table_def()
+                ok = table_sql_is(&copy, &records, &def) && quick_check_ok(&copy)
+                let _c = close(copy)
+            }
+            Err(e) => {}
+        }
+    }
+    if !ok {
+        let _w = config_error("records: backup failed; the destination, if any, is not a backup\n")
+        return 1
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    var cmd: bytes = seq_new()
+    let adduser = "adduser"
+    let claim = "claim"
+    if count() >= 2 && get(1, &mut cmd) && bytes_eq_str(&cmd, &adduser) {
+        return run_adduser()
+    }
+    if count() >= 2 && bytes_eq_str(&cmd, &claim) {
+        return run_claim()
+    }
+    let backup = "backup"
+    if count() >= 2 && bytes_eq_str(&cmd, &backup) {
+        return run_backup()
+    }
+    match parse_config() {
+        Ok(config) => {
+            return run_server(&config.db, &config.portfile, config.port, config.timeout)
+        }
+        Err(code) => { return code }
+    }
+}

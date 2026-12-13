@@ -1,0 +1,714 @@
+// The `fs` module: the first ordinary-Cave stdlib module built on the C FFI.
+//
+// Every libc call is routed through a header-checked C shim (`std/fs_shim.c`,
+// ADR 0026): the `cave_fs_*` externs below bind to shim symbols, not directly
+// to libc, so Cave never emits a guessed prototype for a libc symbol — the
+// shim's body is type-checked against libc's real declarations (crucially
+// `open`, which is variadic, and the `off_t`/`ssize_t`/`size_t` conversions in
+// `read`/`write`/`lseek`/`ftruncate`). The shim is appended to the generated C
+// and linked automatically whenever a program uses `fs` (no `--link`).
+//
+// Descriptor ops return libc's raw result (negative on error). `read`/`write`
+// may transfer fewer bytes than offered (a partial transfer) and return the
+// count (`0` = EOF for `read`); loop on the return value to move more. Buffers
+// are borrowed for the call only; the shim never retains the pointer.
+//
+// The open functions carry `errno` back (ADR 0027): the shim captures it right
+// after a failed `open` and encodes it as a negative return (`-errno`), so a
+// non-negative result is a descriptor and a negative one is `0 - errno`. The
+// typed `try_open`/`create_new` surface this as a `Result<i32, FsError>`.
+//
+// Descriptor ownership: every call that returns a descriptor (`open`,
+// `try_open`, `create_new`, `dup_fd`) transfers it to the caller, who must
+// close it with `close_fd`. `read`/`write`/`seek_fd`/… do not.
+
+use std::Result
+
+/// A filesystem error (ADR 0027). `Os` carries the libc `errno` from the failed
+/// call (a positive value, e.g. `2` = `ENOENT`, `17` = `EEXIST`).
+pub enum FsError {
+    InteriorNul,
+    Os(i32),
+}
+
+// --- shim bindings (private) ------------------------------------------------
+extern "C" fn cave_fs_open_rdonly(path: &bytes) -> i32
+extern "C" fn cave_fs_open_regular(path: &bytes) -> i32
+extern "C" fn cave_fs_open_regular_bytes(path: &bytes) -> i32
+extern "C" fn cave_fs_read_file_status(f: &File, buf: &mut bytes) -> i64
+extern "C" fn cave_fs_read_stdin_status(buf: &mut bytes) -> i64
+extern "C" fn cave_fs_is_interrupted(code: i32) -> i32
+extern "C" fn cave_fs_create_excl(path: &bytes) -> i32
+extern "C" fn cave_fs_create_trunc(path: &bytes) -> i32
+extern "C" fn cave_fs_open_append(path: &bytes) -> i32
+extern "C" fn cave_fs_close(fd: i32) -> i32
+extern "C" fn cave_fs_dup(fd: i32) -> i32
+extern "C" fn cave_fs_fsync(fd: i32) -> i32
+extern "C" fn cave_fs_rename(from: &bytes, to: &bytes) -> i32
+extern "C" fn cave_fs_sync_dir(path: &bytes) -> i32
+extern "C" fn cave_fs_remove(path: &bytes) -> i32
+extern "C" fn cave_fs_ftruncate(fd: i32, length: i64) -> i32
+extern "C" fn cave_fs_lseek(fd: i32, offset: i64, whence: i32) -> i64
+extern "C" fn cave_fs_isatty(fd: i32) -> i32
+
+// `read`/`write` take a caller-provided borrowed buffer that a Cave wrapper
+// could not forward (an exclusive `&mut` cannot be reborrowed), so they are
+// public foreign bindings whose Cave name differs from the shim link symbol via
+// the `= "..."` link-name clause (ADR 0026).
+pub extern "C" fn read(fd: i32, buf: &mut bytes) -> i64 = "cave_fs_read"
+pub extern "C" fn write(fd: i32, buf: &bytes) -> i64 = "cave_fs_write"
+
+/// Like `write`, but a failure reports its cause: returns the byte count
+/// (`>= 0`) or `-errno` (`< 0`), e.g. `-32` (`EPIPE`, closed pipe) or `-27`
+/// (`EFBIG`, file-size limit). Opt-in; `write` is unchanged. Pair with
+/// `ignore_write_signals` so those failures are returned instead of fatal.
+pub extern "C" fn write_status(fd: i32, buf: &bytes) -> i64 = "cave_fs_write_status"
+
+/// Opt-in: ignore `SIGPIPE` and `SIGXFSZ` process-wide so writing to a closed
+/// pipe or past the process file-size limit returns an error (see
+/// `write_status`) instead of terminating the process. Idempotent. Returns 0
+/// only when both dispositions were installed, else `-errno` of the failure
+/// (callers must check it: the default fatal signals may still be active).
+/// Nothing calls it implicitly; programs that never call it keep the default
+/// signal behavior.
+pub extern "C" fn ignore_write_signals() -> i32 = "cave_fs_ignore_write_signals"
+
+/// Resolve `path` to its canonical, symlink-free absolute form (`realpath(3)`,
+/// ADR 0033). `path` is a borrowed byte buffer holding just the path (one
+/// trailing 0 byte is allowed but not needed; a 0 elsewhere is `-EINVAL`, a
+/// path of `PATH_MAX` bytes or more `-ENAMETOOLONG`); the canonical
+/// bytes are written into `out` (up to `len(out)`), and the full canonical
+/// length is returned (`>= 0`), or `-errno` (`< 0`) on failure. Pre-size `out`
+/// (e.g. 4096 bytes) and read back the returned length. Like `read`/`write`,
+/// this is a direct foreign binding (an exclusive `&mut` cannot be reborrowed by
+/// a Cave wrapper).
+pub extern "C" fn realpath(path: &bytes, out: &mut bytes) -> i64 = "cave_fs_realpath"
+
+/// Write the whole buffer to `fd`, looping until every byte is written.
+/// Returns `true` on success, or `false` on the first error (`write` returns a
+/// negative) or zero-progress result (a short write of `0`, which would spin
+/// forever). A single `write` may transfer fewer bytes than offered, so this is
+/// the correct way to emit a complete message (e.g. a diagnostic to stderr,
+/// `fd` 2).
+///
+/// `buf` is a read-only slice (ADR 0194), so `&b` and a range `b[s:e]` both
+/// work. The unwritten remainder is passed on as the slice `buf[start:total]`
+/// (slicing a slice, ADR 0194), so each pass advances with no copy.
+pub fn write_all(fd: i32, buf: &[u8]) -> bool {
+    let total = len(buf)
+    var start = 0
+    while start < total {
+        let n = write(fd, buf[start:total])
+        if n <= 0 {
+            return false
+        }
+        // `write` never returns more than it was given, so `n <= total - start`
+        // fits an i32 index; this cast cannot trap (ADR 0029).
+        start = start + (n as i32)
+    }
+    return true
+}
+
+/// Write the text `s` to `fd` completely, as `write_all` does for bytes:
+/// `fs::write_str(2, "usage: tool FILE\n")` for a message to stderr. It copies
+/// the text into a new buffer first (which grows by doubling). Returns
+/// `true` on success, `false` on the first error.
+pub fn write_str(fd: i32, s: &str) -> bool {
+    var b: bytes = seq_new()
+    std::append_str(&mut b, s)
+    return write_all(fd, &b)
+}
+
+// `whence` values for `seek_fd` (from `<unistd.h>`).
+pub fn seek_set() -> i32 { return 0 }
+pub fn seek_cur() -> i32 { return 1 }
+pub fn seek_end() -> i32 { return 2 }
+
+// Path validation in ordinary Cave (shared by the open/create wrappers). A C
+// string is NUL-terminated, so a path may not contain an interior NUL.
+fn has_interior_nul(path: &str) -> bool {
+    let n = len(path)
+    var i = 0
+    while i < n {
+        if path[i] == 0 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Build a fresh NUL-terminated owned copy of `path` (the original is untouched).
+// The caller borrows the returned buffer for the foreign call.
+fn to_cstr(path: &str) -> bytes {
+    var cpath: bytes = seq_new()
+    let n = len(path)
+    var i = 0
+    while i < n {
+        push(cpath, path[i])
+        i += 1
+    }
+    push(cpath, 0)
+    return cpath
+}
+
+/// Open `path` for reading, returning a descriptor (`>= 0`) **to close with
+/// `close_fd`**, or a negative error: `-1` if the OS `open` failed (e.g. a
+/// missing file), or `-2` if `path` contains an interior NUL byte (rejected in
+/// Cave, before any syscall). The untyped form collapses every OS error to
+/// `-1`; use `try_open` for the `errno`. Creation flags/modes are a later slice.
+pub fn open(path: &str) -> i32 {
+    if has_interior_nul(path) {
+        return -2
+    }
+    var cpath = to_cstr(path)
+    let r = cave_fs_open_rdonly(&cpath)
+    if r < 0 {
+        return -1
+    }
+    return r
+}
+
+/// Open `path` for reading, returning `Ok(fd)` with a descriptor **to close
+/// with `close_fd`**, or a typed error (ADR 0027): `Err(InteriorNul)` for an
+/// interior NUL (rejected before any syscall), or `Err(Os(errno))` for an OS
+/// failure (e.g. `ENOENT`). Creation flags/modes are a later slice.
+pub fn try_open(path: &str) -> Result<i32, FsError> {
+    if has_interior_nul(path) {
+        return Result::Err(FsError::InteriorNul)
+    }
+    var cpath = to_cstr(path)
+    let r = cave_fs_open_rdonly(&cpath)
+    if r < 0 {
+        return Result::Err(FsError::Os(0 - r))
+    }
+    return Result::Ok(r)
+}
+
+/// Exclusively create `path` for writing, returning `Ok(fd)` with a writable
+/// descriptor **to close with `close_fd`**, or a typed error (ADR 0027). Fails
+/// with `Err(Os(errno))` — `errno` is `EEXIST` — if `path` already exists,
+/// **leaving the existing file's contents intact** (`O_CREAT | O_EXCL`); or
+/// `Err(InteriorNul)` for an interior NUL. The file is created with mode 0644;
+/// other flags/modes are a later slice.
+pub fn create_new(path: &str) -> Result<i32, FsError> {
+    if has_interior_nul(path) {
+        return Result::Err(FsError::InteriorNul)
+    }
+    var cpath = to_cstr(path)
+    let r = cave_fs_create_excl(&cpath)
+    if r < 0 {
+        return Result::Err(FsError::Os(0 - r))
+    }
+    return Result::Ok(r)
+}
+
+// --- owning file handles (ADR 0028) -----------------------------------------
+//
+// `File` is the built-in move-only handle that owns one descriptor. Moving a
+// `File` transfers the responsibility for closing it; the handle closes its
+// descriptor exactly once on scope exit, or an explicit `close` consumes it.
+//
+// Descriptor ownership: `open_file`/`create_file` yield an owning `File` (no
+// explicit close needed — it drops), whereas the raw `open`/`try_open`/
+// `create_new` yield a bare descriptor the caller must `close_fd`. Read and
+// write a `File` through the borrowing `read_file`/`write_file`, which never
+// expose the raw descriptor; `into_fd` consumes a handle to hand the descriptor
+// (and the close duty) to the caller.
+//
+// Close-error policy: a close is attempted exactly once and never retried. On
+// Linux the descriptor is released even when `close` reports `EINTR`, so the
+// descriptor number may already have been reused; retrying could close an
+// unrelated descriptor. Scope-exit drop therefore discards the close result,
+// while explicit `close` returns it so the caller can report the failure —
+// but must not retry.
+
+/// Open `path` for reading as an owning `File` (ADR 0028). On success the handle
+/// owns the descriptor and closes it on drop. Errors mirror `try_open`:
+/// `Err(InteriorNul)` or `Err(Os(errno))`.
+pub fn open_file(path: &str) -> Result<File, FsError> {
+    if has_interior_nul(path) {
+        return Result::Err(FsError::InteriorNul)
+    }
+    var cpath = to_cstr(path)
+    let r = cave_fs_open_rdonly(&cpath)
+    if r < 0 {
+        return Result::Err(FsError::Os(0 - r))
+    }
+    return Result::Ok(file_adopt(r))
+}
+
+/// Open `path` for reading as an owning `File`, accepting **regular files
+/// only**. The open is nonblocking and the opened handle is checked with
+/// `fstat` before any read, so a FIFO/pipe, socket or device can neither hang
+/// nor be read. Errors as `open_file`, plus `Err(Os(EISDIR))` (21) for a
+/// directory and `Err(Os(ENODEV))` (19) for any other non-regular object.
+pub fn open_regular_file(path: &str) -> Result<File, FsError> {
+    if has_interior_nul(path) {
+        return Result::Err(FsError::InteriorNul)
+    }
+    var cpath = to_cstr(path)
+    let r = cave_fs_open_regular(&cpath)
+    if r < 0 {
+        return Result::Err(FsError::Os(0 - r))
+    }
+    return Result::Ok(file_adopt(r))
+}
+
+/// Open a raw byte path as an owning regular file. All bytes are checked for
+/// NUL before a private terminated copy is passed to the filesystem shim.
+/// Symlinks to regular files are followed; both the observed path and the
+/// opened descriptor must be regular. A racing replacement may still have open
+/// side effects. Directories report EISDIR and other nonregular files ENODEV.
+pub fn open_regular_file_bytes(path: &bytes) -> Result<File, FsError> {
+    var cpath: bytes = seq_new()
+    if !bytes_cpath(path, &mut cpath) {
+        return Result::Err(FsError::InteriorNul)
+    }
+    let r = cave_fs_open_regular_bytes(&cpath)
+    if r < 0 {
+        return Result::Err(FsError::Os(0 - r))
+    }
+    return Result::Ok(file_adopt(r))
+}
+
+// A NUL-terminated copy of a raw byte path in `cpath` (empty on entry), or
+// false if the path holds a NUL byte.
+fn bytes_cpath(path: &bytes, cpath: &mut bytes) -> bool {
+    let n = len(path)
+    var i = 0
+    while i < n {
+        if path[i] == 0 {
+            return false
+        }
+        push(cpath, path[i])
+        i += 1
+    }
+    push(cpath, 0)
+    return true
+}
+
+/// `create_or_truncate` for a raw byte path, such as an argument from
+/// `args::get` that is not UTF-8 (ADR 0208). The same rules: only a regular
+/// file is truncated, symlinks are followed, a new file gets mode 0644, and a
+/// NUL byte in the path is `Err(InteriorNul)`.
+pub fn create_or_truncate_bytes(path: &bytes) -> Result<File, FsError> {
+    var cpath: bytes = seq_new()
+    if !bytes_cpath(path, &mut cpath) {
+        return Result::Err(FsError::InteriorNul)
+    }
+    let r = cave_fs_create_trunc(&cpath)
+    if r < 0 {
+        return Result::Err(FsError::Os(0 - r))
+    }
+    return Result::Ok(file_adopt(r))
+}
+
+/// `create_file` for a raw byte path (ADR 0208): exclusive creation, so an
+/// existing file is `Err(Os(EEXIST))` with its contents intact. A new file
+/// gets mode 0644; a NUL byte in the path is `Err(InteriorNul)`.
+pub fn create_file_bytes(path: &bytes) -> Result<File, FsError> {
+    var cpath: bytes = seq_new()
+    if !bytes_cpath(path, &mut cpath) {
+        return Result::Err(FsError::InteriorNul)
+    }
+    let r = cave_fs_create_excl(&cpath)
+    if r < 0 {
+        return Result::Err(FsError::Os(0 - r))
+    }
+    return Result::Ok(file_adopt(r))
+}
+
+/// `open_append` for a raw byte path (ADR 0208): every write goes to the end,
+/// only a regular file is opened, and existing contents are never changed.
+/// Symbolic links are followed, a new file gets mode 0644, and a NUL byte in
+/// the path is `Err(InteriorNul)`.
+pub fn open_append_bytes(path: &bytes) -> Result<File, FsError> {
+    var cpath: bytes = seq_new()
+    if !bytes_cpath(path, &mut cpath) {
+        return Result::Err(FsError::InteriorNul)
+    }
+    let r = cave_fs_open_append(&cpath)
+    if r < 0 {
+        return Result::Err(FsError::Os(0 - r))
+    }
+    return Result::Ok(file_adopt(r))
+}
+
+/// Exclusively create `path` for writing as an owning `File` (ADR 0028). Fails
+/// with `Err(Os(EEXIST))` if it exists (contents intact), like `create_new`.
+pub fn create_file(path: &str) -> Result<File, FsError> {
+    if has_interior_nul(path) {
+        return Result::Err(FsError::InteriorNul)
+    }
+    var cpath = to_cstr(path)
+    let r = cave_fs_create_excl(&cpath)
+    if r < 0 {
+        return Result::Err(FsError::Os(0 - r))
+    }
+    return Result::Ok(file_adopt(r))
+}
+
+/// Create `path` for writing, or **truncate it to empty** if it already exists,
+/// as an owning `File` (ADR 0141): the usual way to write an output file.
+/// - **Only a regular file is truncated.** A FIFO, device or terminal is
+///   refused with `Err(Os(ENODEV))` before anything changes, and a directory
+///   with `Err(Os(EISDIR))`.
+/// - **Symbolic links are followed,** as with the shell's `>`.
+/// - A new file gets mode 0644. An interior NUL is `Err(InteriorNul)`.
+/// - **Not atomic:** a reader may see the empty file before the new contents.
+///
+/// To keep an existing file intact, use `create_file`.
+pub fn create_or_truncate(path: &str) -> Result<File, FsError> {
+    if has_interior_nul(path) {
+        return Result::Err(FsError::InteriorNul)
+    }
+    var cpath = to_cstr(path)
+    let r = cave_fs_create_trunc(&cpath)
+    if r < 0 {
+        return Result::Err(FsError::Os(0 - r))
+    }
+    return Result::Ok(file_adopt(r))
+}
+
+/// Open `path` for **appending**, creating it if it does not exist, as an
+/// owning `File` (ADR 0163): the way to add lines to a log or a data file.
+/// - **Every write goes to the current end of the file** (`O_APPEND`), even
+///   if another process appended since. A short write can still split a
+///   record, so write each record with `write_all`.
+/// - **Only a regular file is opened.** A FIFO, device or terminal is
+///   `Err(Os(ENODEV))` and a directory `Err(Os(EISDIR))`, before anything is
+///   written. Existing contents are never changed.
+/// - **Symbolic links are followed,** as with the shell's `>>`.
+/// - A new file gets mode 0644. An interior NUL is `Err(InteriorNul)`.
+pub fn open_append(path: &str) -> Result<File, FsError> {
+    if has_interior_nul(path) {
+        return Result::Err(FsError::InteriorNul)
+    }
+    var cpath = to_cstr(path)
+    let r = cave_fs_open_append(&cpath)
+    if r < 0 {
+        return Result::Err(FsError::Os(0 - r))
+    }
+    return Result::Ok(file_adopt(r))
+}
+
+/// Rename `from` to `to` with `rename(2)` (ADR 0154). If `to` exists it is
+/// replaced **atomically**: a reader opening `to` sees either the old file or the
+/// new one, never a partial file. Returns `Ok(0)`.
+/// - Both paths must be on the same file system (`Err(Os(EXDEV))` otherwise).
+/// - Replacing a directory with a file, or the reverse, fails
+///   (`Err(Os(EISDIR))` / `Err(Os(ENOTDIR))`); a missing `from` is
+///   `Err(Os(ENOENT))`. An interior NUL in either path is `Err(InteriorNul)`.
+/// - Symbolic links are not followed: a link named `from` is itself renamed.
+/// - If `from` and `to` are already the same file (hard links), nothing
+///   happens and `from` remains (POSIX).
+/// - A directory may replace an empty directory; a non-empty one is
+///   `Err(Os(ENOTEMPTY))`.
+/// - The result keeps `from`'s mode and owner, not those of the replaced file.
+/// - Over NFS the rename is atomic on the server, but other clients may see
+///   the old contents for a while, and a retried request can report `ENOENT`
+///   after it succeeded.
+///
+/// To publish a file atomically: create it with `create_file` (exclusive, so
+/// a planted link or another writer's file is refused) under a temporary name
+/// in the same directory, write it, `sync_fd` it, close it, `rename` it over
+/// the final name, then `sync_dir` the directory so the rename itself
+/// survives a crash. On a failure before the rename, `remove` the temporary.
+pub fn rename(from: &str, to: &str) -> Result<i32, FsError> {
+    if has_interior_nul(from) || has_interior_nul(to) {
+        return Result::Err(FsError::InteriorNul)
+    }
+    var cfrom = to_cstr(from)
+    var cto = to_cstr(to)
+    let r = cave_fs_rename(&cfrom, &cto)
+    if r < 0 {
+        return Result::Err(FsError::Os(0 - r))
+    }
+    return Result::Ok(0)
+}
+
+/// Remove the name `path` with `unlink(2)` (ADR 0155). Returns `Ok(0)`. The file
+/// itself is freed once no other name or open descriptor refers to it. A
+/// missing path is `Err(Os(ENOENT))`; a directory is refused (`Err(Os(EISDIR))`
+/// on Linux, `Err(Os(EPERM))` on some other systems); an interior NUL is
+/// `Err(InteriorNul)`. A symbolic link is removed itself, not its target.
+pub fn remove(path: &str) -> Result<i32, FsError> {
+    if has_interior_nul(path) {
+        return Result::Err(FsError::InteriorNul)
+    }
+    var cpath = to_cstr(path)
+    let r = cave_fs_remove(&cpath)
+    if r < 0 {
+        return Result::Err(FsError::Os(0 - r))
+    }
+    return Result::Ok(0)
+}
+
+/// `rename` for raw byte paths (ADR 0208), such as arguments from `args::get`
+/// that are not UTF-8. The same rules: `to` is replaced atomically if it
+/// exists, and a NUL byte in either path is `Err(InteriorNul)`.
+pub fn rename_bytes(from: &bytes, to: &bytes) -> Result<i32, FsError> {
+    var cfrom: bytes = seq_new()
+    var cto: bytes = seq_new()
+    if !bytes_cpath(from, &mut cfrom) || !bytes_cpath(to, &mut cto) {
+        return Result::Err(FsError::InteriorNul)
+    }
+    let r = cave_fs_rename(&cfrom, &cto)
+    if r < 0 {
+        return Result::Err(FsError::Os(0 - r))
+    }
+    return Result::Ok(0)
+}
+
+/// `remove` for a raw byte path (ADR 0208). The same rules: a missing path is
+/// `Err(Os(ENOENT))`, a directory is refused, a symbolic link is removed
+/// itself, and a NUL byte is `Err(InteriorNul)`.
+pub fn remove_bytes(path: &bytes) -> Result<i32, FsError> {
+    var cpath: bytes = seq_new()
+    if !bytes_cpath(path, &mut cpath) {
+        return Result::Err(FsError::InteriorNul)
+    }
+    let r = cave_fs_remove(&cpath)
+    if r < 0 {
+        return Result::Err(FsError::Os(0 - r))
+    }
+    return Result::Ok(0)
+}
+
+/// Flush a directory's entries to storage (ADR 0154): after `rename`, creating
+/// or removing a file in `path`, this makes that change survive a crash.
+/// Returns `Ok(0)`; a path that is not a directory is `Err(Os(ENOTDIR))`, and
+/// an interior NUL is `Err(InteriorNul)`.
+pub fn sync_dir(path: &str) -> Result<i32, FsError> {
+    if has_interior_nul(path) {
+        return Result::Err(FsError::InteriorNul)
+    }
+    var cpath = to_cstr(path)
+    let r = cave_fs_sync_dir(&cpath)
+    if r < 0 {
+        return Result::Err(FsError::Os(0 - r))
+    }
+    return Result::Ok(0)
+}
+
+/// `sync_dir` for a raw byte path (ADR 0208). The same rules: a path that is
+/// not a directory is `Err(Os(ENOTDIR))`, and a NUL byte is
+/// `Err(InteriorNul)`.
+pub fn sync_dir_bytes(path: &bytes) -> Result<i32, FsError> {
+    var cpath: bytes = seq_new()
+    if !bytes_cpath(path, &mut cpath) {
+        return Result::Err(FsError::InteriorNul)
+    }
+    let r = cave_fs_sync_dir(&cpath)
+    if r < 0 {
+        return Result::Err(FsError::Os(0 - r))
+    }
+    return Result::Ok(0)
+}
+
+/// Read up to `len(buf)` bytes from a borrowed handle into `buf`, returning the
+/// count transferred (`0` = EOF, `-1` on error). The handle is **borrowed** for
+/// the call and keeps ownership; it still closes on drop. This is the normal
+/// read path for a `File` — no raw descriptor is exposed. May transfer fewer
+/// bytes than offered (loop on the result).
+pub extern "C" fn read_file(f: &File, buf: &mut bytes) -> i64 = "cave_fs_read_file"
+
+/// Read into the caller's buffer, returning the count or the original OS error.
+/// A zero-length buffer returns Ok(0) without a read; only Ok(0) for a
+/// nonempty buffer indicates EOF. Short reads and interruptions may be retried
+/// explicitly. The handle remains borrowed and bytes beyond the count remain.
+pub fn read_file_status(f: &File, buf: &mut bytes) -> Result<i64, FsError> {
+    let n = cave_fs_read_file_status(f, &mut *buf)
+    if n < 0 {
+        return Result::Err(FsError::Os((0 - n) as i32))
+    }
+    return Result::Ok(n)
+}
+
+/// Read everything left in a borrowed handle and append it to `out`
+/// (ADR 0150), returning the number of bytes appended. It reads in 64 KiB
+/// chunks, retries a read interrupted by a signal (EINTR), and stops at end
+/// of file. On any other read error it returns `Err` with the OS error; the
+/// bytes read before the error stay appended. The handle stays borrowed.
+/// `out` is a sequence, so its length must fit `i32::MAX`: a longer input
+/// traps (`length exceeds i32::MAX`) at the chunk that passes it. Read a
+/// large input in chunks with `read_file` instead.
+pub fn read_to_end(f: &File, out: &mut bytes) -> Result<i64, FsError> {
+    var chunk: bytes = seq_new()
+    var i = 0
+    while i < 65536 {
+        push(chunk, 0)
+        i = i + 1
+    }
+    var total: i64 = 0
+    var done = false
+    while !done {
+        match read_file_status(f, &mut chunk) {
+            Ok(n) => {
+                if n == 0 {
+                    done = true
+                } else {
+                    let m = n as i32
+                    var k = 0
+                    while k < m {
+                        push(*out, chunk[k])
+                        k = k + 1
+                    }
+                    // Traps here, not later, if `out` passed i32::MAX.
+                    let _ = len(*out)
+                    total = total + n
+                }
+            }
+            Err(e) => {
+                if !is_interrupted(&e) {
+                    return Result::Err(e)
+                }
+            }
+        }
+    }
+    return Result::Ok(total)
+}
+
+/// Read all of standard input and append it to `out` (ADR 0162), returning
+/// the number of bytes appended. Like `read_to_end` it reads in 64 KiB
+/// chunks, retries a read interrupted by a signal (EINTR) and stops at end of
+/// input; any other read error is `Err` with the OS error, and the bytes read
+/// before it stay appended. Descriptor 0 is not closed. Nothing is removed:
+/// a trailing newline stays in `out`. The `i32::MAX` bound of `read_to_end`
+/// applies; to bound an untrusted input more tightly, read it in chunks with
+/// `read(0, …)`.
+pub fn read_stdin(out: &mut bytes) -> Result<i64, FsError> {
+    var chunk: bytes = seq_new()
+    var i = 0
+    while i < 65536 {
+        push(chunk, 0)
+        i = i + 1
+    }
+    var total: i64 = 0
+    var done = false
+    while !done {
+        let n = cave_fs_read_stdin_status(&mut chunk)
+        if n < 0 {
+            let e = FsError::Os((0 - n) as i32)
+            if !is_interrupted(&e) {
+                return Result::Err(e)
+            }
+        } else {
+            if n == 0 {
+                done = true
+            } else {
+                let m = n as i32
+                var k = 0
+                while k < m {
+                    push(*out, chunk[k])
+                    k = k + 1
+                }
+                // Traps here, not later, if `out` passed i32::MAX.
+                let _ = len(*out)
+                total = total + n
+            }
+        }
+    }
+    return Result::Ok(total)
+}
+
+/// Read a whole file into a new buffer (ADR 0150): `open_file`, then
+/// `read_to_end`, then close. Errors are `open_file`'s (`InteriorNul`, or the
+/// OS error such as `2` = ENOENT) or the read's. The `i32::MAX` bound of
+/// `read_to_end` applies.
+pub fn read_all(path: &str) -> Result<bytes, FsError> {
+    match open_file(path) {
+        Ok(f) => {
+            var data: bytes = seq_new()
+            match read_to_end(&f, &mut data) {
+                Ok(n) => { return Result::Ok(data) }
+                Err(e) => { return Result::Err(e) }
+            }
+        }
+        Err(e) => { return Result::Err(e) }
+    }
+}
+
+/// Read a whole **regular** file whose path is raw bytes, such as a
+/// command-line argument from `args::get` that is not UTF-8: as `read_all`,
+/// but opened with `open_regular_file_bytes`, so a directory is
+/// `Err(Os(21))` (EISDIR), a FIFO, socket or device `Err(Os(19))` (ENODEV),
+/// and a NUL in the path `Err(InteriorNul)`. The `i32::MAX` bound of
+/// `read_to_end` applies.
+pub fn read_all_bytes(path: &bytes) -> Result<bytes, FsError> {
+    match open_regular_file_bytes(path) {
+        Ok(f) => {
+            var data: bytes = seq_new()
+            match read_to_end(&f, &mut data) {
+                Ok(n) => { return Result::Ok(data) }
+                Err(e) => { return Result::Err(e) }
+            }
+        }
+        Err(e) => { return Result::Err(e) }
+    }
+}
+
+/// Whether an error is the operating system's EINTR.
+pub fn is_interrupted(error: &FsError) -> bool {
+    match *error {
+        InteriorNul => { return false }
+        Os(code) => { return cave_fs_is_interrupted(code) != 0 }
+    }
+}
+
+/// Write up to `len(buf)` bytes from `buf` to a borrowed handle, returning the
+/// count written (`-1` on error). The handle is borrowed and keeps ownership.
+pub extern "C" fn write_file(f: &File, buf: &bytes) -> i64 = "cave_fs_write_file"
+
+/// Close a handle explicitly, **consuming** it (so it is not also dropped), and
+/// return the close result: `0` on success, or a negative `-errno`. Do not
+/// retry on failure — the descriptor is already released.
+pub fn close(f: File) -> i32 {
+    return cave_fs_close(file_release(f))
+}
+
+/// **Consume** a handle and return its raw descriptor, transferring the
+/// close responsibility to the caller: the handle will **not** close it, so the
+/// caller must `close_fd` it (or manage it themselves). This is the explicit,
+/// safe way to move a descriptor out of the owning-handle world — use it instead
+/// of closing a descriptor obtained from `fd`.
+pub fn into_fd(f: File) -> i32 {
+    return file_release(f)
+}
+
+/// Close a file descriptor. Returns 0 on success, -1 on error.
+pub fn close_fd(fd: i32) -> i32 {
+    return cave_fs_close(fd)
+}
+
+/// Duplicate a file descriptor, returning the lowest-numbered free descriptor,
+/// or -1 on error. Like every descriptor `fs` creates, the copy is
+/// close-on-exec: a child started with `proc::spawn_wait` does not inherit it.
+pub fn dup_fd(fd: i32) -> i32 {
+    return cave_fs_dup(fd)
+}
+
+/// Flush a descriptor's in-core data to the storage device. Returns 0 on
+/// success, -1 on error.
+pub fn sync_fd(fd: i32) -> i32 {
+    return cave_fs_fsync(fd)
+}
+
+/// Truncate or extend the file open on `fd` to exactly `length` bytes. Returns
+/// 0 on success, -1 on error.
+pub fn truncate_fd(fd: i32, length: i64) -> i32 {
+    return cave_fs_ftruncate(fd, length)
+}
+
+/// Reposition the offset of `fd` to `offset` relative to `whence` (one of
+/// `seek_set`/`seek_cur`/`seek_end`). Returns the resulting offset, or -1 on
+/// error (e.g. on a pipe, which is not seekable).
+pub fn seek_fd(fd: i32, offset: i64, whence: i32) -> i64 {
+    return cave_fs_lseek(fd, offset, whence)
+}
+
+/// Whether `fd` refers to a terminal: 1 if it is a TTY, 0 otherwise.
+pub fn is_terminal(fd: i32) -> i32 {
+    return cave_fs_isatty(fd)
+}

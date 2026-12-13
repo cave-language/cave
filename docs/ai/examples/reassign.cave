@@ -1,0 +1,52 @@
+// Owning assignment `b = c` (ADR 0011 correctness fix): the old `b` is dropped
+// exactly once, `c` is moved into `b`, and `c` is marked moved — so no resource
+// is copied, leaked, or double-freed. Exercises a sequence and an owning enum,
+// repeated replacement, and re-initialization of a moved-out destination.
+
+use std::Option
+
+fn mkb() -> bytes {
+    var x: bytes = seq_new()
+    push(x, 8)
+    push(x, 9)
+    return x
+}
+
+fn main() -> i32 {
+    // Sequence reassignment, then repeated replacement.
+    var b: bytes = seq_new()
+    push(b, 1)
+    var c: bytes = seq_new()
+    push(c, 2)
+    push(c, 3)
+    b = c // old b = [1] dropped; c moved in
+    var d: bytes = seq_new()
+    push(d, 4)
+    b = d // old b = [2,3] dropped; d moved in
+    print(len(b)) // 1
+
+    // Re-initialize a destination that was moved out (no old value to drop).
+    var e: bytes = seq_new()
+    push(e, 5)
+    let moved = e // e moved out
+    var f: bytes = seq_new()
+    push(f, 6)
+    push(f, 7)
+    e = f // e was moved out: no drop, just re-init
+    print(len(e) + len(moved)) // 2 + 1 = 3
+
+    // Owning-enum reassignment: the active payload of the old value is dropped.
+    var o: Option<bytes> = Option::Some(mkb())
+    o = Option::None // old Some([8,9]) dropped
+    var o2: Option<bytes> = Option::None
+    o2 = Option::Some(mkb()) // old None (no payload) dropped; Some stored
+    match o2 {
+        Some(v) => {
+            print(len(v)) // 2
+        }
+        None => {
+            print(0 - 1)
+        }
+    }
+    return 0
+}

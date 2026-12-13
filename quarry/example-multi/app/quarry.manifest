@@ -1,0 +1,2 @@
+dep:greet=../the greeter/src
+dep:who=../who/src

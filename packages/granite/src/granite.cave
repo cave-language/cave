@@ -1,0 +1,3714 @@
+// Granite — a minimal HTTP/1.1 webserver library, written entirely in Cave over
+// the built-in `net` TCP primitives (ADR 0049). Slice 1 is deliberately small:
+// one request per connection on loopback, no keep-alive, no TLS, no concurrency.
+// It provides the reusable HTTP building blocks — accept a connection, read and
+// parse one request (handling reads split across packets, with a bounded header
+// size), and write a complete response (looping over partial writes) — while a
+// consumer such as the dashboard supplies the routing and the response bodies.
+//
+// All HTTP framing, parsing, and formatting live here, in Cave; only the socket
+// syscalls live in `std` (`net`). A request is read until the blank line that
+// ends the header block (CRLF CRLF); the request body (if any) is not consumed,
+// which is sufficient for the read-only GET endpoints of slice 1.
+
+use std::Option
+use std::Result
+use std::bytes_eq
+use std::parse_i64_decimal
+use std::try_to_str
+use net::listen_loopback
+use net::local_port
+use net::accept
+use net::recv
+use net::send
+use net::close
+use net::shutdown_write
+use net::ignore_sigpipe
+use net::monotonic_millis
+use net::set_recv_timeout
+use net::set_send_timeout
+use net::set_sndbuf
+use net::set_nodelay
+use proc::fork
+use proc::set_pdeathsig_term
+use proc::self_pid
+use proc::parent_pid
+use proc::exit_now
+use proc::sleep_ms
+use proc::wait_any
+
+// The TLS record-layer read/write (ADR 0060). These resolve to the real OpenSSL
+// SSL_read/SSL_write (the `tls` module's shim) in a program that uses TLS, and to
+// no-op fallback stubs (via `net`) in a plaintext program — so Granite can dispatch
+// connection I/O to TLS WITHOUT importing `tls`, which would force libssl onto every
+// Granite program. Granite never calls these unless a connection's TLS handle is set.
+extern "C" fn cave_tls_recv(ssl: i64, buf: &mut bytes, timeout_ms: i32) -> i64
+extern "C" fn cave_tls_send(ssl: i64, buf: &bytes, off: i32, n: i32, timeout_ms: i32) -> i64
+
+/// A connection Granite serves: the TCP descriptor `fd` plus an optional TLS handle
+/// `tls` (0 = plaintext). Granite's HTTP framing, deadlines, and connection policy
+/// operate on a `Conn`; only the record-layer read/write dispatch on the transport.
+/// Socket options and timeouts always use the underlying `fd` (the TLS handle shares
+/// it), so one receive-timeout bounds a TLS read exactly as it bounds a plain read.
+pub struct Conn {
+    fd: i32,
+    tls: i64,
+}
+
+/// A plaintext connection over `fd`.
+pub fn conn_plain(fd: i32) -> Conn {
+    return Conn { fd: fd, tls: 0 }
+}
+
+/// A TLS connection over `fd` with handshake handle `ssl` (from `tls::accept_tls`).
+pub fn conn_tls(fd: i32, ssl: i64) -> Conn {
+    return Conn { fd: fd, tls: ssl }
+}
+
+/// The underlying TCP descriptor of a connection (e.g. to close it after a TLS
+/// teardown, which the consumer owning the `tls` module performs).
+pub fn conn_fd(c: &Conn) -> i32 {
+    return c.fd
+}
+
+// Read into `buf` over the connection's transport within `timeout_ms`: a TLS record
+// read bounded by one absolute deadline when a TLS handle is set, else a plain socket
+// read with the receive timeout set to the budget. The budget is Granite's remaining
+// time in the current read phase; both transports report the byte count (0 = peer
+// closed, <0 error or timeout), so Granite's phase-deadline loop is identical.
+fn c_recv(c: &Conn, buf: &mut bytes, timeout_ms: i32) -> i64 {
+    if c.tls != 0 {
+        return cave_tls_recv(c.tls, &mut *buf, timeout_ms)
+    }
+    let _t = set_recv_timeout(c.fd, timeout_ms)
+    return recv(c.fd, &mut *buf)
+}
+
+// Write `n` bytes of `buf` from `off` over the connection's transport within
+// `timeout_ms` (the remaining response-write budget). Returns the count written
+// (<= 0 on error/deadline), matching `net::send`.
+fn c_send(c: &Conn, buf: &bytes, off: i32, n: i32, timeout_ms: i32) -> i64 {
+    if c.tls != 0 {
+        return cave_tls_send(c.tls, buf, off, n, timeout_ms)
+    }
+    let _t = set_send_timeout(c.fd, timeout_ms)
+    return send(c.fd, buf, off, n)
+}
+
+/// The maximum number of bytes of request head (request line + headers) Granite
+/// will buffer before rejecting the request as too large (`431`).
+pub fn max_header() -> i32 {
+    return 8192
+}
+
+/// Status returned by `read_request`: the request parsed, or the HTTP status to
+/// reply with. `200` ok, `400` malformed, `431` header too large.
+pub fn ok() -> i32 {
+    return 200
+}
+
+/// Begin listening on 127.0.0.1:`port` (port 0 = an OS-assigned ephemeral port).
+/// Returns the listening descriptor (>= 0) or a negative error. Also suppresses
+/// SIGPIPE so a client disconnect cannot kill the server.
+pub fn listen(port: i32) -> i32 {
+    let _s = ignore_sigpipe()
+    return listen_loopback(port, 64)
+}
+
+/// The local port a listening descriptor is bound to (useful after `listen(0)`).
+pub fn port_of(fd: i32) -> i32 {
+    return local_port(fd)
+}
+
+/// Accept one connection, returning its descriptor (>= 0) or a negative error.
+/// Disables Nagle on the connection so small request/response exchanges — and
+/// kept-alive pipelines — are not delayed.
+pub fn accept_conn(fd: i32) -> i32 {
+    let c = accept(fd)
+    if c >= 0 {
+        let _n = set_nodelay(c)
+    }
+    return c
+}
+
+/// Start bounded prefork concurrency after the server is listening. Returns a
+/// ROLE for the calling process:
+///   - `1..n`  — a worker: run your accept loop on the shared listening
+///     descriptor. The kernel hands each connection to one idle worker, so `n`
+///     workers handle requests in parallel with no shared mutable state.
+///   - `0`     — the supervisor: call `supervise(lfd)`, which reaps workers that
+///     die and tears the pool down on shutdown. `n <= 1` returns `1` with no fork
+///     — a single process is its own worker, the ADR 0049 baseline.
+///
+/// Each worker is set to die with the server (`PR_SET_PDEATHSIG`). The fork/arm
+/// race is closed: a worker that finds its parent already gone before the signal
+/// armed (its `parent_pid()` no longer matches the pre-fork server pid) exits
+/// itself. `arm_delay_ms` only widens that window for testing (pass `0`). Each
+/// worker must open its own per-request resources (e.g. a SQLite connection); no
+/// state is shared across the fork except the inherited socket.
+pub fn prefork(n: i32, arm_delay_ms: i32) -> i32 {
+    if n <= 1 {
+        return 1
+    }
+    let server = self_pid()
+    var i = 1
+    var forking = true
+    while i <= n && forking {
+        let pid = fork()
+        if pid < 0 {
+            // Fork failed: supervise whatever workers started so far.
+            forking = false
+        } else {
+            if pid == 0 {
+                if arm_delay_ms > 0 {
+                    let _s = sleep_ms(arm_delay_ms)
+                }
+                let _p = set_pdeathsig_term()
+                if parent_pid() != server {
+                    let _e = exit_now(0)
+                }
+                return i
+            }
+            i = i + 1
+        }
+    }
+    return 0
+}
+
+/// The supervisor loop: reap workers as they exit, returning once none remain.
+/// While the server runs this blocks, collecting any worker that dies so it does
+/// not linger as a zombie; on shutdown the workers die with the server
+/// (`PR_SET_PDEATHSIG`) and are reaped here or by the init subreaper. `lfd` is the
+/// listening descriptor, closed before returning.
+pub fn supervise(lfd: i32) -> i32 {
+    var running = true
+    while running {
+        let r = wait_any()
+        if r <= 0 {
+            running = false
+        }
+    }
+    let _c = close(lfd)
+    return 0
+}
+
+/// Close a connection or listening descriptor.
+pub fn close_conn(fd: i32) -> i32 {
+    return close(fd)
+}
+
+/// Close a connection gracefully (ADR 0157, RFC 9112 §9.6). Use it instead of
+/// `close_conn` for a connection that may still be receiving: for example after
+/// `set_close`, or when a client pipelined past a per-connection limit. A plain
+/// close with unread input makes the kernel send a reset, which the client
+/// reports as an error and which can destroy answers still in flight.
+///
+/// It shuts down writing (the client reads end-of-stream after the last answer),
+/// then reads and discards input until the client closes, no input arrives for
+/// 100 ms, `linger_ms` elapse in total, or 16 MiB have been discarded, and then
+/// closes. A client that keeps the connection open without sending costs at most
+/// 100 ms; one that keeps sending costs at most `linger_ms`. `linger_ms <= 0`
+/// closes at once (like `close_conn`). Returns `close`'s result. For a TLS
+/// connection, send the TLS close first; this then closes the TCP connection.
+pub fn close_conn_graceful(fd: i32, linger_ms: i32) -> i32 {
+    if linger_ms <= 0 {
+        return close(fd)
+    }
+    if shutdown_write(fd) != 0 {
+        return close(fd)
+    }
+    let deadline = monotonic_millis() + (linger_ms as i64)
+    var buf: bytes = seq_new()
+    var i = 0
+    while i < 4096 {
+        push(buf, 0)
+        i = i + 1
+    }
+    var drained: i64 = 0
+    var going = true
+    while going {
+        let left = deadline - monotonic_millis()
+        if left <= 0 || drained >= 16777216 {
+            going = false
+        } else {
+            var wait: i64 = 100
+            if left < wait {
+                wait = left
+            }
+            let _t = set_recv_timeout(fd, wait as i32)
+            let n = recv(fd, &mut buf)
+            if n <= 0 {
+                going = false
+            } else {
+                drained = drained + n
+            }
+        }
+    }
+    return close(fd)
+}
+
+// --- byte helpers (public: a consumer builds response bodies with them) ------
+
+/// Append every byte of `s` onto `out`.
+pub fn append_str(out: &mut bytes, s: &str) {
+    std::append_str(&mut *out, s)
+}
+
+/// Append every byte of `b` onto `out`.
+pub fn append_bytes(out: &mut bytes, b: &bytes) {
+    std::append_bytes(&mut *out, b)
+}
+
+/// Append one application/x-www-form-urlencoded name or value component.
+/// Caller bounds input and final output length to i32::MAX (at most 3 bytes per input
+/// byte), and bounds response size. This does not escape HTML or JSON contexts.
+pub fn append_form_component(out: &mut bytes, input: &bytes) {
+    let n = len(input)
+    var i = 0
+    let hex = "0123456789ABCDEF"
+    while i < n {
+        let c = input[i]
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 126 {
+            push(out, c)
+        } else {
+            if c == 32 {
+                push(out, 43)
+            } else {
+                push(out, 37)
+                push(out, hex[(c as i32) / 16])
+                push(out, hex[(c as i32) % 16])
+            }
+        }
+        i = i + 1
+    }
+}
+
+/// Append the decimal text of a non-negative integer `n` onto `out`.
+pub fn append_decimal(out: &mut bytes, n: i64) {
+    if n == 0 {
+        push(out, 48)
+        return
+    }
+    var digits: bytes = seq_new()
+    var v = n
+    while v > 0 {
+        push(digits, ((v % 10) + 48) as u8)
+        v = v / 10
+    }
+    var i = len(digits) - 1
+    while i >= 0 {
+        push(out, digits[i])
+        i = i - 1
+    }
+}
+
+fn append_crlf(out: &mut bytes) {
+    push(out, 13)
+    push(out, 10)
+}
+
+// The index of the first CRLF CRLF (end of the header block) in `b`, or -1.
+fn find_header_end(b: &bytes) -> i32 {
+    let n = len(b)
+    var i = 0
+    while i + 3 < n {
+        if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// Lowercase an ASCII byte.
+fn lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+// Case-insensitive: does `buf[lo..hi)` contain the already-lowercase `needle`?
+fn ci_contains(buf: &bytes, lo: i32, hi: i32, needle: &bytes) -> bool {
+    let m = len(needle)
+    if m == 0 {
+        return true
+    }
+    var i = lo
+    while i + m <= hi {
+        var k = 0
+        var ok = true
+        while k < m && ok {
+            if lower(buf[i + k]) != needle[k] {
+                ok = false
+            }
+            k = k + 1
+        }
+        if ok {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Whether the header block `buf[lo..hi)` has a line whose name is `name` (an
+// already-lowercase needle ending in ':') and whose value contains `token`.
+fn header_line_has(buf: &bytes, lo: i32, hi: i32, name: &bytes, token: &bytes) -> bool {
+    var ls = lo
+    var found = false
+    while ls < hi && !found {
+        var le = ls
+        while le < hi && buf[le] != 13 {
+            le = le + 1
+        }
+        let m = len(name)
+        if ls + m <= le {
+            var k = 0
+            var starts = true
+            while k < m && starts {
+                if lower(buf[ls + k]) != name[k] {
+                    starts = false
+                }
+                k = k + 1
+            }
+            if starts {
+                if ci_contains(buf, ls + m, le, token) {
+                    found = true
+                }
+            }
+        }
+        ls = le + 2
+    }
+    return found
+}
+
+// The number of header lines in `buf[lo..hi)` whose name is `name` (an
+// already-lowercase needle ending in ':'), regardless of value. Used to detect
+// repeated framing headers (e.g. two `Content-Length` lines) that make the
+// request ambiguous. The request line (the first line) never matches a header
+// name, so it is not counted.
+fn header_count(buf: &bytes, lo: i32, hi: i32, name: &bytes) -> i32 {
+    var ls = lo
+    var count = 0
+    while ls < hi {
+        var le = ls
+        while le < hi && buf[le] != 13 {
+            le = le + 1
+        }
+        let m = len(name)
+        if ls + m <= le {
+            var k = 0
+            var starts = true
+            while k < m && starts {
+                if lower(buf[ls + k]) != name[k] {
+                    starts = false
+                }
+                k = k + 1
+            }
+            if starts {
+                count = count + 1
+            }
+        }
+        ls = le + 2
+    }
+    return count
+}
+
+// Drop the first `k` bytes of `b`, shifting the remainder to the front.
+fn drop_prefix(b: &mut bytes, k: i32) {
+    let _ok = std::discard_prefix(&mut *b, k)
+}
+
+// Fill `carry` until the end-of-header CRLF CRLF, or an end condition. `first` is
+// true for the first request on a connection: a no-data wait then uses `timeout_ms`
+// and reports a timeout as such; on a continuation the wait for the next request's
+// first byte is bounded by `idle_ms` and expiry (or a peer close) is reported as
+// closed. Once any byte is present the whole-header read is bounded by one absolute
+// `timeout_ms` deadline (remaining budget per `recv`). Returns the index of the
+// CRLF CRLF (>= 0), or a sentinel: `-1` closed/idle, `-2` timed out, `-3` header too
+// large. Shared by `read_request` and `read_request_body`.
+fn fill_header(c: &Conn, timeout_ms: i32, idle_ms: i32, first: bool, carry: &mut bytes) -> i32 {
+    let cap = max_header()
+    var chunk: bytes = seq_new()
+    var z = 0
+    while z < 2048 {
+        push(chunk, 0)
+        z = z + 1
+    }
+    var have = len(carry) > 0
+    var fb_ms = idle_ms
+    if first {
+        fb_ms = timeout_ms
+    }
+    let fb_deadline = monotonic_millis() + (fb_ms as i64)
+    var hdr_deadline = monotonic_millis() + (timeout_ms as i64)
+    var hdr_end = find_header_end(&*carry)
+    var over = false
+    var timed_out = false
+    var closed = false
+    var done = hdr_end >= 0
+    while !done {
+        var rt = 0
+        if have {
+            let rem = hdr_deadline - monotonic_millis()
+            if rem <= 0 {
+                timed_out = true
+                done = true
+            } else {
+                rt = rem as i32
+            }
+        } else {
+            let rem = fb_deadline - monotonic_millis()
+            if rem <= 0 {
+                if first {
+                    timed_out = true
+                } else {
+                    closed = true
+                }
+                done = true
+            } else {
+                rt = rem as i32
+            }
+        }
+        if !done {
+            let n = c_recv(c, &mut chunk, rt)
+            if n == 0 {
+                closed = true
+                done = true
+            } else {
+                if n < 0 {
+                    if have {
+                        if monotonic_millis() >= hdr_deadline {
+                            timed_out = true
+                        } else {
+                            closed = true
+                        }
+                    } else {
+                        if first {
+                            timed_out = true
+                        } else {
+                            closed = true
+                        }
+                    }
+                    done = true
+                } else {
+                    var i = 0
+                    while i < (n as i32) {
+                        push(carry, chunk[i])
+                        i = i + 1
+                    }
+                    if !have {
+                        have = true
+                        hdr_deadline = monotonic_millis() + (timeout_ms as i64)
+                    }
+                    hdr_end = find_header_end(&*carry)
+                    if hdr_end >= 0 {
+                        done = true
+                    } else {
+                        if len(carry) > cap {
+                            over = true
+                            done = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if closed {
+        return 0 - 1
+    }
+    if timed_out {
+        return 0 - 2
+    }
+    if over {
+        return 0 - 3
+    }
+    if hdr_end < 0 {
+        return 0 - 1
+    }
+    return hdr_end
+}
+
+// ---- Request-target validation (RFC 9112 section 3.2, RFC 3986) --------------------
+// Private to Granite. `parse_request_line` validates the COMPLETE target token against
+// the form its method allows before copying it to the caller; accepted targets are
+// copied byte-for-byte (no normalisation, no decoding). Forms: origin-form
+// (`/path[?query]`), absolute-form (RFC 3986 `absolute-URI`: `scheme "://" authority
+// path-abempty`, or `scheme ":"` followed by an absolute, rootless or empty path; each
+// with an optional query), CONNECT authority-form (`host:port` with a non-empty host
+// and at least one port digit, bracketed IPv6 allowed) and asterisk-form (`*`, OPTIONS
+// only). In absolute-form the host and port may be empty as RFC 3986 permits, except
+// that an `http`/`https` target must have an authority (`//`) with a non-empty host
+// (RFC 9110 section 4.2). A port may have any number of digits (leading zeros allowed);
+// for CONNECT and `http`/`https` (TCP ports) its value must not exceed 65535, while for
+// other schemes, whose port semantics Granite does not know, any digit run is accepted
+// (RFC 3986 section 3.2.3). A literal `#`, any control/space/non-ASCII byte, and the RFC 3986
+// excluded characters are never accepted, and `%` must be followed by two hex digits.
+// `[`/`]` are accepted only around an IP-literal host (IPv6 or IPvFuture); an IPv4
+// address embedded in IPv6 uses `dec-octet` (no leading zeros). A non-CONNECT target
+// such as `example.com:80` or `about:123` is a syntactically valid absolute-URI (scheme
+// `example.com` / `about`) and is accepted as absolute-form.
+
+fn tg_hex(c: u8) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+fn tg_unreserved(c: u8) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 126
+}
+
+fn tg_subdelim(c: u8) -> bool {
+    return c == 33 || c == 36 || c == 38 || c == 39 || c == 40 || c == 41 || c == 42 || c == 43 || c == 44 || c == 59 || c == 61
+}
+
+// Check `b[lo..hi)` against a component class: mode 0 = path (pchar and `/`),
+// 1 = query (path chars and `?`), 2 = reg-name host, 3 = userinfo (reg-name and `:`).
+// Every `%` must introduce two hex digits.
+fn tg_span_ok(b: &bytes, lo: i32, hi: i32, mode: i32) -> bool {
+    var i = lo
+    while i < hi {
+        let c = b[i]
+        if c == 37 {
+            if i + 2 >= hi {
+                return false
+            }
+            if !tg_hex(b[i + 1]) || !tg_hex(b[i + 2]) {
+                return false
+            }
+            i = i + 3
+        } else {
+            var ok = tg_unreserved(c) || tg_subdelim(c)
+            if mode <= 1 && (c == 58 || c == 64 || c == 47) {
+                ok = true
+            }
+            if mode == 1 && c == 63 {
+                ok = true
+            }
+            if mode == 3 && c == 58 {
+                ok = true
+            }
+            if !ok {
+                return false
+            }
+            i = i + 1
+        }
+    }
+    return true
+}
+
+// `path-abempty [ "?" query ]` over `b[lo..hi)` (the path may be empty).
+fn tg_path_query(b: &bytes, lo: i32, hi: i32) -> bool {
+    var q = lo
+    while q < hi && b[q] != 63 {
+        q = q + 1
+    }
+    if !tg_span_ok(b, lo, q, 0) {
+        return false
+    }
+    if q < hi {
+        return tg_span_ok(b, q + 1, hi, 1)
+    }
+    return true
+}
+
+// A decimal port `*DIGIT` of any width (leading zeros allowed); empty only when
+// `allow_empty`. When `tcp`, its value must be at most 65535; the value is bounded
+// while it accumulates, so a long digit run cannot overflow. Otherwise only the digit
+// syntax is checked (RFC 3986 leaves the port's type to the scheme).
+fn tg_port(b: &bytes, lo: i32, hi: i32, allow_empty: bool, tcp: bool) -> bool {
+    if hi <= lo {
+        return allow_empty
+    }
+    var v = 0
+    var i = lo
+    while i < hi {
+        if b[i] < 48 || b[i] > 57 {
+            return false
+        }
+        if tcp {
+            v = v * 10 + ((b[i] - 48) as i32)
+            if v > 65535 {
+                return false
+            }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// A dotted-quad IPv4 address (RFC 3986 `IPv4address`): four `dec-octet`s of 1-3
+// digits, each at most 255, with no leading zero in a multi-digit octet.
+fn tg_ipv4(b: &bytes, lo: i32, hi: i32) -> bool {
+    var i = lo
+    var octets = 0
+    while octets < 4 {
+        var digits = 0
+        var v = 0
+        let first = i
+        while i < hi && b[i] >= 48 && b[i] <= 57 {
+            v = v * 10 + ((b[i] - 48) as i32)
+            digits = digits + 1
+            i = i + 1
+            if digits > 3 {
+                return false
+            }
+        }
+        if digits == 0 || v > 255 {
+            return false
+        }
+        if digits > 1 && b[first] == 48 {
+            return false
+        }
+        octets = octets + 1
+        if octets < 4 {
+            if i >= hi || b[i] != 46 {
+                return false
+            }
+            i = i + 1
+        }
+    }
+    return i == hi
+}
+
+// An IPv6 address (the text between the brackets): 8 groups of 1-4 hex digits, at most
+// one `::` standing for at least one zero group, and an optional trailing dotted IPv4.
+fn tg_ipv6(b: &bytes, lo: i32, hi: i32) -> bool {
+    if hi - lo < 2 {
+        return false
+    }
+    var i = lo
+    var groups = 0
+    var dbl = false
+    var done = false
+    if b[i] == 58 {
+        if b[i + 1] != 58 {
+            return false
+        }
+        dbl = true
+        i = i + 2
+        if i == hi {
+            done = true
+        }
+    }
+    while !done {
+        var j = i
+        var dot = false
+        while j < hi && b[j] != 58 {
+            if b[j] == 46 {
+                dot = true
+            }
+            j = j + 1
+        }
+        if j == i {
+            return false
+        }
+        if dot {
+            if j != hi || !tg_ipv4(b, i, j) {
+                return false
+            }
+            groups = groups + 2
+        } else {
+            if j - i > 4 {
+                return false
+            }
+            var k = i
+            while k < j {
+                if !tg_hex(b[k]) {
+                    return false
+                }
+                k = k + 1
+            }
+            groups = groups + 1
+        }
+        if j == hi {
+            done = true
+        } else {
+            if j + 1 < hi && b[j + 1] == 58 {
+                if dbl {
+                    return false
+                }
+                dbl = true
+                i = j + 2
+                if i == hi {
+                    done = true
+                }
+            } else {
+                i = j + 1
+                if i == hi {
+                    return false
+                }
+            }
+        }
+    }
+    if dbl {
+        return groups <= 7
+    }
+    return groups == 8
+}
+
+// An IPvFuture literal (the text between the brackets):
+// `"v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )`.
+fn tg_ipvfuture(b: &bytes, lo: i32, hi: i32) -> bool {
+    if hi - lo < 4 || (b[lo] != 118 && b[lo] != 86) {
+        return false
+    }
+    var i = lo + 1
+    while i < hi && tg_hex(b[i]) {
+        i = i + 1
+    }
+    if i == lo + 1 || i >= hi || b[i] != 46 {
+        return false
+    }
+    i = i + 1
+    if i >= hi {
+        return false
+    }
+    while i < hi {
+        let c = b[i]
+        if !(tg_unreserved(c) || tg_subdelim(c) || c == 58) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// An authority `[userinfo "@"] host [":" port]` over `b[lo..hi)`. `connect` selects
+// CONNECT authority-form: no userinfo, and a non-empty host and non-empty port are
+// required. Otherwise (absolute-form) userinfo is allowed and the host and port may be
+// empty as RFC 3986 permits, unless `http` (an `http`/`https` scheme, which also limits
+// the port value to 65535 as CONNECT does). The host is a bracketed IP-literal (IPv6 or IPvFuture) or a reg-name / IPv4 address.
+fn tg_authority(b: &bytes, lo: i32, hi: i32, connect: bool, http: bool) -> bool {
+    var s = lo
+    var at = lo
+    while at < hi && b[at] != 64 {
+        at = at + 1
+    }
+    if at < hi {
+        if connect || !tg_span_ok(b, lo, at, 3) {
+            return false
+        }
+        s = at + 1
+    }
+    var host_hi = s
+    var port_lo = hi
+    var has_port = false
+    if s < hi && b[s] == 91 {
+        var rb = s
+        while rb < hi && b[rb] != 93 {
+            rb = rb + 1
+        }
+        if rb >= hi {
+            return false
+        }
+        if !tg_ipv6(b, s + 1, rb) && !tg_ipvfuture(b, s + 1, rb) {
+            return false
+        }
+        host_hi = rb + 1
+        if host_hi < hi {
+            if b[host_hi] != 58 {
+                return false
+            }
+            has_port = true
+            port_lo = host_hi + 1
+        }
+    } else {
+        while host_hi < hi && b[host_hi] != 58 {
+            host_hi = host_hi + 1
+        }
+        if host_hi == s && (connect || http) {
+            return false
+        }
+        if !tg_span_ok(b, s, host_hi, 2) {
+            return false
+        }
+        if host_hi < hi {
+            has_port = true
+            port_lo = host_hi + 1
+        }
+    }
+    if has_port {
+        let tcp = connect || http
+        return tg_port(b, port_lo, hi, !connect, tcp)
+    }
+    return !connect
+}
+
+// Is the scheme `b[lo..colon)` `http` or `https` (case-insensitive)?
+fn tg_scheme_http(b: &bytes, lo: i32, colon: i32) -> bool {
+    let n = colon - lo
+    if n != 4 && n != 5 {
+        return false
+    }
+    let name = "https"
+    var i = 0
+    while i < n {
+        var c = b[lo + i]
+        if c >= 65 && c <= 90 {
+            c = c + 32
+        }
+        if c != name[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// The index of the `:` ending a valid scheme (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`)
+// at the start of `b[lo..hi)`, or -1.
+fn tg_scheme_end(b: &bytes, lo: i32, hi: i32) -> i32 {
+    if lo >= hi {
+        return 0 - 1
+    }
+    let f = b[lo]
+    if !((f >= 65 && f <= 90) || (f >= 97 && f <= 122)) {
+        return 0 - 1
+    }
+    var i = lo + 1
+    while i < hi {
+        let c = b[i]
+        if c == 58 {
+            return i
+        }
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46
+        if !ok {
+            return 0 - 1
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// absolute-form (RFC 3986 `absolute-URI`): `scheme "://" authority path-abempty`, or
+// `scheme ":"` followed by `path-absolute` / `path-rootless` / `path-empty`; then an
+// optional `?query`. An `http`/`https` target must take the authority branch.
+fn tg_absolute(b: &bytes, lo: i32, hi: i32) -> bool {
+    let colon = tg_scheme_end(b, lo, hi)
+    if colon < 0 {
+        return false
+    }
+    let rest = colon + 1
+    let http = tg_scheme_http(b, lo, colon)
+    if rest + 1 < hi && b[rest] == 47 && b[rest + 1] == 47 {
+        let a_lo = rest + 2
+        var a_hi = a_lo
+        while a_hi < hi && b[a_hi] != 47 && b[a_hi] != 63 {
+            a_hi = a_hi + 1
+        }
+        if !tg_authority(b, a_lo, a_hi, false, http) {
+            return false
+        }
+        return tg_path_query(b, a_hi, hi)
+    }
+    // No authority: `http`/`https` require one (RFC 9110 section 4.2).
+    if http {
+        return false
+    }
+    // `//` was handled above, so the rest is path-absolute, path-rootless or path-empty.
+    return tg_path_query(b, rest, hi)
+}
+
+// Does `b[0..n)` equal the ASCII `name` exactly (methods are case-sensitive)?
+fn tg_method_is(b: &bytes, n: i32, name: &str) -> bool {
+    if n != len(name) {
+        return false
+    }
+    var i = 0
+    while i < n {
+        if b[i] != name[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Validate the target `b[lo..hi)` against the form allowed for the method `b[0..mlen)`.
+fn tg_valid(b: &bytes, lo: i32, hi: i32, mlen: i32) -> bool {
+    if lo >= hi {
+        return false
+    }
+    let m_connect = "CONNECT"
+    if tg_method_is(b, mlen, &m_connect) {
+        return tg_authority(b, lo, hi, true, true)
+    }
+    if b[lo] == 47 {
+        return tg_path_query(b, lo, hi)
+    }
+    if b[lo] == 42 {
+        let m_options = "OPTIONS"
+        return hi - lo == 1 && tg_method_is(b, mlen, &m_options)
+    }
+    return tg_absolute(b, lo, hi)
+}
+
+// RFC 9110 `tchar`.
+fn rl_tchar(c: u8) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 || c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126
+}
+
+// Is `b[0..n)` a non-empty RFC 9110 token (the method)?
+fn rl_method_token(b: &bytes, n: i32) -> bool {
+    var i = 0
+    while i < n {
+        if !rl_tchar(b[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return n > 0
+}
+
+// Is `b[lo..hi)` exactly `HTTP/1.0` or `HTTP/1.1` (case-sensitive)?
+fn rl_version_ok(b: &bytes, lo: i32, hi: i32) -> bool {
+    if hi - lo != 8 {
+        return false
+    }
+    if b[lo] != 72 || b[lo + 1] != 84 || b[lo + 2] != 84 || b[lo + 3] != 80 || b[lo + 4] != 47 || b[lo + 5] != 49 || b[lo + 6] != 46 {
+        return false
+    }
+    return b[lo + 7] == 48 || b[lo + 7] == 49
+}
+
+// Validate the header fields in `b[start..hdr_end)` (`b[hdr_end]` is the CR of the
+// final CRLF CRLF). Each line must be `field-name ":" value` with a non-empty token
+// name (so no whitespace before the colon and no obsolete line folding, which would
+// start with SP/HTAB), terminated by CRLF with no bare CR or LF, and a value free of
+// control bytes other than HTAB (obs-text >= 0x80 is allowed).
+fn hdr_fields_valid(b: &bytes, start: i32, hdr_end: i32) -> bool {
+    var ls = start
+    while ls <= hdr_end {
+        var le = ls
+        while le < hdr_end && b[le] != 13 {
+            le = le + 1
+        }
+        if b[le] != 13 || b[le + 1] != 10 {
+            return false
+        }
+        var p = ls
+        while p < le && b[p] != 58 {
+            if !rl_tchar(b[p]) {
+                return false
+            }
+            p = p + 1
+        }
+        if p == ls || p >= le {
+            return false
+        }
+        p = p + 1
+        while p < le {
+            let c = b[p]
+            if c == 127 || (c < 32 && c != 9) {
+                return false
+            }
+            p = p + 1
+        }
+        ls = le + 2
+    }
+    return true
+}
+
+// Parse the request line `carry[0..hdr_end)`: METHOD SP TARGET SP VERSION, filling
+// `method_out` and `target_out`. Returns the index of the request line's terminating
+// CR (the `line_end` used for version matching), or `-1` if the line is malformed
+// (a space-separated field is missing, or the complete target token is not valid for
+// the method's allowed form per `tg_valid`; nothing is copied then). Shared by `read_request`/`read_request_body`.
+fn parse_request_line(carry: &bytes, hdr_end: i32, method_out: &mut bytes, target_out: &mut bytes) -> i32 {
+    let line_end = request_line_check(carry, hdr_end)
+    if line_end < 0 {
+        return 0 - 1
+    }
+    // Header field syntax is validated here, before any framing classification, so
+    // both readers reject malformed fields identically.
+    if !hdr_fields_valid(carry, line_end + 2, hdr_end) {
+        return 0 - 1
+    }
+    let sp1 = request_line_method_end(carry, line_end)
+    var sp2 = sp1 + 1
+    while sp2 < line_end && carry[sp2] != 32 {
+        sp2 = sp2 + 1
+    }
+    var i2 = 0
+    while i2 < sp1 {
+        push(method_out, carry[i2])
+        i2 = i2 + 1
+    }
+    var i3 = sp1 + 1
+    while i3 < sp2 {
+        push(target_out, carry[i3])
+        i3 = i3 + 1
+    }
+    return line_end
+}
+
+// Index of the first space in the request line `carry[0..line_end)` (the end of the
+// method token); `line_end` if there is none.
+fn request_line_method_end(carry: &bytes, line_end: i32) -> i32 {
+    var sp1 = 0
+    while sp1 < line_end && carry[sp1] != 32 {
+        sp1 = sp1 + 1
+    }
+    return sp1
+}
+
+// Validate ONLY the request line of `carry[0..hdr_end)` (not the header fields):
+// returns the index of its terminating CR, or `-1` if it is malformed. Nothing is
+// copied. A non-negative result is what makes the method a validated request-line
+// method.
+fn request_line_check(carry: &bytes, hdr_end: i32) -> i32 {
+    var line_end = 0
+    while line_end < hdr_end && carry[line_end] != 13 {
+        line_end = line_end + 1
+    }
+    var sp1 = 0
+    while sp1 < line_end && carry[sp1] != 32 {
+        sp1 = sp1 + 1
+    }
+    if sp1 >= line_end {
+        return 0 - 1
+    }
+    var sp2 = sp1 + 1
+    while sp2 < line_end && carry[sp2] != 32 {
+        sp2 = sp2 + 1
+    }
+    if sp2 >= line_end {
+        return 0 - 1
+    }
+    if sp1 == 0 || !rl_method_token(carry, sp1) {
+        return 0 - 1
+    }
+    if !tg_valid(carry, sp1 + 1, sp2, sp1) {
+        return 0 - 1
+    }
+    // The version is the whole remainder of the line: exactly `HTTP/1.0` or
+    // `HTTP/1.1` (a second space, a different version or trailing bytes are malformed),
+    // and the line must end in CRLF (no bare CR).
+    if !rl_version_ok(carry, sp2 + 1, line_end) {
+        return 0 - 1
+    }
+    if carry[line_end + 1] != 10 {
+        return 0 - 1
+    }
+    return line_end
+}
+
+// The single `Content-Length` value in the header block `buf[lo..hi)`: the
+// non-negative decimal value when exactly one `Content-Length` header carries a
+// valid non-negative decimal; `-1` if there is no such header; `-2` if the value is
+// not a valid non-negative decimal (or is absurdly large). The caller first checks
+// (via `header_count`) that there is exactly one, so `-1` is not expected here.
+fn single_content_length(buf: &bytes, lo: i32, hi: i32) -> i64 {
+    let s_cl = "content-length:"
+    var name = to_bytes(s_cl)
+    let m = len(name)
+    var ls = lo
+    var vlo = 0 - 1
+    var vhi = 0 - 1
+    while ls < hi {
+        var le = ls
+        while le < hi && buf[le] != 13 {
+            le = le + 1
+        }
+        if ls + m <= le {
+            var k = 0
+            var starts = true
+            while k < m && starts {
+                if lower(buf[ls + k]) != name[k] {
+                    starts = false
+                }
+                k = k + 1
+            }
+            if starts {
+                vlo = ls + m
+                vhi = le
+            }
+        }
+        ls = le + 2
+    }
+    if vlo < 0 {
+        return 0 - 1
+    }
+    // Trim surrounding spaces/tabs from the value.
+    var i = vlo
+    while i < vhi && (buf[i] == 32 || buf[i] == 9) {
+        i = i + 1
+    }
+    var j = vhi
+    while j > i && (buf[j - 1] == 32 || buf[j - 1] == 9) {
+        j = j - 1
+    }
+    if i >= j {
+        return 0 - 2
+    }
+    // Reject absurd lengths early (well above any sane `max_body`, which is i32).
+    let absurd: i64 = 2147483647
+    var v: i64 = 0
+    var p = i
+    while p < j {
+        let ch = buf[p]
+        if ch < 48 || ch > 57 {
+            return 0 - 2
+        }
+        v = v * 10 + ((ch - 48) as i64)
+        if v > absurd {
+            return 0 - 2
+        }
+        p = p + 1
+    }
+    return v
+}
+
+/// Read the next request on a connection into the persistent `carry` buffer. For
+/// bodyless keep-alive: `carry` retains any bytes already received past the
+/// previous request (so a pipelined request arriving in the same read is handled
+/// without another `recv`). `first` is true for the first request on a connection.
+/// Between requests the wait for the next request's first byte is bounded by
+/// `idle_ms`; once bytes arrive the whole header read is bounded by `timeout_ms`
+/// (one absolute deadline, remaining budget per `recv`). On a well-formed request
+/// it fills `method_out`/`target_out`, removes the request from `carry`, and
+/// returns:
+///   `200` — a bodyless HTTP/1.1 GET the connection MAY keep alive;
+///   `205` — well-formed but must CLOSE after responding (a single framed body,
+///           the request is HTTP/1.0, or the client sent `Connection: close`);
+///   `431` — the header block exceeds `max_header()`;
+///   `408` — the (first-request) header read passed its deadline;
+///   `400` — a malformed request line, or ambiguous body framing (see below);
+///   `0`   — idle past `idle_ms` or the peer closed (send no response; just close).
+pub fn read_request(c: &Conn, timeout_ms: i32, idle_ms: i32, first: bool, carry: &mut bytes, method_out: &mut bytes, target_out: &mut bytes) -> i32 {
+    let cap = max_header()
+    let fh = fill_header(c, timeout_ms, idle_ms, first, &mut *carry)
+    if fh == 0 - 1 {
+        return 0
+    }
+    if fh == 0 - 2 {
+        return 408
+    }
+    if fh == 0 - 3 {
+        return 431
+    }
+    let hdr_end = fh
+    if hdr_end > cap {
+        return 431
+    }
+    let line_end = parse_request_line(&*carry, hdr_end, &mut *method_out, &mut *target_out)
+    if line_end < 0 {
+        drop_prefix(&mut *carry, hdr_end + 4)
+        return 400
+    }
+    // Keep-alive eligibility: HTTP/1.1 request line, no Connection: close, and no
+    // framed body (we do not consume bodies, so a body means we cannot find the
+    // next request — close). The version was validated as a discrete field
+    // (`HTTP/1.0` or `HTTP/1.1`), so its last byte decides.
+    let v11 = carry[line_end - 1] == 49
+    let s_conn = "connection:"
+    var n_conn = to_bytes(s_conn)
+    let s_close = "close"
+    var n_close = to_bytes(s_close)
+    let wants_close = header_line_has(&*carry, 0, hdr_end, &n_conn, &n_close)
+    let s_cl = "content-length:"
+    var n_cl = to_bytes(s_cl)
+    let s_te = "transfer-encoding:"
+    var n_te = to_bytes(s_te)
+    let cl_n = header_count(&*carry, 0, hdr_end, &n_cl)
+    let te_n = header_count(&*carry, 0, hdr_end, &n_te)
+    // Ambiguous body framing: Transfer-Encoding together with Content-Length, or a
+    // repeated Content-Length / Transfer-Encoding. We never consume bodies, so we
+    // could not find where the next request begins; worse, a smuggled request can
+    // hide behind conflicting framing. Reject (400) and close WITHOUT serving the
+    // resource — the carry (any pipelined bytes) is discarded on close, so those
+    // bytes are never parsed as a second request.
+    let ambiguous = (te_n > 0 && cl_n > 0) || cl_n > 1 || te_n > 1
+    // A single, unambiguous framed body is well-formed but still unkeepable (we do
+    // not read the body), so it is served then closed (205).
+    let has_body = cl_n > 0 || te_n > 0
+    drop_prefix(&mut *carry, hdr_end + 4)
+    if ambiguous {
+        return 400
+    }
+    if v11 && !wants_close && !has_body {
+        return 200
+    }
+    return 205
+}
+
+// Read exactly `clen` body bytes into `body_out`, taking what is already in `carry`
+// and then `recv`ing the rest, all bounded by ONE absolute deadline (`timeout_ms`,
+// remaining budget per `recv`). Exactly `clen` bytes are moved into `body_out`; any
+// bytes in `carry` beyond `clen` (a pipelined next request) are preserved in
+// `carry`. Returns `0` on success; `408` if the body read passed its deadline; `0`
+// is also returned on a peer close before `clen` bytes (a truncated body) — in both
+// non-success cases the caller closes without invoking the handler. Never allocates
+// based on `clen`: the caller enforces the size limit before calling this.
+fn read_body_exact(c: &Conn, timeout_ms: i32, clen: i64, carry: &mut bytes, body_out: &mut bytes) -> i32 {
+    var chunk: bytes = seq_new()
+    var z = 0
+    while z < 2048 {
+        push(chunk, 0)
+        z = z + 1
+    }
+    let deadline = monotonic_millis() + (timeout_ms as i64)
+    var enough = (len(carry) as i64) >= clen
+    while !enough {
+        let rem = deadline - monotonic_millis()
+        if rem <= 0 {
+            return 408
+        }
+        let n = c_recv(c, &mut chunk, rem as i32)
+        if n == 0 {
+            return 0 - 1
+        }
+        if n < 0 {
+            if monotonic_millis() >= deadline {
+                return 408
+            }
+            return 0 - 1
+        }
+        var i = 0
+        while i < (n as i32) {
+            push(carry, chunk[i])
+            i = i + 1
+        }
+        enough = (len(carry) as i64) >= clen
+    }
+    let cl = clen as i32
+    var k = 0
+    while k < cl {
+        push(body_out, carry[k])
+        k = k + 1
+    }
+    drop_prefix(&mut *carry, cl)
+    return 0
+}
+
+/// Whether a reader can run on `carry` without waiting for input (ADR 0210),
+/// for a single-process event loop that receives a connection's bytes into
+/// `carry` itself. `max_body` is the limit the reader will be given; with
+/// `read_request`, which reads no bodies, pass 0. Returns:
+///   `0`   — more bytes are needed: the header is incomplete, or a valid
+///           `Content-Length` body within `max_body` is not all buffered;
+///   `1`   — a reader called now returns without waiting: a whole request
+///           is buffered, or the header alone decides a rejection (`400`,
+///           `413`, or a `431` header block ending past `max_header()`);
+///   `431` — no header end yet, and `carry` is more than 3 bytes longer
+///           than `max_header()`, so any header end still to come lies past
+///           the limit: answer 431 and close. (A reader would wait for more
+///           input before reporting it.)
+/// It only inspects `carry`; it reads nothing and changes nothing. Pass the
+/// reader the same `max_body`, with `first` true for the connection's first
+/// request. After a reader returns a kept-alive request, call this again
+/// before waiting for input: `carry` may already hold the next request.
+/// Plaintext connections only: with TLS the loop does not see the bytes.
+pub fn buffered_request_ready(carry: &bytes, max_body: i32) -> i32 {
+    let cap = max_header()
+    let hdr_end = find_header_end(carry)
+    if hdr_end < 0 {
+        // A partial CR LF CR at the end can still complete a header ending
+        // at the cap, so 431 is certain only past `cap + 3` (review AK).
+        if len(carry) > cap + 3 {
+            return 431
+        }
+        return 0
+    }
+    if hdr_end > cap {
+        return 1
+    }
+    var method: bytes = seq_new()
+    var target: bytes = seq_new()
+    if parse_request_line(carry, hdr_end, &mut method, &mut target) < 0 {
+        return 1
+    }
+    let s_cl = "content-length:"
+    var n_cl = to_bytes(s_cl)
+    let s_te = "transfer-encoding:"
+    var n_te = to_bytes(s_te)
+    let cl_n = header_count(carry, 0, hdr_end, &n_cl)
+    let te_n = header_count(carry, 0, hdr_end, &n_te)
+    if te_n > 0 || cl_n != 1 {
+        return 1
+    }
+    let clen = single_content_length(carry, 0, hdr_end)
+    if clen < 0 || clen > (max_body as i64) {
+        return 1
+    }
+    if ((len(carry) - (hdr_end + 4)) as i64) >= clen {
+        return 1
+    }
+    return 0
+}
+
+/// Read the next request on a connection INCLUDING a bounded fixed-length body, for
+/// a consumer that handles request bodies (e.g. a loopback echo endpoint). Like
+/// `read_request`, but a single valid `Content-Length` within `max_body` is read:
+/// the body is consumed into `body_out` under one whole-body deadline (`timeout_ms`),
+/// exactly `Content-Length` bytes are taken, and any following bytes (a pipelined
+/// next request) are preserved in `carry`. The size limit is checked BEFORE the body
+/// is read, so an oversized declared length allocates nothing. Returns:
+///   `200` — a bodyless HTTP/1.1 GET the connection MAY keep alive (`body_out` empty);
+///   `205` — bodyless but must CLOSE (HTTP/1.0 or `Connection: close`);
+///   `206` — a body was read into `body_out`; the connection MAY keep alive
+///           (HTTP/1.1, no `Connection: close`);
+///   `207` — a body was read into `body_out`; CLOSE after responding;
+///   `413` — the declared `Content-Length` exceeds `max_body` (close; no body read);
+///   `431` — the header block exceeds `max_header()`;
+///   `408` — the header read, or the body read, passed its deadline (close);
+///   `400` — malformed, ambiguous framing (TE+CL or repeated), an invalid
+///           `Content-Length`, or a `Transfer-Encoding` (chunked) body — chunked
+///           decoding is out of scope for this slice (close);
+///   `0`   — idle past `idle_ms`, the peer closed, or the body was truncated (close;
+///           send no response).
+pub fn read_request_body(c: &Conn, timeout_ms: i32, idle_ms: i32, first: bool, max_body: i32, carry: &mut bytes, method_out: &mut bytes, target_out: &mut bytes, body_out: &mut bytes) -> i32 {
+    let o = read_outcome(c, timeout_ms, idle_ms, first, max_body, &mut *carry)
+    // Compatibility adapter: the legacy output buffers receive exactly what the
+    // legacy reader produced — method/target whenever the head parsed (even if the
+    // read was then rejected), and the body only for a complete read.
+    append_bytes(&mut *method_out, &o.method)
+    append_bytes(&mut *target_out, &o.target)
+    append_bytes(&mut *body_out, &o.body)
+    return o.code
+}
+
+// The parser-owned result of ONE read. Private to Granite (not `pub`, so no other
+// module can name, construct or modify it) and constructed only by `read_outcome`
+// through `outcome_accepted` / `outcome_rejected`, so a verdict can never be paired
+// with facts from a different read.
+//   `code`         — the legacy status code of the read (see `read_request_body`).
+//   `accepted`     — true ONLY for a complete read with legacy code 200/205/206/207.
+//                    `method`/`target`/`body` are the accepted request's facts only
+//                    when `accepted`; otherwise they hold just what the legacy
+//                    reader left in its output buffers (head bytes after a
+//                    successful head parse; never a body).
+//   `keep`         — parser-derived disposition: true = the connection MAY be kept
+//                    alive (200/206); false = close. Never true for a rejected read.
+//   `method_class` — validated REQUEST-LINE method, independent of acceptance:
+//                    0 = none validated (malformed line, no/partial read, timeout,
+//                    oversized header), 1 = `HEAD`, 2 = another validated method.
+struct ReadOutcome {
+    code: i32,
+    accepted: bool,
+    keep: bool,
+    method_class: i32,
+    method: bytes,
+    target: bytes,
+    body: bytes,
+    cookie: bytes,
+    content_type: ContentType,
+    headers: bytes,
+}
+
+struct ContentType {
+    value: bytes,
+    count: i32,
+}
+
+fn outcome_rejected(code: i32, method_class: i32, method: bytes, target: bytes) -> ReadOutcome {
+    var body: bytes = seq_new()
+    var cookie: bytes = seq_new()
+    return ReadOutcome { code: code, accepted: false, keep: false, method_class: method_class, method: method, target: target, body: body, cookie: cookie, content_type: ContentType { value: seq_new(), count: 0 }, headers: seq_new() }
+}
+
+fn outcome_accepted(code: i32, keep: bool, method_class: i32, method: bytes, target: bytes, body: bytes, cookie: bytes, content_type: ContentType, headers: bytes) -> ReadOutcome {
+    return ReadOutcome { code: code, accepted: true, keep: keep, method_class: method_class, method: method, target: target, body: body, cookie: cookie, content_type: content_type, headers: headers }
+}
+
+// 0 = no validated method, 1 = `HEAD`, 2 = another validated method, for the
+// request line `carry[0..line_end)` already accepted by `request_line_check`.
+fn request_line_method_class(carry: &bytes, line_end: i32) -> i32 {
+    let sp1 = request_line_method_end(carry, line_end)
+    let m_head = "HEAD"
+    if tg_method_is(carry, sp1, &m_head) {
+        return 1
+    }
+    return 2
+}
+
+// The request-line class of a header read that FAILED before its header block
+// completed (timeout or oversized header — `read_outcome` reports class 0 there and
+// leaves the unconsumed head bytes in `carry`): when `carry` begins with a complete
+// first line (`... CR LF`) that `request_line_check` accepts, its method class;
+// otherwise 0 (no validated method). Inspects `carry` only; changes nothing. Used by
+// the typed layer to frame a failure answer; the legacy codes are unaffected.
+fn partial_method_class(carry: &bytes) -> i32 {
+    let n = len(carry)
+    var cr = 0
+    while cr < n && carry[cr] != 13 {
+        cr = cr + 1
+    }
+    if cr + 1 >= n {
+        return 0
+    }
+    let rl_end = request_line_check(carry, cr)
+    if rl_end < 0 {
+        return 0
+    }
+    return request_line_method_class(carry, rl_end)
+}
+
+// One read, producing a `ReadOutcome` (the logic and ordering of the legacy
+// `read_request_body`, unchanged).
+fn read_outcome(c: &Conn, timeout_ms: i32, idle_ms: i32, first: bool, max_body: i32, carry: &mut bytes) -> ReadOutcome {
+    let cap = max_header()
+    var method: bytes = seq_new()
+    var target: bytes = seq_new()
+    let fh = fill_header(c, timeout_ms, idle_ms, first, &mut *carry)
+    if fh == 0 - 1 {
+        return outcome_rejected(0, 0, method, target)
+    }
+    if fh == 0 - 2 {
+        return outcome_rejected(408, 0, method, target)
+    }
+    if fh == 0 - 3 {
+        return outcome_rejected(431, 0, method, target)
+    }
+    let hdr_end = fh
+    if hdr_end > cap {
+        return outcome_rejected(431, 0, method, target)
+    }
+    // Request line first (it alone validates the method), then the header fields.
+    var mclass = 0
+    let rl_end = request_line_check(&*carry, hdr_end)
+    if rl_end >= 0 {
+        mclass = request_line_method_class(&*carry, rl_end)
+    }
+    let line_end = parse_request_line(&*carry, hdr_end, &mut method, &mut target)
+    if line_end < 0 {
+        drop_prefix(&mut *carry, hdr_end + 4)
+        return outcome_rejected(400, mclass, method, target)
+    }
+    // Version validated as a discrete field by `parse_request_line`.
+    let v11 = carry[line_end - 1] == 49
+    let s_conn = "connection:"
+    var n_conn = to_bytes(s_conn)
+    let s_close = "close"
+    var n_close = to_bytes(s_close)
+    let wants_close = header_line_has(&*carry, 0, hdr_end, &n_conn, &n_close)
+    let s_cl = "content-length:"
+    var n_cl = to_bytes(s_cl)
+    let s_te = "transfer-encoding:"
+    var n_te = to_bytes(s_te)
+    let cl_n = header_count(&*carry, 0, hdr_end, &n_cl)
+    let te_n = header_count(&*carry, 0, hdr_end, &n_te)
+    let keep = v11 && !wants_close
+    let cookie = cookie_header(&*carry, 0, hdr_end)
+    let content_type = content_type_header(&*carry, 0, hdr_end)
+    // Ambiguous framing (TE+CL, or a repeated framing header): reject and close, so
+    // a request smuggled behind conflicting framing is never parsed.
+    if (te_n > 0 && cl_n > 0) || cl_n > 1 || te_n > 1 {
+        drop_prefix(&mut *carry, hdr_end + 4)
+        return outcome_rejected(400, mclass, method, target)
+    }
+    // A Transfer-Encoding body is chunked; this slice does not decode it: reject.
+    if te_n > 0 {
+        drop_prefix(&mut *carry, hdr_end + 4)
+        return outcome_rejected(400, mclass, method, target)
+    }
+    var headers: bytes = seq_new()
+    var header_pos = line_end + 2
+    while header_pos < hdr_end {
+        push(headers, carry[header_pos])
+        header_pos = header_pos + 1
+    }
+    if cl_n == 0 {
+        // Bodyless: same as read_request.
+        drop_prefix(&mut *carry, hdr_end + 4)
+        var empty: bytes = seq_new()
+        if keep {
+            return outcome_accepted(200, true, mclass, method, target, empty, cookie, content_type, headers)
+        }
+        return outcome_accepted(205, false, mclass, method, target, empty, cookie, content_type, headers)
+    }
+    // Exactly one Content-Length: validate its value.
+    let clen = single_content_length(&*carry, 0, hdr_end)
+    if clen < 0 {
+        drop_prefix(&mut *carry, hdr_end + 4)
+        return outcome_rejected(400, mclass, method, target)
+    }
+    // Enforce the body-size limit BEFORE reading or allocating the body.
+    if clen > (max_body as i64) {
+        drop_prefix(&mut *carry, hdr_end + 4)
+        return outcome_rejected(413, mclass, method, target)
+    }
+    // Drop the header; `carry` now begins at the body (and any pipelined bytes).
+    drop_prefix(&mut *carry, hdr_end + 4)
+    var body: bytes = seq_new()
+    let br = read_body_exact(c, timeout_ms, clen, &mut *carry, &mut body)
+    if br == 0 - 1 {
+        return outcome_rejected(0, mclass, method, target)
+    }
+    if br != 0 {
+        return outcome_rejected(br, mclass, method, target)
+    }
+    if keep {
+        return outcome_accepted(206, true, mclass, method, target, body, cookie, content_type, headers)
+    }
+    return outcome_accepted(207, false, mclass, method, target, body, cookie, content_type, headers)
+}
+
+// Write the whole buffer, looping over partial writes, bounded by one absolute
+// `deadline` (monotonic millis). Before each `send` the remaining time to the
+// deadline is recomputed and set as the send timeout, so a slow reader that keeps
+// a partial-write loop inching forward cannot extend the write past the deadline:
+// once it passes, the write stops with an error. Returns 0, or -1 on a write
+// error, a disconnect, or the deadline.
+fn write_all_deadline(c: &Conn, buf: &bytes, deadline: i64) -> i32 {
+    let total = len(buf)
+    var off = 0
+    while off < total {
+        let remaining = deadline - monotonic_millis()
+        if remaining <= 0 {
+            return 0 - 1
+        }
+        let w = c_send(c, buf, off, total - off, remaining as i32)
+        if w <= 0 {
+            return 0 - 1
+        }
+        off = off + (w as i32)
+    }
+    return 0
+}
+
+/// Cap a connection's send buffer (SO_SNDBUF) so a slow-reading client makes the
+/// write block, and so reach its deadline, after a bounded amount in flight — a
+/// server-tuning/diagnostic knob for exercising and bounding large writes.
+pub fn set_send_buffer(c: &Conn, bytes: i32) -> i32 {
+    return set_sndbuf(c.fd, bytes)
+}
+
+/// Write a complete HTTP/1.1 response: the status line (`status` + `reason`), a
+/// `Content-Type`, a `Content-Length` computed from `body`, `Connection: close`,
+/// the blank line, then `body`. The whole response — header block and body — is
+/// written under ONE absolute deadline of `timeout_ms` (not merely a per-`send`
+/// timeout): the remaining budget is recomputed before each `send`, so a client
+/// that reads slowly cannot keep a partial-write loop alive past the deadline,
+/// and a disconnect mid-write returns an error rather than a signal. `keep` emits
+/// `Connection: keep-alive` (the caller then reads the next request on the same
+/// socket) or `Connection: close`. Returns 0 on success, `-1` on a write
+/// error or timeout, or `-2` — with NOTHING written — when `status` is not a
+/// three-digit code (100..999) or `reason`/`content_type` is not a valid field
+/// value (visible ASCII, SP and HTAB only, no leading or trailing blank). A CR
+/// or LF there would otherwise inject response headers or split the response.
+pub fn respond(c: &Conn, timeout_ms: i32, status: i32, reason: &str, content_type: &str, body: &bytes, keep: bool) -> i32 {
+    if status < 100 || status > 999 || !text_value_ok(reason) || !text_value_ok(content_type) {
+        return 0 - 2
+    }
+    let deadline = monotonic_millis() + (timeout_ms as i64)
+    var head: bytes = seq_new()
+    let proto = "HTTP/1.1 "
+    append_str(&mut head, &proto)
+    append_decimal(&mut head, status as i64)
+    let sp = " "
+    append_str(&mut head, &sp)
+    append_str(&mut head, reason)
+    append_crlf(&mut head)
+    let ct = "Content-Type: "
+    append_str(&mut head, &ct)
+    append_str(&mut head, content_type)
+    append_crlf(&mut head)
+    let cl = "Content-Length: "
+    append_str(&mut head, &cl)
+    append_decimal(&mut head, len(body) as i64)
+    append_crlf(&mut head)
+    let connk = "Connection: keep-alive"
+    let connc = "Connection: close"
+    if keep {
+        append_str(&mut head, &connk)
+    } else {
+        append_str(&mut head, &connc)
+    }
+    append_crlf(&mut head)
+    append_crlf(&mut head)
+    let rh = write_all_deadline(c, &head, deadline)
+    if rh != 0 {
+        return rh
+    }
+    return write_all_deadline(c, body, deadline)
+}
+
+// ==== Typed request / exact-route / typed response layer ===========================
+// A thin layer over the private `read_outcome` reader and the whole-response write
+// deadline. It adds no parsing: the shared parser alone decides acceptance and the
+// connection disposition; a `Request` exists only for a COMPLETE accepted read.
+//
+// Cave has no field-level privacy: any module holding a `Request` may assign its
+// fields. Granite therefore never makes a decision from a caller-writable field
+// AFTER the read returns:
+//   * the route is selected INSIDE `read_typed_request`, from the parser's own
+//     method and target, before the value reaches the caller;
+//   * the facts the writers act on (disposition, HEAD/CONNECT class, failure code)
+//     are held in the Granite-private enums `Framing` and `Verdict`. Another module
+//     cannot name either enum, so it cannot construct a value of it, and an enum
+//     payload has no in-place assignment, so it cannot edit one. The most a caller
+//     can do is copy a whole genuine value from a DIFFERENT read — equivalent to
+//     passing that other read's `Request`/`ReadFailure` to the writer, which no API
+//     without connection-bound state can prevent (README "Trust boundary").
+// The `method`/`target`/`body` fields are the caller's copies; Granite never reads
+// them again.
+
+// The framing facts of ONE accepted read, as the shared parser produced them:
+// `Exchange(keep, method_class, connect)` — `keep` is the parser-derived disposition
+// (true only for legacy 200/206), `method_class` the request-line class (1 = `HEAD`,
+// 2 = other), `connect` whether the method is exactly `CONNECT`. Private.
+enum Framing {
+    Exchange(bool, i32, bool),
+}
+
+// The verdict of ONE failed read: `Silent` for legacy code 0 (idle, peer close,
+// truncated body: no response may be sent), or `Answer(code, method_class)` for
+// 400/408/413/431 with the parser's request-line class (0 = none validated,
+// 1 = `HEAD`, 2 = another validated method). Private.
+enum Verdict {
+    Silent,
+    Answer(i32, i32),
+}
+
+/// A request Granite's shared parser accepted completely (legacy code
+/// 200/205/206/207), with its route already selected. Read it with `request_route`,
+/// `request_method`, `request_target`, `request_body` and `request_keep`. Only
+/// `read_typed_request` produces one (its `framing` has a Granite-private type).
+pub struct Request {
+    method: bytes,
+    target: bytes,
+    body: bytes,
+    cookie: bytes,
+    content_type: ContentType,
+    headers: bytes,
+    route: RouteMatch,
+    captures: [PathCapture],
+    framing: Framing,
+    // Set at read time when no route matched: see `request_allowed_methods`.
+    allow: bytes,
+}
+
+/// A read that did not produce a request (see `read_typed_request`). Its code is
+/// `failure_code`; it is answered (if at all) with `send_failure_response`. Only
+/// `read_typed_request` produces one (its `verdict` has a Granite-private type).
+pub struct ReadFailure {
+    verdict: Verdict,
+}
+
+/// The result of `read_typed_request`: `Ready` carries a completely accepted request;
+/// `Failed` carries a read that did not produce one. A failed read never yields a
+/// `Request`, so it is never routed and can never reach `send_response`.
+pub enum ReadResult {
+    Ready(Request),
+    Failed(ReadFailure),
+}
+
+/// One entry of an ordered route table: an exact `method` and an exact request
+/// `target` (byte-for-byte, query string included), mapped to the caller's `id`.
+pub struct Route {
+    method: bytes,
+    target: bytes,
+    id: i32,
+}
+
+/// The route selected for an accepted request: the `id` of the first matching route,
+/// or `NoMatch`.
+pub enum RouteMatch {
+    NoMatch,
+    Matched(i32),
+}
+
+/// Append a route to the END of `table` (the table is searched in insertion order).
+pub fn add_route(table: &mut [Route], method: &str, target: &str, id: i32) {
+    var m: bytes = seq_new()
+    append_str(&mut m, method)
+    var t: bytes = seq_new()
+    append_str(&mut t, target)
+    push(*table, Route { method: m, target: t, id: id })
+}
+
+// Exact route selection: the FIRST entry of `table` (in order) whose method and
+// target both equal `method`/`target` byte-for-byte; `NoMatch` otherwise.
+fn route_for(table: &[Route], method: &bytes, target: &bytes) -> RouteMatch {
+    let n = len(*table)
+    var i = 0
+    while i < n {
+        let r = &table[i]
+        if bytes_eq(&r.method, method) && bytes_eq(&r.target, target) {
+            return RouteMatch::Matched(r.id)
+        }
+        i = i + 1
+    }
+    return RouteMatch::NoMatch
+}
+
+/// Read the next request exactly as `read_request_body` does (same `carry` handling,
+/// header and body limits, deadlines and codes) and return it as a typed result.
+/// For an ACCEPTED read only, the route is selected here from the parser's own method
+/// and target: the FIRST entry of `routes` (in table order) whose method and target
+/// both equal the request's byte-for-byte. Matching is exact and case-sensitive; the
+/// query string participates (`/a?x=1` matches only a route for `/a?x=1`, never
+/// `/a`); there are no patterns, prefixes or decoding. A later duplicate of an
+/// earlier (method, target) pair is never selected; no match is the explicit
+/// `RouteMatch::NoMatch`. A failed read is never routed. The accepted
+/// method/target/body are copied once out of the parser's result (bounded by
+/// `max_header()` and `max_body`).
+pub fn read_typed_request(c: &Conn, timeout_ms: i32, idle_ms: i32, first: bool, max_body: i32, carry: &mut bytes, routes: &[Route]) -> ReadResult {
+    let o = read_outcome(c, timeout_ms, idle_ms, first, max_body, &mut *carry)
+    if !o.accepted {
+        if o.code == 0 {
+            return ReadResult::Failed(ReadFailure { verdict: Verdict::Silent })
+        }
+        var mclass = o.method_class
+        // A header-phase 408/431 validated no line in `read_outcome`, but a complete
+        // first line may already be in `carry` (a body-phase 408 always has a
+        // non-zero class, and its `carry` holds body bytes, so it is not re-read).
+        if mclass == 0 && (o.code == 408 || o.code == 431) {
+            mclass = partial_method_class(&*carry)
+        }
+        return ReadResult::Failed(ReadFailure { verdict: Verdict::Answer(o.code, mclass) })
+    }
+    let route = route_for(routes, &o.method, &o.target)
+    var allow: bytes = seq_new()
+    match route {
+        Matched(id) => {}
+        NoMatch => {
+            var i = 0
+            while i < len(*routes) {
+                let r = &routes[i]
+                if bytes_eq(&r.target, &o.target) { allow_add(&mut allow, &r.method) }
+                i = i + 1
+            }
+        }
+    }
+    let m_connect = "CONNECT"
+    let is_connect = tg_method_is(&o.method, len(o.method), &m_connect)
+    let fr = Framing::Exchange(o.keep, o.method_class, is_connect)
+    var method: bytes = seq_new()
+    append_bytes(&mut method, &o.method)
+    var target: bytes = seq_new()
+    append_bytes(&mut target, &o.target)
+    var body: bytes = seq_new()
+    append_bytes(&mut body, &o.body)
+    var cookie: bytes = seq_new()
+    append_bytes(&mut cookie, &o.cookie)
+    return ReadResult::Ready(Request { method: method, target: target, body: body, cookie: cookie, content_type: ContentType { value: std::clone_bytes(&o.content_type.value), count: o.content_type.count }, headers: std::clone_bytes(&o.headers), route: route, captures: seq_new(), framing: fr, allow: allow })
+}
+
+// True when `m` is already one of the ", "-separated items of `list`.
+fn allow_has(list: &bytes, m: &bytes) -> bool {
+    let n = len(*list)
+    var start = 0
+    while start < n {
+        var end = start
+        while end < n && list[end] != 44 { end = end + 1 }
+        if route_span_eq(list, start, end, m, 0, len(*m)) { return true }
+        start = end + 2
+    }
+    return false
+}
+
+// Append method `m` to the `Allow` value `list` unless it is already there.
+// A route method that is not an RFC 9110 token is not listed: no request
+// method can match it, and it could make the list unreadable.
+fn allow_add(list: &mut bytes, m: &bytes) {
+    if !rl_method_token(m, len(*m)) { return }
+    if allow_has(&*list, m) { return }
+    if len(*list) > 0 {
+        push(*list, 44)
+        push(*list, 32)
+    }
+    append_bytes(&mut *list, m)
+}
+
+/// A bounded dynamic route. Use add_dynamic_route to construct tables.
+pub struct DynamicRoute {
+    method: bytes,
+    pattern: bytes,
+    id: i32,
+}
+
+/// Owned raw name and value of one path capture.
+pub struct PathCapture {
+    name: bytes,
+    value: bytes,
+}
+
+pub fn route_err_pattern() -> i32 { return 1 }
+pub fn route_err_limit() -> i32 { return 2 }
+pub fn route_err_overlap() -> i32 { return 3 }
+pub fn max_dynamic_routes() -> i32 { return 64 }
+pub fn max_dynamic_pattern_bytes() -> i32 { return 1024 }
+pub fn max_dynamic_captures() -> i32 { return 8 }
+pub fn max_capture_value_bytes() -> i32 { return 256 }
+
+fn route_ident(c: u8, first: bool) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (!first && c >= 48 && c <= 57)
+}
+
+fn route_end(b: &bytes, start: i32) -> i32 {
+    var i = start
+    while i < len(*b) && b[i] != 47 { i = i + 1 }
+    return i
+}
+
+fn route_span_eq(a: &bytes, al: i32, ah: i32, b: &bytes, bl: i32, bh: i32) -> bool {
+    if ah - al != bh - bl { return false }
+    var i = 0
+    while i < ah - al {
+        if a[al + i] != b[bl + i] { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// Validate before examining segments or comparing against another pattern.
+fn route_pattern_valid(p: &bytes) -> i32 {
+    let n = len(*p)
+    if n > 1024 { return route_err_limit() }
+    if n == 0 || p[0] != 47 { return route_err_pattern() }
+    if n == 1 { return ok() }
+    var start = 1
+    var count = 0
+    while start < n {
+        let end = route_end(p, start)
+        if end == start { return route_err_pattern() }
+        if p[start] == 123 {
+            if end - start < 3 || p[end - 1] != 125 { return route_err_pattern() }
+            var j = start + 1
+            while j < end - 1 {
+                if !route_ident(p[j], j == start + 1) { return route_err_pattern() }
+                j = j + 1
+            }
+            count = count + 1
+            if count > 8 { return route_err_limit() }
+            var prev = 1
+            while prev < start {
+                let pe = route_end(p, prev)
+                if p[prev] == 123 && route_span_eq(p, prev, pe, p, start, end) { return route_err_pattern() }
+                prev = pe + 1
+            }
+        } else {
+            var j = start
+            while j < end {
+                if p[j] == 123 || p[j] == 125 || p[j] == 63 || p[j] == 35 { return route_err_pattern() }
+                j = j + 1
+            }
+        }
+        if end == n { return ok() }
+        start = end + 1
+        if start == n { return route_err_pattern() }
+    }
+    return ok()
+}
+
+// Both patterns have already been validated.
+fn route_overlap(a: &bytes, b: &bytes) -> bool {
+    if len(*a) == 1 || len(*b) == 1 { return len(*a) == 1 && len(*b) == 1 }
+    var x = 1
+    var y = 1
+    while x < len(*a) && y < len(*b) {
+        let xe = route_end(a, x)
+        let ye = route_end(b, y)
+        if a[x] != 123 && b[y] != 123 && !route_span_eq(a, x, xe, b, y, ye) { return false }
+        if xe == len(*a) || ye == len(*b) { return xe == len(*a) && ye == len(*b) }
+        x = xe + 1
+        y = ye + 1
+    }
+    return false
+}
+
+pub fn add_dynamic_route(table: &mut [DynamicRoute], method: &str, pattern: &str, id: i32) -> i32 {
+    if len(*table) >= 64 { return route_err_limit() }
+    if len(*pattern) > 1024 { return route_err_limit() }
+    var p: bytes = seq_new()
+    append_str(&mut p, pattern)
+    let valid = route_pattern_valid(&p)
+    if valid != ok() { return valid }
+    var m: bytes = seq_new()
+    append_str(&mut m, method)
+    var i = 0
+    while i < len(*table) {
+        let r = &table[i]
+        if bytes_eq(&r.method, &m) && route_pattern_valid(&r.pattern) == ok() && route_overlap(&r.pattern, &p) { return route_err_overlap() }
+        i = i + 1
+    }
+    push(*table, DynamicRoute { method: m, pattern: p, id: id })
+    return ok()
+}
+
+fn dynamic_match(p: &bytes, target: &bytes, out: &mut [PathCapture]) -> bool {
+    let n = len(*target)
+    if n == 0 || target[0] != 47 { return false }
+    var i = 0
+    while i < n {
+        if target[i] == 63 || target[i] == 35 { return false }
+        i = i + 1
+    }
+    if len(*p) == 1 || n == 1 { return len(*p) == 1 && n == 1 }
+    var x = 1
+    var y = 1
+    while x < len(*p) && y < n {
+        let xe = route_end(p, x)
+        let ye = route_end(target, y)
+        if ye == y { return false }
+        if p[x] == 123 {
+            if ye - y > 256 { return false }
+            var name: bytes = seq_new()
+            var value: bytes = seq_new()
+            var k = x + 1
+            while k < xe - 1 { push(name, p[k]) k = k + 1 }
+            k = y
+            while k < ye { push(value, target[k]) k = k + 1 }
+            push(*out, PathCapture { name: name, value: value })
+        } else {
+            if !route_span_eq(p, x, xe, target, y, ye) { return false }
+        }
+        if xe == len(*p) || ye == n { return xe == len(*p) && ye == n }
+        x = xe + 1
+        y = ye + 1
+    }
+    return false
+}
+
+pub fn capture_name(c: &PathCapture) -> bytes { return std::clone_bytes(&c.name) }
+pub fn capture_value(c: &PathCapture) -> bytes { return std::clone_bytes(&c.value) }
+pub fn request_captures(req: &Request) -> [PathCapture] {
+    var out: [PathCapture] = seq_new()
+    var i = 0
+    while i < len(req.captures) {
+        let c = &req.captures[i]
+        push(out, PathCapture { name: std::clone_bytes(&c.name), value: std::clone_bytes(&c.value) })
+        i = i + 1
+    }
+    return out
+}
+
+/// Select the first exact route for an accepted request, or try dynamic routes if
+/// none matches. Exact matches have no captures; failed reads are never routed.
+pub fn read_dynamic_request(c: &Conn, timeout_ms: i32, idle_ms: i32, first: bool, max_body: i32, carry: &mut bytes, exact: &[Route], routes: &[DynamicRoute]) -> ReadResult {
+    let result = read_typed_request(c, timeout_ms, idle_ms, first, max_body, &mut *carry, exact)
+    match result {
+        Failed(f) => { return ReadResult::Failed(f) }
+        Ready(req) => {
+            var r = req
+            match r.route {
+                Matched(id) => { return ReadResult::Ready(r) }
+                NoMatch => {}
+            }
+            var i = 0
+            while i < len(*routes) && i < 64 {
+                let entry = &routes[i]
+                if bytes_eq(&entry.method, &r.method) && route_pattern_valid(&entry.pattern) == ok() {
+                    var captures: [PathCapture] = seq_new()
+                    if dynamic_match(&entry.pattern, &r.target, &mut captures) {
+                        r.route = RouteMatch::Matched(entry.id)
+                        r.captures = captures
+                        // A match has no allow list, even when exact routes for
+                        // this target listed methods at read time.
+                        r.allow = seq_new()
+                        return ReadResult::Ready(r)
+                    }
+                }
+                i = i + 1
+            }
+            var j = 0
+            while j < len(*routes) && j < 64 {
+                let entry = &routes[j]
+                if route_pattern_valid(&entry.pattern) == ok() {
+                    var ignored: [PathCapture] = seq_new()
+                    if dynamic_match(&entry.pattern, &r.target, &mut ignored) { allow_add(&mut r.allow, &entry.method) }
+                }
+                j = j + 1
+            }
+            return ReadResult::Ready(r)
+        }
+    }
+}
+
+/// The route `read_typed_request` selected for this request (`Matched(id)` of the
+/// first exact method-and-target entry, or `NoMatch`).
+pub fn request_route(req: &Request) -> RouteMatch {
+    return req.route
+}
+
+/// For a request that matched no route: the value for the `Allow` header of a
+/// 405 answer. It lists every method that a route for this same target accepts,
+/// each once, joined by ", ":
+/// - exact routes whose target equals the request's byte-for-byte, in table order;
+/// - then, after `read_dynamic_request`, dynamic routes whose pattern matches it.
+/// Methods are listed as the routes spell them, and nothing is added (`HEAD` is
+/// not implied by `GET`). A route method that is not an RFC 9110 token (for
+/// example empty, or with a comma, space or tab) is never listed. Empty when the request matched a route, and when no
+/// route has this target: answer 404 then, not 405. Computed when the request
+/// was read; changing the request's fields afterwards does not change it.
+pub fn request_allowed_methods(req: &Request) -> bytes {
+    return std::clone_bytes(&req.allow)
+}
+
+/// A copy of the accepted request's exact method bytes.
+pub fn request_method(req: &Request) -> bytes {
+    return std::clone_bytes(&req.method)
+}
+
+/// A copy of the accepted request's exact target bytes (query string included).
+pub fn request_target(req: &Request) -> bytes {
+    return std::clone_bytes(&req.target)
+}
+
+/// A copy of the accepted request's fixed-length body (empty when bodyless).
+pub fn request_body(req: &Request) -> bytes {
+    return std::clone_bytes(&req.body)
+}
+
+/// The result of looking up a request header field by name.
+pub enum HeaderLookup {
+    Absent,
+    One(bytes),
+    Repeated,
+}
+
+/// Look up a whole RFC 9110 token field name, ASCII case-insensitively.
+/// A single value is an owned copy trimmed of surrounding SP and HTAB.
+pub fn request_header(req: &Request, name: &str) -> HeaderLookup {
+    let m = len(name)
+    if m == 0 { return HeaderLookup::Absent }
+    var valid = 0
+    while valid < m {
+        if !rl_tchar(name[valid]) { return HeaderLookup::Absent }
+        valid = valid + 1
+    }
+    let buf = &req.headers
+    let n = len(*buf)
+    var ls = 0
+    var count = 0
+    var value: bytes = seq_new()
+    while ls < n {
+        var le = ls
+        while le < n && buf[le] != 13 { le = le + 1 }
+        if m < le - ls && buf[ls + m] == 58 {
+            var k = 0
+            while k < m && lower(buf[ls + k]) == lower(name[k]) { k = k + 1 }
+            if k == m {
+                count = count + 1
+                if count > 1 { return HeaderLookup::Repeated }
+                var i = ls + m + 1
+                var end = le
+                while i < end && (buf[i] == 32 || buf[i] == 9) { i = i + 1 }
+                while end > i && (buf[end - 1] == 32 || buf[end - 1] == 9) { end = end - 1 }
+                while i < end { push(value, buf[i]); i = i + 1 }
+            }
+        }
+        ls = le + 2
+    }
+    if count == 0 { return HeaderLookup::Absent }
+    return HeaderLookup::One(value)
+}
+
+// Capture from the validated header block, bounded by max_header(). A repeated
+// field is recorded separately, even if one or both values are empty.
+fn content_type_header(buf: &bytes, lo: i32, hi: i32) -> ContentType {
+    let s = "content-type:"
+    let name = to_bytes(s)
+    let count = header_count(buf, lo, hi, &name)
+    var value: bytes = seq_new()
+    if count == 1 {
+        let m = len(name)
+        var ls = lo
+        while ls < hi {
+            var le = ls
+            while le < hi && buf[le] != 13 { le = le + 1 }
+            if ls + m <= le {
+                var k = 0
+                while k < m && lower(buf[ls + k]) == name[k] { k = k + 1 }
+                if k == m {
+                    var i = ls + m
+                    var j = le
+                    while i < j && (buf[i] == 32 || buf[i] == 9) { i = i + 1 }
+                    while j > i && (buf[j - 1] == 32 || buf[j - 1] == 9) { j = j - 1 }
+                    while i < j { push(value, buf[i]); i = i + 1 }
+                }
+            }
+            ls = le + 2
+        }
+    }
+    return ContentType { value: value, count: count }
+}
+
+/// A copy of the single Content-Type value, trimmed of surrounding SP/HTAB;
+/// empty when absent or repeated.
+pub fn request_content_type(req: &Request) -> bytes {
+    return std::clone_bytes(&req.content_type.value)
+}
+
+/// Compare the single field's media type (before ';', trimmed of SP/HTAB)
+/// with media_type using ASCII case-insensitive byte comparison.
+pub fn request_media_type_is(req: &Request, media_type: &str) -> bool {
+    if req.content_type.count != 1 { return false }
+    let v = &req.content_type.value
+    var end = 0
+    while end < len(*v) && v[end] != 59 { end = end + 1 }
+    var start = 0
+    while start < end && (v[start] == 32 || v[start] == 9) { start = start + 1 }
+    while end > start && (v[end - 1] == 32 || v[end - 1] == 9) { end = end - 1 }
+    if end - start != len(media_type) { return false }
+    var i = 0
+    while i < len(media_type) {
+        if lower(v[start + i]) != lower(media_type[i]) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// The request's `Cookie` header field values from the validated header block
+// `buf[lo..hi)`: every line named `Cookie` (case-insensitive), values trimmed of
+// surrounding SP/HTAB, joined with `"; "` (RFC 6265 section 5.4 / RFC 9113 section
+// 8.2.3 treat repeated Cookie fields as one list). Empty when there is none. Bounded
+// by the already-enforced `max_header()`.
+fn cookie_header(buf: &bytes, lo: i32, hi: i32) -> bytes {
+    let s_ck = "cookie:"
+    let name = to_bytes(s_ck)
+    let m = len(name)
+    var out: bytes = seq_new()
+    var ls = lo
+    while ls < hi {
+        var le = ls
+        while le < hi && buf[le] != 13 {
+            le = le + 1
+        }
+        if ls + m <= le {
+            var k = 0
+            var starts = true
+            while k < m && starts {
+                if lower(buf[ls + k]) != name[k] {
+                    starts = false
+                }
+                k = k + 1
+            }
+            if starts {
+                var i = ls + m
+                var j = le
+                while i < j && (buf[i] == 32 || buf[i] == 9) {
+                    i = i + 1
+                }
+                while j > i && (buf[j - 1] == 32 || buf[j - 1] == 9) {
+                    j = j - 1
+                }
+                if j > i {
+                    if len(out) > 0 {
+                        push(out, 59)
+                        push(out, 32)
+                    }
+                    while i < j {
+                        push(out, buf[i])
+                        i = i + 1
+                    }
+                }
+            }
+        }
+        ls = le + 2
+    }
+    return out
+}
+
+/// One `name=value` pair of a request `Cookie` header.
+pub struct Cookie {
+    name: bytes,
+    value: bytes,
+}
+
+/// The most cookie pairs `parse_cookies` returns (further pairs are ignored).
+pub fn max_cookies() -> i32 {
+    return 64
+}
+
+/// Parse a `Cookie` header field value (RFC 6265 section 4.2: `name=value` pairs
+/// separated by `;`) into pairs, in order. SP/HTAB around each pair is tolerated. A
+/// pair is kept only if its name is an RFC 9110 token and its value is an RFC 6265
+/// `cookie-value` (a double-quoted value keeps its quotes, exactly as sent; no
+/// percent-decoding); any other pair (no `=`, empty/invalid name, invalid value
+/// octets) is skipped without affecting the others. At most `max_cookies()` pairs are
+/// returned. Pure, and bounded by the input length.
+pub fn parse_cookies(header: &bytes) -> [Cookie] {
+    var out: [Cookie] = seq_new()
+    let n = len(header)
+    let cap = max_cookies() as i64
+    var i = 0
+    // `more` ends the scan after the last segment without ever computing `n + 1`
+    // (which would wrap when `n` is i32::MAX).
+    var more = true
+    while more && (len(out) as i64) < cap {
+        var e = i
+        while e < n && header[e] != 59 {
+            e = e + 1
+        }
+        var lo = i
+        var hi = e
+        while lo < hi && (header[lo] == 32 || header[lo] == 9) {
+            lo = lo + 1
+        }
+        while hi > lo && (header[hi - 1] == 32 || header[hi - 1] == 9) {
+            hi = hi - 1
+        }
+        var eq = lo
+        while eq < hi && header[eq] != 61 {
+            eq = eq + 1
+        }
+        if eq < hi {
+            var nm: bytes = seq_new()
+            var k = lo
+            while k < eq {
+                push(nm, header[k])
+                k = k + 1
+            }
+            var vl: bytes = seq_new()
+            k = eq + 1
+            while k < hi {
+                push(vl, header[k])
+                k = k + 1
+            }
+            if header_name_ok(&nm) && cookie_value_ok(&vl) {
+                var n2: bytes = seq_new()
+                append_bytes(&mut n2, &nm)
+                var v2: bytes = seq_new()
+                append_bytes(&mut v2, &vl)
+                push(out, Cookie { name: n2, value: v2 })
+            }
+        }
+        if e < n {
+            i = e + 1
+        } else {
+            more = false
+        }
+    }
+    return out
+}
+
+/// The cookies of an accepted request, parsed from its `Cookie` header field(s) with
+/// `parse_cookies`. Empty when the request carried none.
+pub fn request_cookies(req: &Request) -> [Cookie] {
+    return parse_cookies(&req.cookie)
+}
+
+/// A copy of a parsed cookie's name.
+pub fn cookie_name(c: &Cookie) -> bytes {
+    var out: bytes = seq_new()
+    append_bytes(&mut out, &c.name)
+    return out
+}
+
+/// A copy of a parsed cookie's value (quotes retained if sent).
+pub fn cookie_value(c: &Cookie) -> bytes {
+    var out: bytes = seq_new()
+    append_bytes(&mut out, &c.value)
+    return out
+}
+
+/// The index of the FIRST cookie in `cs` named `name` (exact, case-sensitive), or -1.
+pub fn find_cookie(cs: &[Cookie], name: &str) -> i32 {
+    var want: bytes = seq_new()
+    append_str(&mut want, name)
+    let n = len(*cs)
+    var i = 0
+    while i < n {
+        let c = &cs[i]
+        if bytes_eq(&c.name, &want) {
+            return i as i32
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+/// The parser-derived disposition: true = the connection may serve another request
+/// (legacy 200/206); false = close after responding (205/207).
+pub fn request_keep(req: &Request) -> bool {
+    match req.framing {
+        Exchange(keep, mc, cn) => {
+            return keep
+        }
+    }
+}
+
+/// The legacy `read_request_body` code of a failed read: `0` (idle, peer close, or
+/// truncated body: send nothing, close), `400`, `408`, `413` or `431` (answer with
+/// `send_failure_response` if desired, then close).
+pub fn failure_code(f: &ReadFailure) -> i32 {
+    match f.verdict {
+        Silent => {
+            return 0
+        }
+        Answer(code, mc) => {
+            return code
+        }
+    }
+}
+
+/// One extra response header field (`name: value`), validated when the response is
+/// sent.
+pub struct Header {
+    name: bytes,
+    value: bytes,
+}
+
+/// A typed response: `status`, the `Content-Type` value, extra header fields in
+/// order, and the body. `error` records the first rejection from a builder helper
+/// (`add_set_cookie`); a response with a non-zero `error` is never sent. Granite
+/// writes the status line, `Content-Type`, `Content-Length` (from the body) and
+/// `Connection` itself. `close` (set by `set_close`, ADR 0156) forces
+/// `Connection: close` even when the request allowed keep-alive.
+pub struct Response {
+    status: i32,
+    content_type: bytes,
+    headers: [Header],
+    body: bytes,
+    error: i32,
+    close: bool,
+}
+
+/// Rejection codes of `check_response` / `send_response` (all below `-1`, which
+/// remains "write error or deadline", as for `respond`).
+/// The status is outside 200..=599, or is 204 / 304 (whose bodiless framing the
+/// typed writer does not implement).
+pub fn rejected_status() -> i32 {
+    return 0 - 2
+}
+
+/// The Content-Type is empty or not a valid field value.
+pub fn rejected_content_type() -> i32 {
+    return 0 - 3
+}
+
+/// An extra header name is empty or not an RFC 9110 token.
+pub fn rejected_header_name() -> i32 {
+    return 0 - 4
+}
+
+/// An extra header value holds a control byte (other than an inner HTAB), DEL, a
+/// non-ASCII byte, or leading/trailing whitespace.
+pub fn rejected_header_value() -> i32 {
+    return 0 - 5
+}
+
+/// An extra header names a field Granite manages (case-insensitive):
+/// `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`,
+/// `Trailer` or `Content-Type`.
+pub fn rejected_reserved_header() -> i32 {
+    return 0 - 6
+}
+
+/// An `add_set_cookie` call had an invalid cookie name, value or attributes.
+pub fn rejected_cookie() -> i32 {
+    return 0 - 7
+}
+
+/// The status cannot be framed for this exchange: a 2xx answer to `CONNECT` (the
+/// client would switch to a tunnel after the header block, which the typed writer
+/// does not implement), a `205 Reset Content` with a non-empty body (RFC 9110
+/// §15.3.6 forbids content), or a non-4xx/5xx answer to a failed read.
+pub fn rejected_framing() -> i32 {
+    return 0 - 8
+}
+
+/// `send_failure_response` was asked to answer a failed read whose code is `0`
+/// (idle, peer close, truncated body): such a read gets no response at all.
+pub fn rejected_no_response() -> i32 {
+    return 0 - 9
+}
+
+/// A new response with `status`, `Content-Type` value `content_type`, and `body`
+/// (moved in), with no extra headers. Validation happens when it is sent.
+pub fn new_response(status: i32, content_type: &str, body: bytes) -> Response {
+    var ct: bytes = seq_new()
+    append_str(&mut ct, content_type)
+    var hs: [Header] = seq_new()
+    return Response { status: status, content_type: ct, headers: hs, body: body, error: 0, close: false }
+}
+
+/// Make `send_response` answer with `Connection: close` even when the request
+/// allowed keep-alive (ADR 0156): for example after a per-connection request
+/// limit, on shutdown, or after an error that should end the connection. The
+/// caller then closes the connection; `response_keep` says so. The flag belongs
+/// to this `Response`: a fallback sent after a rejected response needs its own
+/// `set_close`.
+pub fn set_close(resp: &mut Response) {
+    resp.close = true
+}
+
+/// Whether the connection may serve another request after `resp` answers `req`:
+/// the request allowed keep-alive (`request_keep`) and `set_close` was not
+/// called. Use it, together with `send_response`'s result, to decide whether to
+/// read the next request (ADR 0156).
+pub fn response_keep(req: &Request, resp: &Response) -> bool {
+    return request_keep(req) && !resp.close
+}
+
+/// Append an extra header field. Fields are emitted in insertion order, after
+/// Granite's own fields; a repeated name is emitted once per call. The name and value
+/// are validated (and Granite-managed names refused) before any byte is sent.
+pub fn add_header(resp: &mut Response, name: &str, value: &str) {
+    var n: bytes = seq_new()
+    append_str(&mut n, name)
+    var v: bytes = seq_new()
+    append_str(&mut v, value)
+    push(resp.headers, Header { name: n, value: v })
+}
+
+// RFC 6265 `cookie-octet`: %x21 / %x23-2B / %x2D-3A / %x3C-5B / %x5D-7E.
+fn cookie_octet(c: u8) -> bool {
+    return c == 33 || (c >= 35 && c <= 43) || (c >= 45 && c <= 58) || (c >= 60 && c <= 91) || (c >= 93 && c <= 126)
+}
+
+// RFC 6265 `cookie-value`: `*cookie-octet` or `DQUOTE *cookie-octet DQUOTE`.
+fn cookie_value_ok(v: &bytes) -> bool {
+    let n = len(v)
+    var lo = 0
+    var hi = n
+    if n >= 1 && v[0] == 34 {
+        if n < 2 || v[n - 1] != 34 {
+            return false
+        }
+        lo = 1
+        hi = n - 1
+    }
+    var i = lo
+    while i < hi {
+        if !cookie_octet(v[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Upper bound on one `Set-Cookie` field's `name` + `value` + `attributes` bytes
+/// (the 4096 bytes RFC 6265 §6.1 asks user agents to support per cookie). Longer
+/// input is rejected with `rejected_cookie()` before anything is copied.
+pub fn max_set_cookie_bytes() -> i32 {
+    return 4096
+}
+
+/// Append ONE `Set-Cookie` field serialized as `name=value` or, when `attributes` is
+/// non-empty, `name=value; attributes`. Serialization only: the name must be an RFC
+/// 9110 token, the value RFC 6265 `cookie-value` octets (optionally double-quoted),
+/// and `attributes` a valid field value; nothing else is checked or added (no
+/// defaults such as `Secure`/`HttpOnly`/`SameSite`, no signing, no session
+/// semantics). Each call emits a separate `Set-Cookie` line (never comma-folded).
+/// On an invalid or oversize input (`max_set_cookie_bytes`) nothing is appended and
+/// the response records `rejected_cookie()`, so it will not be sent.
+pub fn add_set_cookie(resp: &mut Response, name: &str, value: &str, attributes: &str) {
+    // Bound the field before any copy: oversize input is rejected without allocating.
+    // Summed in i64 so three i32 lengths cannot wrap past the bound.
+    let total = (len(name) as i64) + (len(value) as i64) + (len(attributes) as i64)
+    if total > (max_set_cookie_bytes() as i64) {
+        if resp.error == 0 {
+            resp.error = rejected_cookie()
+        }
+        return
+    }
+    var n: bytes = seq_new()
+    append_str(&mut n, name)
+    var v: bytes = seq_new()
+    append_str(&mut v, value)
+    var a: bytes = seq_new()
+    append_str(&mut a, attributes)
+    let ok = header_name_ok(&n) && cookie_value_ok(&v) && field_value_ok(&a)
+    if !ok {
+        if resp.error == 0 {
+            resp.error = rejected_cookie()
+        }
+        return
+    }
+    var line: bytes = seq_new()
+    append_bytes(&mut line, &n)
+    push(line, 61)
+    append_bytes(&mut line, &v)
+    if len(a) > 0 {
+        push(line, 59)
+        push(line, 32)
+        append_bytes(&mut line, &a)
+    }
+    var hn: bytes = seq_new()
+    let s_sc = "Set-Cookie"
+    append_str(&mut hn, &s_sc)
+    push(resp.headers, Header { name: hn, value: line })
+}
+
+// A non-empty RFC 9110 token.
+fn header_name_ok(n: &bytes) -> bool {
+    return rl_method_token(n, len(n))
+}
+
+// A field value Granite will emit: visible ASCII, SP and HTAB only (no other control
+// byte, no DEL, no obs-text), and no leading or trailing SP/HTAB. Empty is allowed.
+fn field_value_ok(v: &bytes) -> bool {
+    let n = len(v)
+    var i = 0
+    while i < n {
+        let c = v[i]
+        if !((c >= 32 && c <= 126) || c == 9) {
+            return false
+        }
+        i = i + 1
+    }
+    if n > 0 {
+        if v[0] == 32 || v[0] == 9 || v[n - 1] == 32 || v[n - 1] == 9 {
+            return false
+        }
+    }
+    return true
+}
+
+// `field_value_ok` for text: the same octet rule, applied to a `&str`.
+fn text_value_ok(s: &str) -> bool {
+    let n = len(s)
+    var i = 0
+    while i < n {
+        let c = s[i]
+        if !((c >= 32 && c <= 126) || c == 9) {
+            return false
+        }
+        i = i + 1
+    }
+    if n > 0 {
+        if s[0] == 32 || s[0] == 9 || s[n - 1] == 32 || s[n - 1] == 9 {
+            return false
+        }
+    }
+    return true
+}
+
+// Case-insensitive equality of `n` with the already-lowercase ASCII `name`.
+fn name_is(n: &bytes, name: &str) -> bool {
+    let m = len(name)
+    if len(n) != m {
+        return false
+    }
+    var i = 0
+    while i < m {
+        if lower(n[i]) != name[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Is `n` a header Granite manages (framing, connection, or content type)?
+fn reserved_header(n: &bytes) -> bool {
+    let r1 = "content-length"
+    let r2 = "transfer-encoding"
+    let r3 = "connection"
+    let r4 = "keep-alive"
+    let r5 = "upgrade"
+    let r6 = "trailer"
+    let r7 = "content-type"
+    return name_is(n, &r1) || name_is(n, &r2) || name_is(n, &r3) || name_is(n, &r4) || name_is(n, &r5) || name_is(n, &r6) || name_is(n, &r7)
+}
+
+/// Validate every piece of dynamic response metadata without writing anything:
+/// `0` if the response may be sent, otherwise the first rejection (the recorded
+/// builder `error`, then status, Content-Type, and each extra header in order).
+pub fn check_response(resp: &Response) -> i32 {
+    if resp.error != 0 {
+        return resp.error
+    }
+    let st = resp.status
+    if st < 200 || st > 599 || st == 204 || st == 304 {
+        return rejected_status()
+    }
+    if len(resp.content_type) == 0 || !field_value_ok(&resp.content_type) {
+        return rejected_content_type()
+    }
+    let n = len(resp.headers)
+    var i = 0
+    while i < n {
+        let h = &resp.headers[i]
+        if !header_name_ok(&h.name) {
+            return rejected_header_name()
+        }
+        if reserved_header(&h.name) {
+            return rejected_reserved_header()
+        }
+        if !field_value_ok(&h.value) {
+            return rejected_header_value()
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// The reason phrase Granite writes for `status` (empty for a code without one here;
+// RFC 9112 permits an empty reason-phrase). Never caller-supplied.
+fn reason_for(status: i32, out: &mut bytes) {
+    var r = ""
+    if status == 200 { r = "OK" }
+    if status == 201 { r = "Created" }
+    if status == 202 { r = "Accepted" }
+    if status == 205 { r = "Reset Content" }
+    if status == 301 { r = "Moved Permanently" }
+    if status == 302 { r = "Found" }
+    if status == 303 { r = "See Other" }
+    if status == 307 { r = "Temporary Redirect" }
+    if status == 308 { r = "Permanent Redirect" }
+    if status == 400 { r = "Bad Request" }
+    if status == 401 { r = "Unauthorized" }
+    if status == 403 { r = "Forbidden" }
+    if status == 404 { r = "Not Found" }
+    if status == 405 { r = "Method Not Allowed" }
+    if status == 408 { r = "Request Timeout" }
+    if status == 409 { r = "Conflict" }
+    if status == 413 { r = "Content Too Large" }
+    if status == 415 { r = "Unsupported Media Type" }
+    if status == 422 { r = "Unprocessable Content" }
+    if status == 429 { r = "Too Many Requests" }
+    if status == 431 { r = "Request Header Fields Too Large" }
+    if status == 500 { r = "Internal Server Error" }
+    if status == 501 { r = "Not Implemented" }
+    if status == 503 { r = "Service Unavailable" }
+    append_str(&mut *out, &r)
+}
+
+// Write an ALREADY VALIDATED typed response (callers run `check_response` and the
+// exchange framing checks first, so nothing is written for a rejected response). ONE
+// absolute `deadline` (fixed by the caller on entry) bounds the header block and the
+// body. `body_mode` (fixed by Granite from parser facts, never by the caller):
+//   0 — declare the body's length and send the body;
+//   1 — declare the body's length, send NO body bytes (a HEAD response);
+//   2 — declare `Content-Length: 0` and send no body bytes (a failed read whose
+//       method was not validated: safe framing whether or not it was HEAD).
+fn write_typed(c: &Conn, deadline: i64, resp: &Response, keep: bool, body_mode: i32) -> i32 {
+    var head: bytes = seq_new()
+    let proto = "HTTP/1.1 "
+    append_str(&mut head, &proto)
+    append_decimal(&mut head, resp.status as i64)
+    push(head, 32)
+    reason_for(resp.status, &mut head)
+    append_crlf(&mut head)
+    let ct = "Content-Type: "
+    append_str(&mut head, &ct)
+    append_bytes(&mut head, &resp.content_type)
+    append_crlf(&mut head)
+    let cl = "Content-Length: "
+    append_str(&mut head, &cl)
+    if body_mode == 2 {
+        append_decimal(&mut head, 0)
+    } else {
+        append_decimal(&mut head, len(resp.body) as i64)
+    }
+    append_crlf(&mut head)
+    let connk = "Connection: keep-alive"
+    let connc = "Connection: close"
+    if keep {
+        append_str(&mut head, &connk)
+    } else {
+        append_str(&mut head, &connc)
+    }
+    append_crlf(&mut head)
+    let n = len(resp.headers)
+    var i = 0
+    while i < n {
+        let h = &resp.headers[i]
+        append_bytes(&mut head, &h.name)
+        push(head, 58)
+        push(head, 32)
+        append_bytes(&mut head, &h.value)
+        append_crlf(&mut head)
+        i = i + 1
+    }
+    append_crlf(&mut head)
+    let rh = write_all_deadline(c, &head, deadline)
+    if rh != 0 {
+        return rh
+    }
+    if body_mode != 0 {
+        return 0
+    }
+    return write_all_deadline(c, &resp.body, deadline)
+}
+
+// Status/method framing the typed writer cannot emit for an accepted request:
+// any 2xx to `CONNECT` (tunnel mode after the header block), or a 205 with content.
+fn exchange_framing_ok(connect: bool, resp: &Response) -> bool {
+    let st = resp.status
+    if st >= 200 && st <= 299 && connect {
+        return false
+    }
+    if st == 205 && len(resp.body) > 0 {
+        return false
+    }
+    return true
+}
+
+/// Send `resp` as the answer to the accepted request `req`, on the request's
+/// parser-derived disposition (`Connection: keep-alive` only when the parser allowed
+/// it and `set_close` was not called on `resp`). For a request the parser classified as `HEAD` the header block (with the
+/// body's `Content-Length`) is sent without the body bytes. The disposition, HEAD and
+/// CONNECT facts come from the request's Granite-private `Framing`, never from its
+/// caller-writable `method`/`target` fields. All metadata is validated first —
+/// `check_response`, then the exchange framing (`rejected_framing()` for a 2xx
+/// answer to `CONNECT` or a `205` with a body); a rejection returns its code (see
+/// `rejected_*`) with NOTHING written. Otherwise returns 0, or -1 on a write error or
+/// the whole-response deadline (`timeout_ms`, headers and body together).
+pub fn send_response(c: &Conn, timeout_ms: i32, req: &Request, resp: &Response) -> i32 {
+    let deadline = monotonic_millis() + (timeout_ms as i64)
+    var keep = false
+    var mclass = 0
+    var connect = true
+    match req.framing {
+        Exchange(k, mc, cn) => {
+            keep = k
+            mclass = mc
+            connect = cn
+        }
+    }
+    let v = check_response(resp)
+    if v != 0 {
+        return v
+    }
+    if !exchange_framing_ok(connect, resp) {
+        return rejected_framing()
+    }
+    var body_mode = 0
+    if mclass == 1 {
+        body_mode = 1
+    }
+    return write_typed(c, deadline, resp, keep && !resp.close, body_mode)
+}
+
+/// Answer a failed read with `resp` and `Connection: close` (the caller then closes).
+/// The status must be 4xx/5xx (`rejected_framing()` otherwise); a failed read with
+/// code `0` gets no response (`rejected_no_response()`). Body bytes are sent ONLY
+/// when the parser validated a complete non-`HEAD` request line before the read
+/// failed (including a timed-out or oversized header whose first line was complete).
+/// For a validated `HEAD` line the header block declares the body's length but no
+/// body bytes follow; when no request line was validated (malformed line, or the
+/// read failed before the line was complete) the method is unknown, so the answer is
+/// `Content-Length: 0` with no body — correct framing whether or not the client sent
+/// `HEAD`. Same validation, deadline and return codes as `send_response`; nothing is
+/// written on a rejection.
+pub fn send_failure_response(c: &Conn, timeout_ms: i32, f: &ReadFailure, resp: &Response) -> i32 {
+    let deadline = monotonic_millis() + (timeout_ms as i64)
+    var mclass = 0
+    match f.verdict {
+        Silent => {
+            return rejected_no_response()
+        }
+        Answer(code, mc) => {
+            mclass = mc
+        }
+    }
+    let v = check_response(resp)
+    if v != 0 {
+        return v
+    }
+    if resp.status < 400 {
+        return rejected_framing()
+    }
+    var body_mode = 2
+    if mclass == 1 {
+        body_mode = 1
+    }
+    if mclass == 2 {
+        body_mode = 0
+    }
+    return write_typed(c, deadline, resp, false, body_mode)
+}
+
+// ---- application/x-www-form-urlencoded decoding (A3) -----------------------------
+// Pure functions over a body already accepted by `read_request_body` /
+// `read_typed_request`: the body-size limit (`max_body`), the whole-body deadline and
+// the framing checks are those readers' and are NOT repeated here. Decoding is linear
+// in the body; duplicate-name detection is a merge sort of the decoded names
+// (O(B log n) byte comparisons, B = body bytes, n = fields). Nothing is allocated from a
+// declared length, and every failure is reported as a
+// predictable code (never a panic). Callers can check Content-Type on the typed
+// request before decoding; decoding itself does not check it.
+//
+// Grammar accepted: `pair *( "&" pair )` or the empty body (zero fields). A `pair` is
+// `name [ "=" value ]` (a missing `=` means an empty value). Raw bytes must be
+// printable ASCII (33..126): a raw space, control byte, DEL or byte >= 128 is
+// malformed (a space must be `+` or `%20`). `+` decodes to a space and `%XX` (hex
+// digits of either case) to that byte, including NUL (`%00`; `bytes`/`str` are
+// length-delimited); a `%` not followed by two hex digits is malformed. An empty name
+// (`=v`, `=`) is a field named by the empty string, as the WHATWG urlencoded
+// serializer can produce it. An empty pair (`a=1&&b=2`, a leading or trailing `&`) is
+// malformed (no serializer emits one). Names compare as decoded bytes,
+// case-sensitively; a repeated name is rejected (no first/last-wins ambiguity). The
+// decoded name and the decoded value are each limited to `max_field_bytes`; the number
+// of fields to `max_fields`. `parse_form` does not check UTF-8; the text accessors do.
+
+/// One decoded form field.
+pub struct FormField {
+    name: bytes,
+    value: bytes,
+}
+
+/// A validated form: decoded fields in body order, with unique names.
+pub struct Form {
+    fields: [FormField],
+}
+
+/// The result of `parse_form`: `Parsed` carries a fully validated form; `Rejected`
+/// carries one of the `form_err_*` codes (no partial form is ever returned).
+pub enum FormResult {
+    Parsed(Form),
+    Rejected(i32),
+}
+
+/// `parse_form` rejection: malformed input (bad or truncated `%` escape, raw byte
+/// outside 33..126, empty pair).
+pub fn form_err_malformed() -> i32 {
+    return 1
+}
+
+/// `parse_form` rejection: more than `max_fields` fields.
+pub fn form_err_too_many_fields() -> i32 {
+    return 2
+}
+
+/// `parse_form` rejection: a decoded name or value exceeds `max_field_bytes`.
+pub fn form_err_field_too_large() -> i32 {
+    return 3
+}
+
+/// `parse_form` rejection: the same decoded name appears more than once.
+pub fn form_err_duplicate_key() -> i32 {
+    return 4
+}
+
+/// `form_required` error: the named field is absent.
+pub fn form_err_missing() -> i32 {
+    return 5
+}
+
+/// Text accessor error: the field's decoded value is not valid UTF-8.
+pub fn form_err_not_utf8() -> i32 {
+    return 6
+}
+
+/// Decimal accessor error: the value does not match the accessor's decimal grammar.
+pub fn form_err_invalid_decimal() -> i32 {
+    return 7
+}
+
+/// Decimal accessor error: the value is outside the accessor's i64 bounds.
+pub fn form_err_decimal_overflow() -> i32 {
+    return 8
+}
+
+/// Boolean accessor error: the value is neither `true` nor `false`.
+pub fn form_err_invalid_boolean() -> i32 {
+    return 9
+}
+
+// The value of one hex digit, or -1.
+/// `form_required_choice` error: the value is not in the supplied choices.
+pub fn form_err_invalid_choice() -> i32 {
+    return 10
+}
+
+fn form_hex_val(c: u8) -> i32 {
+    if c >= 48 && c <= 57 {
+        return (c - 48) as i32
+    }
+    if c >= 65 && c <= 70 {
+        return (c - 55) as i32
+    }
+    if c >= 97 && c <= 102 {
+        return (c - 87) as i32
+    }
+    return 0 - 1
+}
+
+// Decode `b[lo..hi)` onto `out`: 0 on success, else a `form_err_*` code. At most `cap`
+// decoded bytes are produced.
+fn form_decode_span(b: &bytes, lo: i32, hi: i32, cap: i32, out: &mut bytes) -> i32 {
+    var i = lo
+    while i < hi {
+        let c = b[i]
+        var d: u8 = c
+        if c < 33 || c > 126 {
+            return form_err_malformed()
+        }
+        if c == 43 {
+            d = 32
+            i = i + 1
+        } else {
+            if c == 37 {
+                if hi - i <= 2 {
+                    return form_err_malformed()
+                }
+                let h = form_hex_val(b[i + 1])
+                let l = form_hex_val(b[i + 2])
+                if h < 0 || l < 0 {
+                    return form_err_malformed()
+                }
+                // Any byte, including NUL (`%00`): `bytes`/`str` are length-delimited.
+                let v = h * 16 + l
+                d = v as u8
+                i = i + 3
+            } else {
+                i = i + 1
+            }
+        }
+        if len(*out) >= cap {
+            return form_err_field_too_large()
+        }
+        push(*out, d)
+    }
+    return 0
+}
+
+fn form_rejected(code: i32) -> FormResult {
+    return FormResult::Rejected(code)
+}
+
+/// Decode an `application/x-www-form-urlencoded` `body` (see the grammar above) into
+/// a validated `Form`, or a `Rejected` code. At most `max_fields` fields, each decoded
+/// name and value at most `max_field_bytes` bytes. Nothing is retained on rejection.
+pub fn parse_form(body: &bytes, max_fields: i32, max_field_bytes: i32) -> FormResult {
+    return form_parse_span(body, 0, max_fields, max_field_bytes)
+}
+
+fn form_parse_span(body: &bytes, start: i32, max_fields: i32, max_field_bytes: i32) -> FormResult {
+    var fields: [FormField] = seq_new()
+    let n = len(body)
+    if n == start {
+        return FormResult::Parsed(Form { fields: fields })
+    }
+    var i = start
+    var done = false
+    while !done {
+        var e = i
+        while e < n && body[e] != 38 {
+            e = e + 1
+        }
+        if e == i {
+            return form_rejected(form_err_malformed())
+        }
+        // An empty name (`=v`, `=`) is a field, as standard serializers emit it.
+        var q = i
+        while q < e && body[q] != 61 {
+            q = q + 1
+        }
+        if len(fields) >= max_fields {
+            return form_rejected(form_err_too_many_fields())
+        }
+        var name: bytes = seq_new()
+        let r1 = form_decode_span(body, i, q, max_field_bytes, &mut name)
+        if r1 != 0 {
+            return form_rejected(r1)
+        }
+        var value: bytes = seq_new()
+        if q < e {
+            let r2 = form_decode_span(body, q + 1, e, max_field_bytes, &mut value)
+            if r2 != 0 {
+                return form_rejected(r2)
+            }
+        }
+        push(fields, FormField { name: name, value: value })
+        if e >= n {
+            done = true
+        } else {
+            i = e + 1
+        }
+    }
+    if form_has_duplicate(&fields) {
+        return form_rejected(form_err_duplicate_key())
+    }
+    return FormResult::Parsed(Form { fields: fields })
+}
+
+// Lexicographic order of two byte strings: negative, 0 (equal) or positive.
+fn form_name_cmp(a: &bytes, b: &bytes) -> i32 {
+    let la = len(a)
+    let lb = len(b)
+    var i = 0
+    while i < la && i < lb {
+        if a[i] != b[i] {
+            if a[i] < b[i] {
+                return 0 - 1
+            }
+            return 1
+        }
+        i = i + 1
+    }
+    if la < lb {
+        return 0 - 1
+    }
+    if la > lb {
+        return 1
+    }
+    return 0
+}
+
+// One bottom-up merge pass: merge adjacent runs of width `w` of `src` (indices into
+// `fields`, each run sorted by name) into a new sequence with runs of width 2*w.
+fn form_merge_pass(fields: &[FormField], src: &[i32], w: i32) -> [i32] {
+    var dst: [i32] = seq_new()
+    let n = len(src)
+    var lo = 0
+    while lo < n {
+        var mid = n
+        if w < n - lo {
+            mid = lo + w
+        }
+        var hi = n
+        if w < n - mid {
+            hi = mid + w
+        }
+        var a = lo
+        var b = mid
+        while a < mid || b < hi {
+            var take_a = a < mid
+            if a < mid && b < hi {
+                let fa = &fields[src[a]]
+                let fb = &fields[src[b]]
+                take_a = form_name_cmp(&fa.name, &fb.name) <= 0
+            }
+            if take_a {
+                push(dst, src[a])
+                a = a + 1
+            } else {
+                push(dst, src[b])
+                b = b + 1
+            }
+        }
+        lo = hi
+    }
+    return dst
+}
+
+// Whether two fields share a decoded name. Sorts field indices by name (bottom-up
+// merge sort, so O(B log n) byte comparisons for B total name bytes and n fields; no
+// hashing, so no adversarial collision case) and compares neighbours.
+fn form_has_duplicate(fields: &[FormField]) -> bool {
+    let n = len(fields)
+    var ord: [i32] = seq_new()
+    var k = 0
+    while k < n {
+        push(ord, k)
+        k = k + 1
+    }
+    var w = 1
+    while w < n {
+        ord = form_merge_pass(fields, &ord, w)
+        if w > n - w {
+            w = n
+        } else {
+            w = w * 2
+        }
+    }
+    k = 1
+    while k < n {
+        let fa = &fields[ord[k - 1]]
+        let fb = &fields[ord[k]]
+        if bytes_eq(&fa.name, &fb.name) {
+            return true
+        }
+        k = k + 1
+    }
+    return false
+}
+
+/// Whether the request target's path, the bytes before the first `?`, is
+/// exactly `path` (byte-for-byte; no decoding or normalisation). Matches a
+/// path whose query string varies: `path_is(&req, "/records.tsv")` is true
+/// for `/records.tsv` and `/records.tsv?x=1`. Like `parse_query`, it reads the
+/// caller-visible target, so it is a convenience, not a Granite decision.
+pub fn path_is(req: &Request, path: &str) -> bool {
+    let n = target_path_len(&req.target)
+    return std::bytes_eq_str(req.target[0:n], path)
+}
+
+/// Whether the request target has a `?`, so a query string (possibly empty).
+pub fn has_query(req: &Request) -> bool {
+    return target_path_len(&req.target) < len(req.target)
+}
+
+// The length of a target's path: the bytes before the first `?`.
+fn target_path_len(t: &bytes) -> i32 {
+    var i = 0
+    while i < len(t) && t[i] != 63 {
+        i = i + 1
+    }
+    return i
+}
+
+/// Decode the bytes after the first literal `?` in the request target using the
+/// same rules and limits as `parse_form`. An absent or empty query is empty.
+pub fn parse_query(req: &Request, max_fields: i32, max_field_bytes: i32) -> FormResult {
+    var i = 0
+    while i < len(req.target) && req.target[i] != 63 {
+        i = i + 1
+    }
+    if i < len(req.target) {
+        i = i + 1
+    }
+    return form_parse_span(&req.target, i, max_fields, max_field_bytes)
+}
+
+/// Decode a request's body as a form (`parse_form` over the accepted request body).
+pub fn request_form(req: &Request, max_fields: i32, max_field_bytes: i32) -> FormResult {
+    return parse_form(&req.body, max_fields, max_field_bytes)
+}
+
+/// Check decoded names against `allowed` (exact bytes, case-sensitive). Returns
+/// `Ok(false)` for any unknown name and `Err(form_err_duplicate_key())` for any
+/// duplicate, including in a hand-built form. Neither input is modified. Work is
+/// bounded by the supplied field and allowed-name sequences and their byte lengths.
+pub fn form_allowed_names(f: &Form, allowed: &[bytes]) -> Result<bool, i32> {
+    if form_has_duplicate(&f.fields) {
+        return Result::Err(form_err_duplicate_key())
+    }
+    var i = 0
+    while i < len(f.fields) {
+        let fld = &f.fields[i]
+        var found = false
+        var j = 0
+        while j < len(allowed) {
+            if bytes_eq(&fld.name, &allowed[j]) {
+                found = true
+            }
+            j = j + 1
+        }
+        if !found {
+            return Result::Ok(false)
+        }
+        i = i + 1
+    }
+    return Result::Ok(true)
+}
+
+/// The number of fields in the form.
+pub fn form_len(f: &Form) -> i32 {
+    return len(f.fields)
+}
+
+/// A copy of the decoded name of field `i` (body order); empty if out of range.
+pub fn form_name_at(f: &Form, i: i32) -> bytes {
+    var out: bytes = seq_new()
+    if i >= 0 && i < len(f.fields) {
+        let fld = &f.fields[i]
+        append_bytes(&mut out, &fld.name)
+    }
+    return out
+}
+
+/// A copy of the decoded value of field `i` (body order); empty if out of range.
+pub fn form_value_at(f: &Form, i: i32) -> bytes {
+    var out: bytes = seq_new()
+    if i >= 0 && i < len(f.fields) {
+        let fld = &f.fields[i]
+        append_bytes(&mut out, &fld.value)
+    }
+    return out
+}
+
+// The index of the only field named `name`, -1 if none, or -2 if several. Cave has no
+// field privacy, so a `Form` may have been built by hand rather than by `parse_form`;
+// the accessors therefore re-check uniqueness instead of trusting the invariant.
+fn form_find(f: &Form, name: &str) -> i32 {
+    var want: bytes = seq_new()
+    append_str(&mut want, name)
+    var found = 0 - 1
+    var k = 0
+    while k < len(f.fields) {
+        let fld = &f.fields[k]
+        if bytes_eq(&fld.name, &want) {
+            if found >= 0 {
+                return 0 - 2
+            }
+            found = k
+        }
+        k = k + 1
+    }
+    return found
+}
+
+/// Optional accessor: `Ok(Some(copy of the value))` for the field named `name` (exact,
+/// case-sensitive; an empty value is `Some` of empty bytes), `Ok(None)` when absent, or
+/// `Err(form_err_duplicate_key())` (4) when several fields carry the name (impossible
+/// for a form from `parse_form`; a hand-built `Form` is never resolved first-match).
+pub fn form_optional(f: &Form, name: &str) -> Result<Option<bytes>, i32> {
+    let k = form_find(f, name)
+    if k == 0 - 2 {
+        return Result::Err(form_err_duplicate_key())
+    }
+    if k < 0 {
+        return Result::Ok(Option::None)
+    }
+    var out: bytes = seq_new()
+    let fld = &f.fields[k]
+    append_bytes(&mut out, &fld.value)
+    return Result::Ok(Option::Some(out))
+}
+
+/// Optional text accessor: `Ok(None)` when absent, `Ok(Some(value))` for a valid
+/// UTF-8 value (including an empty string), `Err(form_err_not_utf8())` (6) for
+/// invalid UTF-8, or `Err(form_err_duplicate_key())` (4) for several matching fields.
+pub fn form_optional_text(f: &Form, name: &str) -> Result<Option<str>, i32> {
+    let k = form_find(f, name)
+    if k == 0 - 2 {
+        return Result::Err(form_err_duplicate_key())
+    }
+    if k < 0 {
+        return Result::Ok(Option::None)
+    }
+    var buf: bytes = seq_new()
+    let fld = &f.fields[k]
+    append_bytes(&mut buf, &fld.value)
+    match try_to_str(buf) {
+        Ok(text) => { return Result::Ok(Option::Some(text)) }
+        Err(invalid) => { return Result::Err(form_err_not_utf8()) }
+    }
+}
+
+/// Required accessor: the value of the field named `name` as a validated `str`, or
+/// `Err(form_err_missing())` (5) when absent, `Err(form_err_not_utf8())` (6) when the
+/// decoded value is not valid UTF-8, or `Err(form_err_duplicate_key())` (4) when several
+/// fields carry the name. A present-but-empty value is `Ok("")`.
+pub fn form_required(f: &Form, name: &str) -> Result<str, i32> {
+    let k = form_find(f, name)
+    if k == 0 - 2 {
+        return Result::Err(form_err_duplicate_key())
+    }
+    if k < 0 {
+        return Result::Err(form_err_missing())
+    }
+    var buf: bytes = seq_new()
+    let fld = &f.fields[k]
+    append_bytes(&mut buf, &fld.value)
+    match try_to_str(buf) {
+        Ok(text) => { return Result::Ok(text) }
+        Err(invalid) => { return Result::Err(form_err_not_utf8()) }
+    }
+}
+
+/// Whether decoded text has a byte length within the inclusive bounds. Negative
+/// bounds or a minimum greater than the maximum return false. This does not parse
+/// a form or count Unicode characters.
+pub fn form_text_length_valid(value: &str, min_bytes: i32, max_bytes: i32) -> bool {
+    if min_bytes < 0 || max_bytes < min_bytes {
+        return false
+    }
+    let n = len(value)
+    return n >= min_bytes && n <= max_bytes
+}
+
+/// Required boolean: exactly the lowercase UTF-8 strings `true` or `false`.
+/// Missing, duplicate and invalid UTF-8 values use the required text accessor errors;
+/// all other values return `form_err_invalid_boolean()` (9).
+pub fn form_required_boolean(f: &Form, name: &str) -> Result<bool, i32> {
+    match form_required(f, name) {
+        Err(code) => { return Result::Err(code) }
+        Ok(value) => {
+            var b: bytes = seq_new()
+            append_str(&mut b, &value)
+            var t: bytes = seq_new()
+            let true_text = "true"
+            append_str(&mut t, &true_text)
+            if bytes_eq(&b, &t) {
+                return Result::Ok(true)
+            }
+            var f: bytes = seq_new()
+            let false_text = "false"
+            append_str(&mut f, &false_text)
+            if bytes_eq(&b, &f) {
+                return Result::Ok(false)
+            }
+            return Result::Err(form_err_invalid_boolean())
+        }
+    }
+}
+
+/// Optional boolean: accepts exactly `true` or `false`; absent returns `Ok(None)`.
+/// Duplicate, invalid UTF-8 and invalid boolean errors propagate unchanged.
+pub fn form_optional_boolean(f: &Form, name: &str) -> Result<Option<bool>, i32> {
+    match form_required_boolean(f, name) {
+        Ok(value) => { return Result::Ok(Option::Some(value)) }
+        Err(code) => {
+            if code == form_err_missing() {
+                return Result::Ok(Option::None)
+            }
+            return Result::Err(code)
+        }
+    }
+}
+
+/// Required UTF-8 choice. Returns the first index of an exact, case-sensitive byte
+/// match in `allowed`; an empty list or unknown value returns error 10. Missing,
+/// duplicate and invalid UTF-8 values use the required text accessor errors.
+/// Work is bounded by the supplied choices and their byte lengths.
+pub fn form_required_choice(f: &Form, name: &str, allowed: &[bytes]) -> Result<i32, i32> {
+    match form_required(f, name) {
+        Err(code) => { return Result::Err(code) }
+        Ok(value) => {
+            var b: bytes = seq_new()
+            append_str(&mut b, &value)
+            var i = 0
+            while i < len(allowed) {
+                if bytes_eq(&b, &allowed[i]) {
+                    return Result::Ok(i)
+                }
+                i = i + 1
+            }
+            return Result::Err(form_err_invalid_choice())
+        }
+    }
+}
+
+/// Optional UTF-8 choice: absent returns `Ok(None)`; a match returns its first
+/// index in `Ok(Some(index))`. Required choice validation errors propagate unchanged.
+pub fn form_optional_choice(f: &Form, name: &str, allowed: &[bytes]) -> Result<Option<i32>, i32> {
+    match form_required_choice(f, name, allowed) {
+        Ok(value) => { return Result::Ok(Option::Some(value)) }
+        Err(code) => {
+            if code == form_err_missing() {
+                return Result::Ok(Option::None)
+            }
+            return Result::Err(code)
+        }
+    }
+}
+
+/// Required nonnegative decimal i64. Only ASCII digits are accepted; leading zeros
+/// are allowed. Missing and duplicate names use the usual named-accessor errors.
+/// Invalid syntax takes precedence over overflow.
+pub fn form_required_decimal(f: &Form, name: &str) -> Result<i64, i32> {
+    let k = form_find(f, name)
+    if k == 0 - 2 {
+        return Result::Err(form_err_duplicate_key())
+    }
+    if k < 0 {
+        return Result::Err(form_err_missing())
+    }
+    let fld = &f.fields[k]
+    if len(fld.value) == 0 {
+        return Result::Err(form_err_invalid_decimal())
+    }
+    var i = 0
+    while i < len(fld.value) {
+        let c = fld.value[i]
+        if c < 48 || c > 57 {
+            return Result::Err(form_err_invalid_decimal())
+        }
+        i = i + 1
+    }
+    var value: i64 = 0
+    let limit: i64 = 922337203685477580
+    i = 0
+    while i < len(fld.value) {
+        let digit = (fld.value[i] - 48) as i64
+        if value > limit || (value == limit && digit > 7) {
+            return Result::Err(form_err_decimal_overflow())
+        }
+        value = value * 10 + digit
+        i = i + 1
+    }
+    return Result::Ok(value)
+}
+
+/// Optional nonnegative decimal i64, with the same syntax, bounds, and errors as
+/// `form_required_decimal`; an absent name returns `Ok(None)`.
+pub fn form_optional_decimal(f: &Form, name: &str) -> Result<Option<i64>, i32> {
+    match form_required_decimal(f, name) {
+        Ok(value) => { return Result::Ok(Option::Some(value)) }
+        Err(code) => {
+            if code == form_err_missing() {
+                return Result::Ok(Option::None)
+            }
+            return Result::Err(code)
+        }
+    }
+}
+
+/// Required signed decimal i64: an optional ASCII minus and one or more ASCII digits.
+/// Name errors precede syntax errors, which precede overflow.
+pub fn form_required_signed_decimal(f: &Form, name: &str) -> Result<i64, i32> {
+    let k = form_find(f, name)
+    if k == 0 - 2 {
+        return Result::Err(form_err_duplicate_key())
+    }
+    if k < 0 {
+        return Result::Err(form_err_missing())
+    }
+    let fld = &f.fields[k]
+    let n = len(fld.value)
+    if n == 0 {
+        return Result::Err(form_err_invalid_decimal())
+    }
+    var i = 0
+    if fld.value[0] == 45 {
+        i = 1
+    }
+    if i == n {
+        return Result::Err(form_err_invalid_decimal())
+    }
+    while i < n {
+        let c = fld.value[i]
+        if c < 48 || c > 57 {
+            return Result::Err(form_err_invalid_decimal())
+        }
+        i = i + 1
+    }
+    match parse_i64_decimal(&fld.value) {
+        Some(value) => { return Result::Ok(value) }
+        None => { return Result::Err(form_err_decimal_overflow()) }
+    }
+}
+
+/// Optional signed decimal i64; an absent name returns `Ok(None)`.
+pub fn form_optional_signed_decimal(f: &Form, name: &str) -> Result<Option<i64>, i32> {
+    match form_required_signed_decimal(f, name) {
+        Ok(value) => { return Result::Ok(Option::Some(value)) }
+        Err(code) => {
+            if code == form_err_missing() {
+                return Result::Ok(Option::None)
+            }
+            return Result::Err(code)
+        }
+    }
+}
+
+/// Check an already parsed integer against inclusive bounds. Reversed bounds fail.
+pub fn form_decimal_range_valid(value: i64, min: i64, max: i64) -> bool {
+    return min <= max && value >= min && value <= max
+}
+
+// --- Sessions and CSRF (ADR 0100; design ADR 0098) ---------------------------
+//
+// Helpers for the server-side session design: an opaque 256-bit session id in a
+// `__Host-sid` cookie and a synchronizer CSRF token per session. Granite stores
+// nothing: the application keeps `digest::sha256(id)` and the CSRF token in its
+// own database. These helpers only read, validate, compare and serialize.
+
+/// The session cookie's name. The `__Host-` prefix makes browsers require
+/// `Secure` and `Path=/` and refuse a `Domain`, so a sibling subdomain cannot
+/// set or shadow it.
+pub fn session_cookie_name() -> str {
+    return "__Host-sid"
+}
+
+/// The attributes every session cookie is sent with: host-only, all paths,
+/// HTTPS-only (browsers treat `http://localhost` as secure), invisible to
+/// scripts, and not sent on cross-site subrequests. With no `Max-Age`, the
+/// browser keeps it for its session; the server enforces expiry.
+pub fn session_cookie_attributes() -> str {
+    return "Path=/; Secure; HttpOnly; SameSite=Lax"
+}
+
+/// The number of characters in a session id or CSRF token:
+/// `crypto::token_hex(32)` gives 64 lowercase hex characters (256 bits).
+pub fn session_token_chars() -> i32 {
+    return 64
+}
+
+/// The session cookie found among a request's cookies:
+///   - `Absent`      — no `__Host-sid` cookie;
+///   - `Present(id)` — exactly one, whose value is a well-formed token
+///                     (`session_token_chars()` lowercase hex characters);
+///   - `Invalid`     — more than one, or a malformed value. Treat it as no
+///                     session, and never adopt a client-chosen value.
+pub enum SessionCookie {
+    Absent,
+    Present(bytes),
+    Invalid,
+}
+
+/// Whether `v` is a well-formed session id or CSRF token: exactly
+/// `session_token_chars()` characters, each `0-9` or `a-f`.
+pub fn is_session_token(v: &bytes) -> bool {
+    let n = len(*v)
+    if n != session_token_chars() {
+        return false
+    }
+    var i = 0
+    while i < n {
+        let b = v[i]
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Classify the session cookie among already-parsed cookies (pure). Note that
+/// `parse_cookies` keeps at most `max_cookies()` pairs and drops malformed
+/// ones, so prefer `session_cookie_in_header`, which sees every segment.
+pub fn session_cookie_in(cs: &[Cookie]) -> SessionCookie {
+    let name = session_cookie_name()
+    var want: bytes = seq_new()
+    append_str(&mut want, &name)
+    var found = 0 - 1
+    var i = 0
+    while i < len(*cs) {
+        let c = &cs[i]
+        if bytes_eq(&c.name, &want) {
+            if found >= 0 {
+                return SessionCookie::Invalid
+            }
+            found = i
+        }
+        i = i + 1
+    }
+    if found < 0 {
+        return SessionCookie::Absent
+    }
+    let c = &cs[found]
+    if !is_session_token(&c.value) {
+        return SessionCookie::Invalid
+    }
+    return SessionCookie::Present(std::clone_bytes(&c.value))
+}
+
+/// Classify the session cookie from a raw `Cookie` header value (pure). Every
+/// `;`-separated segment whose name, trimmed of SP/HTAB, is exactly
+/// `__Host-sid` counts, whatever the other segments hold and however many
+/// there are. So a repeat cannot hide behind malformed pairs or past the
+/// `max_cookies()` cap of `parse_cookies`. Two or more is `Invalid`. One is
+/// `Present` only if its value, trimmed, is a well-formed token.
+pub fn session_cookie_in_header(header: &bytes) -> SessionCookie {
+    let name = session_cookie_name()
+    var want: bytes = seq_new()
+    append_str(&mut want, &name)
+    let n = len(*header)
+    var count = 0
+    var value: bytes = seq_new()
+    var i = 0
+    while i < n {
+        var end = i
+        while end < n && header[end] != 59 {
+            end = end + 1
+        }
+        var eq = i
+        while eq < end && header[eq] != 61 {
+            eq = eq + 1
+        }
+        var a = i
+        while a < eq && (header[a] == 32 || header[a] == 9) {
+            a = a + 1
+        }
+        var b = eq
+        while b > a && (header[b - 1] == 32 || header[b - 1] == 9) {
+            b = b - 1
+        }
+        if eq < end && b - a == len(want) {
+            var k = 0
+            var same = true
+            while k < len(want) {
+                if header[a + k] != want[k] {
+                    same = false
+                }
+                k = k + 1
+            }
+            if same {
+                count = count + 1
+                value = seq_new()
+                var v = eq + 1
+                var w = end
+                while v < w && (header[v] == 32 || header[v] == 9) {
+                    v = v + 1
+                }
+                while w > v && (header[w - 1] == 32 || header[w - 1] == 9) {
+                    w = w - 1
+                }
+                while v < w {
+                    push(value, header[v])
+                    v = v + 1
+                }
+            }
+        }
+        i = end + 1
+    }
+    if count == 0 {
+        return SessionCookie::Absent
+    }
+    if count > 1 || !is_session_token(&value) {
+        return SessionCookie::Invalid
+    }
+    return SessionCookie::Present(value)
+}
+
+/// The session cookie of an accepted request, classified from its raw `Cookie`
+/// field(s) with `session_cookie_in_header`.
+pub fn request_session_cookie(req: &Request) -> SessionCookie {
+    return session_cookie_in_header(&req.cookie)
+}
+
+/// Add a `Set-Cookie` field for session id `id` with
+/// `session_cookie_attributes()`. An id that is not a well-formed token is
+/// refused: the response records `rejected_cookie()` and will not be sent.
+pub fn set_session_cookie(resp: &mut Response, id: &str) {
+    var b: bytes = seq_new()
+    append_str(&mut b, id)
+    if !is_session_token(&b) {
+        if resp.error == 0 {
+            resp.error = rejected_cookie()
+        }
+        return
+    }
+    let name = session_cookie_name()
+    let attrs = session_cookie_attributes()
+    add_set_cookie(&mut *resp, &name, id, &attrs)
+}
+
+/// Add a `Set-Cookie` field that makes the browser delete the session cookie:
+/// an empty value with the same attributes and `Max-Age=0`. Use it on logout.
+/// The server must delete its session row as well.
+pub fn clear_session_cookie(resp: &mut Response) {
+    let name = session_cookie_name()
+    let empty = ""
+    let attrs = "Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0"
+    add_set_cookie(&mut *resp, &name, &empty, &attrs)
+}
+
+/// The form field that carries the CSRF token.
+pub fn csrf_field_name() -> str {
+    return "csrf"
+}
+
+/// Whether form `f` carries exactly one `csrf` field whose value equals
+/// `expected`, the session's token. The comparison is `crypto::equal`, which has
+/// no early exit. It is false when `expected` is not a well-formed token, so an
+/// empty or missing server-side token can never match. A missing or repeated
+/// field is also false.
+pub fn csrf_matches(f: &Form, expected: &bytes) -> bool {
+    if !is_session_token(expected) {
+        return false
+    }
+    let name = csrf_field_name()
+    let k = form_find(f, &name)
+    if k < 0 {
+        return false
+    }
+    let fld = &f.fields[k]
+    return crypto::equal(&fld.value, expected)
+}
+
+/// Whether an `Origin` lookup is acceptable for a state-changing request to an
+/// app served at `allowed` (for example `https://app.example`):
+///   - `Absent` — true. Non-browser clients and some same-origin requests send
+///     none; the CSRF token remains the control.
+///   - `One(v)` — true only when `v` equals `allowed` exactly and `allowed` is
+///     not empty. The value `null` (an opaque origin) is always refused, even
+///     when `allowed` is `null`.
+///   - `Repeated` — false.
+pub fn origin_value_allowed(lookup: HeaderLookup, allowed: &str) -> bool {
+    match lookup {
+        Absent => {
+            return true
+        }
+        Repeated => {
+            return false
+        }
+        One(v) => {
+            // An opaque origin is never this app, whatever `allowed` says.
+            let null = "null"
+            if len(*allowed) == 0 || std::bytes_eq_str(&v, &null) {
+                return false
+            }
+            return std::bytes_eq_str(&v, allowed)
+        }
+    }
+}
+
+/// `origin_value_allowed` applied to the request's `Origin` header field.
+pub fn origin_allowed(req: &Request, allowed: &str) -> bool {
+    let name = "Origin"
+    return origin_value_allowed(request_header(req, &name), allowed)
+}

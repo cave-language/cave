@@ -1,0 +1,5 @@
+// expect: E0506
+// A struct may OWN a sequence field (ADR 0038), but an owning element inside an
+// ARRAY is still deferred — arrays stay value-copy with no element destructors.
+struct Bag { items: [bytes; 3] }
+fn main() -> i32 { return 0 }

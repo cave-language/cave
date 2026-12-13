@@ -1,0 +1,13 @@
+// A value moved on only some paths is dropped on the others (ADR 0181).
+// `key` is pushed into `seen` when it is new; otherwise it is dropped at
+// the end of `main`. Using `key` after the `if` would be E0500.
+fn main() -> i32 {
+    var seen: [bytes] = seq_new()
+    let s = "a"
+    let key = to_bytes(s)
+    if len(seen) == 0 {
+        push(seen, key)
+    }
+    print(len(seen))
+    return 0
+}

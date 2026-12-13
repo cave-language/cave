@@ -1,0 +1,22 @@
+// Owning dynamic sequences `[T]` (ADR 0013): heap-backed in this milestone,
+// but placement-agnostic by design. A sequence is move-only and owns its
+// elements; its destructor runs automatically at end of scope.
+fn build() -> [i32] {
+    var xs: [i32] = seq_new()
+    push(xs, 7)
+    push(xs, 8)
+    return xs // ownership moves to the caller
+}
+fn main() -> i32 {
+    var a: [i32] = build()
+    var b: [i32] = a // move: `a` is consumed, `b` now owns the sequence
+    var i = 0
+    while i < len(b) {
+        b[i] = b[i] + 1
+        i = i + 1
+    }
+    push(b, 100)
+    print(len(b)) // 3
+    print(b[0] + b[1] + b[2]) // 8 + 9 + 100 = 117
+    return 0
+}

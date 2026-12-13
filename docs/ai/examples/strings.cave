@@ -1,0 +1,20 @@
+// UTF-8 text (ADR 0015). A `str` is an owning, validated string that shares
+// storage with `bytes`. `is_utf8` checks validity without consuming or
+// trapping; `to_str` moves the buffer into a validated `str` (zero-copy),
+// trapping only on invalid UTF-8. `str` is byte-indexed and not mutable.
+//
+// Here we report validity and then convert unconditionally (the bytes below
+// are known-valid UTF-8). `std::try_to_str` is the recoverable form.
+fn main() -> i32 {
+    var buf: bytes = seq_new()
+    push(buf, 195) // 0xC3  ┐ 'é' (U+00E9)
+    push(buf, 169) // 0xA9  ┘
+    push(buf, 33)  // '!'
+    if is_utf8(buf) { print(1) } else { print(0) } // reads buf, no move
+    var s: str = to_str(buf)      // moves buf; validated once
+    print(len(s))                 // 3 bytes
+    print(s[2])                   // 33 (a byte, not a character)
+    var back: bytes = to_bytes(s) // move back to raw bytes
+    print(len(back))              // 3
+    return 0
+}

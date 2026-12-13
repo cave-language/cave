@@ -1,0 +1,146 @@
+// Manifest-reading checkpoint: a realistic early-Quarry workload that opens a
+// manifest, reads it in small chunks (so fields span reads), parses a package
+// `name` and one local dependency `path`, matches keys **exactly** by content,
+// and reports a malformed manifest on **stderr** with a non-zero exit. It
+// exercises the owning `File` I/O path (`open_file` + `read_file`, ADR 0028),
+// typed errors, owning byte buffers, byte-level parsing, explicit integer
+// conversions (ADR 0029), borrowed-byte comparison (`std::bytes_eq`), and
+// descriptor writes with short-write handling (`fs::write_all`).
+//
+// Format (one `key:value` per line):
+//     name:cave
+//     dep:../std
+//
+// `name` is required; `dep` is optional. On success the program prints, to
+// stdout, `len(name)` then the name's bytes, then `len(dep)` then the dep's
+// bytes, then a checksum (the sum of the name's bytes). A key is matched by its
+// whole content, so `nam`, `named`, or an empty key is **not** `name`. A missing
+// manifest prints `-1` (exit 0). A manifest with no `name` is malformed: a
+// diagnostic is written to stderr and the program exits 1.
+
+use fs::open_file
+use fs::read_file
+use fs::write_all
+use fs::FsError
+use std::Result
+use std::bytes_eq
+
+fn main() -> i32 {
+    let path = "Quarry.toml"
+    let opened = open_file(&path)
+    var acc: bytes = seq_new()
+    match opened {
+        Ok(f) => {
+            let scratch = "    "
+            var chunk = to_bytes(scratch)
+            var done = false
+            while !done {
+                let n = read_file(&f, &mut chunk)
+                if n < 0 {
+                    // A read error, distinct from a missing file: report it
+                    // *before* converting the count, and stop.
+                    print(0 - 2)
+                    return 0
+                }
+                if n == 0 {
+                    done = true
+                } else {
+                    // A successful read count (i64) narrows to an i32 index —
+                    // it is at most the chunk length, so the cast never traps
+                    // (ADR 0029).
+                    let count = n as i32
+                    var i = 0
+                    while i < count {
+                        push(acc, chunk[i])
+                        i = i + 1
+                    }
+                }
+            }
+            // `f` drops here, closing the descriptor exactly once.
+        }
+        Err(e) => {
+            print(0 - 1)
+            return 0
+        }
+    }
+
+    // The keys we recognize, as owning byte buffers to compare against.
+    let nk = "name"
+    var name_key = to_bytes(nk)
+    let dk = "dep"
+    var dep_key = to_bytes(dk)
+
+    // Parse accumulated bytes line by line: `key:value`. The key (bytes before
+    // the first `:`) is matched *exactly* against a known key with `bytes_eq`,
+    // so a shared prefix like `nam`/`named` or an empty key does not match.
+    var name: bytes = seq_new()
+    var dep: bytes = seq_new()
+    let total = len(acc)
+    var pos = 0
+    while pos < total {
+        var e = pos
+        while e < total && acc[e] != 10 {
+            e = e + 1
+        }
+        var c = pos
+        while c < e && acc[c] != 58 {
+            c = c + 1
+        }
+        if c < e {
+            var key: bytes = seq_new()
+            var ki = pos
+            while ki < c {
+                push(key, acc[ki])
+                ki = ki + 1
+            }
+            let is_name = bytes_eq(&key, &name_key)
+            let is_dep = bytes_eq(&key, &dep_key)
+            var j = c + 1
+            while j < e {
+                if is_name {
+                    push(name, acc[j])
+                }
+                if is_dep {
+                    push(dep, acc[j])
+                }
+                j = j + 1
+            }
+        }
+        pos = e + 1
+    }
+
+    // A manifest with no `name` field is malformed: explain it on stderr (fd 2)
+    // and exit unsuccessfully. The diagnostic is written in full even across a
+    // short write (`write_all`).
+    if len(name) == 0 {
+        let em = "manifest: missing required 'name' field\n"
+        var eb = to_bytes(em)
+        let wrote = write_all(2, &eb)
+        return 1
+    }
+
+    print(len(name))
+    var a = 0
+    while a < len(name) {
+        print(name[a])
+        a = a + 1
+    }
+    print(len(dep))
+    var b = 0
+    while b < len(dep) {
+        print(dep[b])
+        b = b + 1
+    }
+
+    // A parse step that genuinely needs byte widening (ADR 0029): sum the
+    // name's bytes as `i32` so the running total does not wrap at 255 the way
+    // `u8` arithmetic would.
+    var sum = 0
+    var k = 0
+    while k < len(name) {
+        sum = sum + name[k] as i32
+        k = k + 1
+    }
+    print(sum)
+    return 0
+}
