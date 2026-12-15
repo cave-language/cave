@@ -3,6 +3,48 @@
 This assesses the release contract of ADR 0169 (proposed 2026-12-10,
 adopted by the owner 2026-12-12). The fifth candidate shipped as `v0.1.0-beta.1`.
 
+## Verified release 0.1.0-beta.3 (2026-12-15)
+
+The Apache-2.0 release was reviewed at Gitea source commit
+`cf4ca78386471707798b2c94f045a52e928621a5`. Gitea received the source
+first. The incremental GitHub mirror published 219 source changes as
+`c7a2ce209476c008aac27c49db5f16b59cd6d818`. The public tree differs
+only by the two repository-internal agent instruction files. Clean clones
+of both commits passed formatting, strict workspace clippy and the full
+workspace suite (1,271 passed, 0 failed, 1 existing SQLite test ignored).
+
+The Debian 13 reference build used the public commit, rustc 1.100.0 and
+GCC 14.2.0. The archive is `cave-0.1.0-beta.3-linux-x86_64.tar.gz`.
+Its SHA-256 is
+`0c4a223a0e777c5c1da54c54687bb721f081980477645f550cb3db134f24efa5`.
+`BUILD-INFO` names the full public commit and records a clean source tree.
+
+| ADR 0169 gate | Observed result |
+|---|---|
+| 1. Fresh install | The published compiler source produced Cave `0.1.0-beta.3 (commit c7a2ce209476)` and Quarry `0.1.0-beta.3`. The install check printed 45. SQLite returned rows 1 and 3, and exited 2 for a missing binding. |
+| 2. Supported applications | The worked CLI counted 3 and 85 lines, passed its tests and exited 1 for a missing file and 2 on usage. Quartz's exact UTF-8 output matched, and omitting its dependency produced E0600. Records served, persisted data across restart and backed up. |
+| 3. Package pinning | Two independent pinned Quartz builds produced identical binaries with SHA-256 `528df2cde9df2fb1bd475d1a3b937c6c3ed6dc4c44b569e7c4086b5cfcbc36fc`. The missing dependency exited 1. |
+| 4. AI-assisted change | Both independently rebuilt two-module inventory CLIs passed 40/40 held-out checks for stdout, stderr and exit status. Neither model received a human intervention. |
+| 5. Policy and docs | All 36 manifest entries verified and covered every payload file. The release notes, limitations, ADR 0169 and Apache `LICENSE` matched the public commit byte for byte. |
+
+Gates 1–3 used five fresh Debian 13.8 containers, uid 65534, without
+Rust and with networking restricted to loopback. Each verified the archive
+against the companion checksum. Gate 4 reused the frozen Stocktake task
+and grader from beta.2 with fresh model sessions and separate archive
+copies. The grader SHA-256 was
+`0d0907045a3d985f1a1a0c54a8bb379ce253dbbf7c2a75c42030e00102435e69`.
+
+The larger model (`gpt-6.3-astra`) reported two E0300 errors in its
+first check after assuming `&bytes` accepted slices. It changed its
+parameter to `&[u8]`, then checked, built and tested the result.
+The smaller model (`gpt-6-luna`) reported four type errors from using
+byte-slice helpers with text literals. It switched to the text helpers
+and verified the parsing and map APIs with the shipped docs and compiler.
+These development details are self-reported. The scores above come from
+independent rebuilds using fresh copies of the verified archive.
+
+The tag `v0.1.0-beta.3` resolves to the public source commit on both forges. The annotated tag is on both forges. The GitHub binary release is pending a repository-scoped Contents write credential for the upload.
+
 ## Verified release 0.1.0-beta.2 (2026-12-15)
 
 The candidate is based on stabilization commit `5c3bfcf`. Its source is
@@ -43,8 +85,7 @@ These development details are self-reported. The independent grader compared
 the submitted programs against its own expected results. The frozen grader
 SHA-256 was `0d0907045a3d985f1a1a0c54a8bb379ce253dbbf7c2a75c42030e00102435e69`.
 
-The annotated tag `v0.1.0-beta.2` points to the archive source above. GitHub
-publication is pending with the owner. Beta.1 was distributed on the local forge.
+The annotated tag `v0.1.0-beta.2` points to the archive source above. Beta.2 was retained on the local forge. Beta.3 superseded it for GitHub. Beta.1 was distributed on the local forge.
 
 ## Original beta.1 assessment
 

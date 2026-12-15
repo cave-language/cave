@@ -1,11 +1,17 @@
+## Cave 0.1.0-beta.3 (2026-12-15)
+
+The Linux x86-64 archive is licensed under Apache-2.0. The tag names
+public source `c7a2ce209476`, built from the mirror of Gitea commit
+`cf4ca78`. All five release gates passed, including two independent
+40/40 task results. The annotated tag is on both forges. The GitHub binary release is pending a repository-scoped Contents write credential for the upload. See the [release record](release/beta-0.1-readiness.md) for the checksum and checks.
+
 ## Cave 0.1.0-beta.2 (2026-12-15)
 
 The annotated tag `v0.1.0-beta.2` names source commit `0a90d3a` from the
 verified stabilization branch. The Debian 13 Linux x86-64 archive passed
 all five release gates. The digest, test results, two-model evaluation and
 source commit are in [the release record](release/beta-0.1-readiness.md).
-The GitHub release and asset upload are pending with the owner. Beta.1 was
-distributed on the owner's local forge.
+Beta.2 was retained on the local forge. The owner selected beta.3 for GitHub.
 
 ## Autonomous session (2026-12-14 15:22 to 2026-12-15 03:22 EST; local branches, not pushed)
 
