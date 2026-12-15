@@ -43,7 +43,10 @@ and verified the parsing and map APIs with the shipped docs and compiler.
 These development details are self-reported. The scores above come from
 independent rebuilds using fresh copies of the verified archive.
 
-The tag `v0.1.0-beta.3` resolves to the public source commit on both forges. The annotated tag is on both forges. The GitHub binary release is pending a repository-scoped Contents write credential for the upload.
+The annotated tag `v0.1.0-beta.3` resolves to the public source commit on both forges.
+On 2026-12-15, `ghpush release` published the [GitHub prerelease](https://github.com/cave-language/cave/releases/tag/v0.1.0-beta.3).
+The archive and companion checksum downloaded without authentication and matched
+the verified local files byte for byte. The downloaded archive passed `sha256sum -c`.
 
 ## Verified release 0.1.0-beta.2 (2026-12-15)
 

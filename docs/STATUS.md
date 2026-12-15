@@ -3,7 +3,8 @@
 The Linux x86-64 archive is licensed under Apache-2.0. The tag names
 public source `c7a2ce209476`, built from the mirror of Gitea commit
 `cf4ca78`. All five release gates passed, including two independent
-40/40 task results. The annotated tag is on both forges. The GitHub binary release is pending a repository-scoped Contents write credential for the upload. See the [release record](release/beta-0.1-readiness.md) for the checksum and checks.
+40/40 task results. The [GitHub prerelease](https://github.com/cave-language/cave/releases/tag/v0.1.0-beta.3) includes the archive
+and its checksum. See the [release record](release/beta-0.1-readiness.md) for verification.
 
 ## Cave 0.1.0-beta.2 (2026-12-15)
 
