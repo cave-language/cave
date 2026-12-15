@@ -1,7 +1,12 @@
 # ADR 0219 — Copyable fields of a sequence element, in place (`s[i].f`)
 
-**Status:** Proposed (2026-12-11), for owner review. Nothing is
-implemented. This is decision L2 of the beta readiness assessment
+**Status:** Option 2 chosen by the owner on 2026-12-12 and implemented
+on the development branch after `v0.1.0-beta.1` (see "Implementation"
+below). For a later release. Reads and plain assignments of copyable fields, with the
+evaluation order below (the index, then the right-hand side, then the
+bounds check against the current length, then the store). Compound
+assignment, nested indexing and borrowing owning fields stay deferred.
+Proposed 2026-12-11. This is decision L2 of the beta readiness assessment
 (`docs/release/beta-0.1-readiness.md`), which the owner deferred; this
 ADR only sets out the design and the evidence for that decision.
 
@@ -118,3 +123,32 @@ including after `e` shrinks the sequence.
 
 Valid programs keep their meaning; the change only accepts programs that
 are E0315 today. The reference's trap row and the E0315 note change.
+
+## Implementation (2026-12-12, development branch)
+
+- **IR.** `SeqGet` and `SeqSet` carry a field path, `fields: Vec<u32>`,
+  from the element inward; empty is the whole element, as before. No new
+  instruction: the bounds check, the evaluation order (lowering evaluates
+  the index, then the value, then emits the instruction) and the borrow
+  checker's classification (a `SeqGet` is a shared use of the sequence, a
+  `SeqSet` a write) are unchanged. The C backend appends the member path
+  to `data[i]`; a field `SeqSet` runs no destructor. The interpreter
+  navigates the same path.
+- **Verifier.** Each step must be a field of a struct, the index in range,
+  the result or stored value of the field's type, and a non-empty path
+  must end at a copyable type (an owning field copied out would be freed
+  twice). Adversarial tests in `crates/cave-ir/tests/adversarial.rs`
+  cover each case.
+- **Checker.** A field chain directly over an index, `base[i].a.b`, is
+  resolved once: over a sequence it becomes the field-path access, and
+  otherwise (a fixed array) the ordinary place exactly as before. An
+  owning field is E0315 with a note naming the element borrow; compound
+  assignment is E0303 with `s[i].f = s[i].f <op> v`. Borrowing a field,
+  indexing inside an element and `len` of an owning element keep E0315,
+  with the message reworded to say that copyable fields work in place.
+- **Tests.** `sequence_element_copyable_fields_in_place` (both backends),
+  `sequence_element_field_bounds_are_checked_after_the_value` (a read out
+  of range, and a value that empties the sequence: both backends trap),
+  `sequence_element_field_rejections`, and the updated
+  `struct_element_projection_gets_a_note` and
+  `sequence_element_projection_message_allows_the_borrow`.

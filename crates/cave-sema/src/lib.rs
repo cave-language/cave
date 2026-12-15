@@ -11,11 +11,12 @@ pub mod modules;
 pub mod tast;
 pub mod ty;
 
-pub use check::check_module;
+pub use check::{check_module, check_module_with_consts};
 pub use modules::{
     link as link_modules, link_reporting as link_modules_reporting, mentions_file_type,
     module_references, non_variant_references, referenced_modules, use_modules, SELF_ALIAS,
 };
+pub use tast::{CheckedConst, ConstValue};
 
 /// The canonical standard-library module name (ADR 0020).
 pub const STD_MODULE: &str = "std";

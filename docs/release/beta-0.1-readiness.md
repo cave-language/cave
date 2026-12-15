@@ -3,6 +3,51 @@
 This assesses the release contract of ADR 0169 (proposed 2026-12-10,
 adopted by the owner 2026-12-12). The fifth candidate shipped as `v0.1.0-beta.1`.
 
+## Verified release 0.1.0-beta.2 (2026-12-15)
+
+The candidate is based on stabilization commit `5c3bfcf`. Its source is
+`0a90d3a54bba74d63df24bc7258f85b56680ac86`. A clean clone of that
+exact commit passed format, strict workspace clippy and the full test suite
+on Rust 1.99.1 (1,271 passed, 0 failed, 1 existing SQLite test ignored).
+Independent source review approved it.
+
+The Debian 13 x86-64 reference machine built
+`cave-0.1.0-beta.2-linux-x86_64.tar.gz` from a clean clone of the Git
+bundle with rustc 1.100.0 and GCC 14.2.0. The archive's SHA-256 is
+`bfe350a31378aa4bce8e6949746bfc02f53e92586c619b8d4a738b27c032250d`.
+`BUILD-INFO` records the full source commit and a clean build. The
+downloaded archive and its companion checksum verified.
+
+| ADR 0169 gate | Observed result for this archive |
+|---|---|
+| 1. Fresh install | Debian 13.8, uid 65534, no installed Rust or Cave. `check-install.sh` verified the manifest, built the examples, and reported Cave `0.1.0-beta.2 (commit 0a90d3a54bba)` and Quarry `0.1.0-beta.2`. The SQLite example returned rows 1 and 3. A missing binding exited 2. |
+| 2. Supported applications | The documented file CLI returned counts 3 and 85, exited 1 on a missing input and 2 on usage, and passed its two tests. Quartz emitted the expected UTF-8 JSON bytes, and omitting its dependency produced E0600. Records built using the shipped compiler, served on loopback, denied unauthenticated access, retained its user across restart and backed up. The Quarry consumer produced the expected JSON string. |
+| 3. Package pinning | Two independent checkouts built the vendored Quartz consumer. Both executables had SHA-256 `528df2cde9df2fb1bd475d1a3b937c6c3ed6dc4c44b569e7c4086b5cfcbc36fc`. A missing dependency exited 1. |
+| 4. AI-assisted change | Two model size classes independently implemented a two-module inventory CLI using their own unpacked copies of this archive and the task brief. Rebuilt from submitted source with a fresh copy of the shipped compiler, both passed 40/40 held-out checks for output bytes, stderr and exit status. No human interventions occurred. |
+| 5. Policy and docs | The release notes, known limitations, adopted ADR 0169 and both licence files matched the source commit byte for byte. All 37 manifest entries verified and covered every payload file. |
+
+The five container runs for gates 1–3 each verified the downloaded archive
+checksum and ran in a separate disposable container, with networking disabled
+apart from loopback. Their prerequisite image was built from
+`debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0`.
+Only the Records run mounted the source checkout for the repository example.
+
+Gate 4 used **Stocktake**, a new inventory journal task. The larger model
+(`gpt-6.3-astra`) reported its first check and build succeeded. It inferred
+that a mutable map parameter permits indexed updates and that a sibling module
+is callable by its filename stem, then verified both. The smaller model
+(`gpt-6-luna`) reported one failed check for an invalid borrow of a string
+literal. Its corrected check and build passed. It used the shipped references
+for byte maps, sorting, file reads, parsing, imports and CLI conventions.
+These development details are self-reported. The independent grader compared
+the submitted programs against its own expected results. The frozen grader
+SHA-256 was `0d0907045a3d985f1a1a0c54a8bb379ce253dbbf7c2a75c42030e00102435e69`.
+
+The annotated tag `v0.1.0-beta.2` points to the archive source above. GitHub
+publication is pending with the owner. Beta.1 was distributed on the local forge.
+
+## Original beta.1 assessment
+
 **Owner decisions (2026-12-10),** from the recommendation the owner sent:
 
 - **D1:** a prebuilt Linux x86-64 archive (compiler, Quarry, `std`, docs)
@@ -100,7 +145,7 @@ submission with the archive's compiler and graded it.
 
 **Publication (2026-12-12).** The owner confirmed uploading
 `cave-0.1.0-beta.1-linux-x86_64.tar.gz` and its companion `.sha256` file
-to the [release page](https://code.mattnovak.email/matt/cave/releases).
+to the local forge's release page.
 The archive digest is recorded above. Origin received the annotated tag
 at `3349f16` and the candidate evidence on `master` at `a8a4f9f`.
 This release supersedes candidates 1 through 4.

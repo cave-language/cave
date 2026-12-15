@@ -252,20 +252,32 @@ fn print_instr(out: &mut String, f: &Function, kind: &InstrKind) {
         InstrKind::SeqLen { dst, seq } => {
             out.push_str(&format!("%{} = seq_len {}", dst.0, render_place(seq)));
         }
-        InstrKind::SeqGet { dst, seq, index } => {
+        InstrKind::SeqGet {
+            dst,
+            seq,
+            index,
+            fields,
+        } => {
             out.push_str(&format!(
-                "%{} = seq_get {}[%{}]: {}",
+                "%{} = seq_get {}[%{}]{}: {}",
                 dst.0,
                 render_place(seq),
                 index.0,
+                render_fields(fields),
                 f.value_ty(*dst)
             ));
         }
-        InstrKind::SeqSet { seq, index, value } => {
+        InstrKind::SeqSet {
+            seq,
+            index,
+            fields,
+            value,
+        } => {
             out.push_str(&format!(
-                "seq_set {}[%{}], %{}",
+                "seq_set {}[%{}]{}, %{}",
                 render_place(seq),
                 index.0,
+                render_fields(fields),
                 value.0
             ));
         }
@@ -377,4 +389,13 @@ fn unary_sym(op: UnaryOp) -> &'static str {
         UnaryOp::Not => "not",
         UnaryOp::BitNot => "bitnot",
     }
+}
+
+/// A sequence element's field path (ADR 0219), as `.f0.f2`; empty for the
+/// whole element.
+fn render_fields(fields: &cave_sema::tast::FieldPath) -> String {
+    cave_sema::tast::field_slice(fields)
+        .iter()
+        .map(|i| format!(".f{i}"))
+        .collect()
 }

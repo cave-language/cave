@@ -1,11 +1,369 @@
+## Cave 0.1.0-beta.2 (2026-12-15)
+
+The annotated tag `v0.1.0-beta.2` names source commit `0a90d3a` from the
+verified stabilization branch. The Debian 13 Linux x86-64 archive passed
+all five release gates. The digest, test results, two-model evaluation and
+source commit are in [the release record](release/beta-0.1-readiness.md).
+The GitHub release and asset upload are pending with the owner. Beta.1 was
+distributed on the owner's local forge.
+
+## Autonomous session (2026-12-14 15:22 to 2026-12-15 03:22 EST; local branches, not pushed)
+
+- **Nesting regression** (`dev/nesting-fix`, from `abbb1ea`): post-beta
+  code had enlarged the frames of functions on every recursive path
+  (`parse_expr` +800 bytes, `check_expr` +304, `check_place` +2224,
+  `check_call` +432, `parse_primary` +416, `Linker::rewrite_expr` +800, and
+  others), so `nesting_depth_reaches_the_base_compilers_on_an_8_mib_stack`
+  failed on Rust 1.99.1 (owner report) and had 31 KiB to spare on 1.93. The
+  additions moved out of line; every program of the test now needs the same
+  stack as `063eef1` or less (Rust 1.93, debug). Test and limit unchanged.
+- **`public.constants` in `analyze --workspace`** (`dev/ws-constants`): each
+  parsed module's public constants by name, sorted; private ones omitted;
+  `public: null` kept for a module that fails to parse. Test:
+  `workspace_graph_lists_public_constants`.
+- **Public constants in `--inspect`** (`dev/inspect-constants`, proposed
+  ADR 0246): `--inspect m::MAX` gives the checked type and computed value
+  (`"type":"i32","value":"4096"`), and `--inspect m` lists `constants`; a
+  constant that did not check is `not-checked`. Test:
+  `inspect_describes_public_constants_by_checked_value`.
+- **Named array lengths in `--inspect`** (`dev/inspect-named-lengths`,
+  ADR 0246): an item whose type uses a constant as a length (ADR 0241) is
+  shown with the checked length, `[u8; 4096]`, instead of
+  `unsupported-item`. Test:
+  `inspect_renders_named_array_lengths_with_checked_values`.
+
+## Owner adoption review (2026-12-14; local branch, not pushed)
+
+- `master` fast-forwarded from `d50b35b` to the beta hash `063eef1` and
+  pushed with owner approval (that hash only).
+- ADRs 0232–0243 adopted for the next beta; statuses, `docs/DECISIONS.md`,
+  `docs/spec/grammar.md` and `docs/spec/semantics.md` updated. Corrections
+  the owner asked for: ADR 0237's "never traps" is qualified by the output
+  buffer's length limit; ADR 0240's second read detects disappearance or a
+  length change, not a same-length replacement.
+- E0208 (ADR 0243) now says the operation "traps if this code runs" (the
+  owner's statement of its claim); still a warning, `check` succeeds.
+- The context bundle lists items shown with a named array length (ADR
+  0241) as `undescribed`, so the tooling limit is explicit there too.
+- **ADR 0244** (owner decision): a struct declaration's last field may omit
+  its comma before `}`, also on the next line; commas still separate
+  fields; literals and enums unchanged. Test:
+  `missing_comma_at_line_end_is_one_error_with_a_fix`.
+- **ADR 0245** (accepted for 0.2, not implemented): two statements on one
+  line will require `;`; 0.1 keeps current acceptance.
+- Next: full fresh-clone gate on this branch's head, then the owner's
+  separate integration decision.
+
+## A `u8` index into a fixed array (2026-12-14, `dev/u8-array-index`)
+
+- `t[i]` with `i: u8` on a `[T; N]` was an internal compiler error ("IR
+  verification failed: array index projection value is not an
+  integer"). The checker accepts any integer index and sequences already
+  took `u8`; the IR verifier required `i32` or `i64` for a fixed-array
+  projection. It now accepts any integer type, as `BoundsCheck` does;
+  the C subscript and the interpreter take it as it is. Reads, writes,
+  nested arrays, borrows and the out-of-range trap all work. Reported
+  from the Cinnabar quarry.
+- Test: `fixed_array_index_may_be_u8`.
+
+## Diagnostics for other languages' habits, second pass (2026-12-14 night; local branches, not pushed)
+
+Owner's 12-hour unattended session. Diagnostics only unless marked: no
+valid program changes meaning. Each slice has a full-suite run, an
+independent review whose findings were applied (several in two rounds),
+and a fresh-clone gate. Integration branch: `dev/night-2026-12-14`.
+
+- Missing `,` at a field or variant line end: one error per comma with a
+  certified fix (fix validation is skipped past the CLI's 64-fix budget:
+  500 missing commas went from 14 s to 4 ms).
+- `P::new(1)` on a struct: "Cave has no associated functions" (calls only).
+- `P { 1, 2 }`: one error; an unclosed one stops at the next statement.
+- `E::from(1)` and misspelled variants: E0702 lists the variants; an arm
+  naming no variant no longer adds a non-exhaustive E0701.
+- `a.append(x)`, `a.size()`, `append(a, x)`, `strlen(s)`, `[]`: name
+  `push`, `len`, `seq_new()` (conditionally: the receiver's type is not
+  known to the parser).
+- `switch`, `c ? a : b`, `do { } while c`, C-style `for (;;)`: one error
+  each naming the Cave form (the C `for` note gives `for i in a..b` for
+  the counting shapes).
+- `"x is " + x`, `s += "d"`: E0303 names a `bytes` buffer and
+  `std::append_str`.
+- Parameters are immutable (ADR 0136): E0202/E0402/E0408 say so instead of
+  "declare it with `var`"; `var x: i32` with no value declares `x`.
+- `import`, `from`, `#include`, `package`, `use m::{A, B}`, `use m::*`:
+  notes naming `use module::name`.
+- **ADR 0243 (proposed): warning E0208** for a literal index outside a
+  fixed array and an integer `/`/`%` by a literal `0`. Warnings are held
+  until checking ends (many checks compare diagnostic counts), and none is
+  raised inside a constant's initializer (ADR 0234 on the integration
+  branch).
+- `let o: Option<i32>` with no value (no `;` follows `>`), and a next-line
+  `==`/`:=` taken as a mistyped `=`: one error each.
+- A missing `,` after a field whose type ends in `>`: the same one error
+  and certified fix (a closing `}` after such a field stays valid).
+- `True`/`False`, `func`/`def`/`class`, `f"..."`, `print("x =", x)`:
+  name `true`/`false`, `fn`, `struct`, and a `bytes` buffer.
+- `&x[a:b]`: E0315 says a slice is already a borrow (advice only where a
+  bare slice fits).
+- `if x = 4`: one error with a certified `==` fix; `x ** 2`: Cave has no
+  power operator.
+- A missing `use std::Option`/`Result` used several times in a file: one
+  error (with the certified import); its other symptoms are dropped only
+  when re-checking with the import adds no error. `cave test` and
+  `analyze --workspace` still list every symptom (they skip fix
+  validation).
+- Docs: traps-table rows for all of the above; E0315 names `len(v[i])` of
+  an owning element; what to return instead of a slice; a slice is passed
+  without `&`.
+
+Evaluations (held-out oracles; agent claims "per its report"):
+- Haiku, HTTP/1.x request parsing: 3 samples + 10 hidden identical; no
+  diagnostics.
+- Sonnet, email header unfolding: 3 samples + 10 hidden identical; one
+  E0315 (`&data[a:b]`) led to the slice note.
+- Haiku, RPN i64 calculator: 2 samples + 5 hidden identical.
+- Sonnet, two-file module program (CSV, Map, sorting, cents): sample + 6
+  hidden identical; a missing `use std::Option` cascade led to the
+  one-error change above.
+
+Verification: every slice ran `cargo fmt --check`, `cargo clippy
+--workspace --all-targets -D warnings` and `cargo test --workspace`, and
+had a fresh-clone gate (gates 559–576; failures were the known network
+timing flakes, rerun and passing, and one load-sensitive
+`granite_form` timing test, passing at 1.98 s of a 5 s limit when rerun).
+Open questions for the owner are in the handoff: the trailing-comma
+inconsistency after a `>` type, and the two-statements-per-line rule.
+- Haiku, access-log statistics with `Map` and sorting: sample and hidden
+  3000-line file identical; one E0315 repaired from its note.
+- Sonnet, MIME base64 of a file: sample and nine hidden sizes identical;
+  per its report it checked against coreutils `base64` against the
+  instructions (disclosed).
+
+## Overnight development (2026-12-14; local branches, not pushed)
+
+- **ADR 0238** (proposed, for owner review), branch `dev/const-patterns`
+  (built on the integration of ADRs 0232 and 0234): a constant's name is
+  a pattern in a literal `match`, alone or among alternatives; its type
+  must equal the subject's. The linker records the name like any constant
+  use; IR and backends are unchanged. `m::NAME =>` stays one E0100, now
+  without the enum-only note. Test: `const_patterns`.
+## Overnight development (2026-12-14; local branch, not pushed)
+
+- **ADR 0241** (proposed, for owner review), branch `dev/const-array-len`
+  (on ADR 0234): an integer constant names an array length, `[u8; N]` and
+  `[0; N]`, including struct fields; the type is exactly `[T; value]`.
+  Constants are entered before struct types are resolved. IR unchanged.
+  Test: `const_array_lengths`.
+
+## Overnight development (2026-12-13 night; local branches, not pushed)
+
+- **ADR 0232** (proposed, for owner review), branch
+  `dev/match-alternatives`. A `match` arm may list alternatives:
+  `1 | 2 | -4 =>` on an integer, `u8` or `bool`, and `A | C =>` or
+  `B(_) | D(_) =>` on an enum (no names bound). Each alternative counts
+  towards coverage and is checked as its own arm would be (`E0703` for a
+  repeat, in or across arms). Literal arms lower to an `||` of
+  comparisons; enum arms to one tag test per variant into a single body.
+  Native, data-stack placement, the interpreter and
+  ASan/UBSan with leak detection agree. Test: `match_pattern_alternatives`.
+- **ADR 0233** (proposed, for owner review), branch
+  `dev/inclusive-range`. `for i in a..=b` includes `b`. A hidden flag
+  ends the loop, so `b` may be the type's maximum (`a..b + 1`, the old
+  advice, wraps to an empty range there). Native, data-stack placement,
+  the interpreter and ASan/UBSan agree. Test: `for_inclusive_ranges`.
+- **ADR 0234** (proposed, for owner review), branch `dev/const-items`.
+  Top-level `[pub] const NAME: T = value` for `i32`, `i64`, `u8`, `bool`
+  and `f64`. Values are computed when checking, with the run-time rules
+  (wrapping, `MIN / -1`, arithmetic `>>`); a division by zero, a bad
+  shift, a call or a cast is `E0326`, a cycle `E0327`, another type
+  `E0328`. Uses become literals in the typed tree, so IR and backends are
+  unchanged. Works across modules (`m::NAME`, `use m::NAME`); a local
+  hides a constant. `m::NOPE` on a module is now `E0602`, not "unknown
+  enum". Test: `const_items`.
+## Overnight development (2026-12-14; local branches, not pushed)
+
+- **ADR 0235** (proposed, for owner review), branch
+  `dev/int-literal-forms`: integer literals `0xFF`, `0b1010`, `0o17` with
+  `_` separators. Same `Int` token as decimal, so it is a value checked
+  against its type's range (not a bit pattern); lowercase prefix only;
+  each malformed form is one E0010. Test: `radix_integer_literals`.
+- **Diagnostic note** (no ADR), branch `dev/call-borrow-note`. A call's
+  result of type `T` passed where `&T` is expected now gets the note to
+  write `&` before the call (valid since ADR 0217). The quick reference's
+  E0300 row says so too. Found by a held-out Haiku evaluation
+  (2026-12-13), which bound each result first. Test:
+  `call_result_argument_gets_a_borrow_note`.
+- **ADR 0236** (proposed, for owner review), branch `dev/bool-int-cast`:
+  `b as T` for a `bool` and an integer type `T` is `1` or `0`. Lowered to a
+  branch that stores into a slot (like `&&`), so the IR `Cast` stays
+  numeric-only and backends are unchanged. Casts to `bool` stay E0714 with
+  the note `n != 0`; `bool as f64` notes `(b as i32) as f64`. Test:
+  `bool_to_integer_casts`.
+- **ADR 0237** (proposed, for owner review), branch `dev/std-append-hex`:
+  `std::append_i64_hex(out, value, min_digits)`, lowercase, zero-padded,
+  the 64-bit pattern for negatives, never traps. Written in Cave. Test:
+  `std_append_i64_hex_matches_rust` (Rust's `{:0w$x}` as the oracle).
+## Overnight development (2026-12-14; local branch, not pushed)
+
+- **ADR 0239** (proposed, for owner review), branch `dev/std-str-eq`:
+  `std::str_eq(a: &str, b: &str) -> bool` and `std::str_cmp` (byte
+  order, like `bytes_cmp`), in Cave; E0309 on two `str` names the call
+  for names and plain literals. Test: `std_str_eq_and_cmp`.
+## Overnight development (2026-12-14; local branch, not pushed)
+
+- **ADR 0240** (proposed, for owner review), branch `dev/proc-env-get`:
+  `proc::env_get(name: &str, out: &mut bytes) -> bool` reads an
+  environment variable (raw bytes; unset, empty name, `=` or NUL give
+  false with `out` unchanged). In `proc` rather than a new `env` module,
+  which would hide a program's own `env.cave`. Test:
+  `proc_env_get_reads_the_environment`.
+## Overnight development (2026-12-14; local branch, not pushed)
+
+- **ADR 0242** (proposed, for owner review), branch `dev/std-ascii-upper`:
+  `std::ascii_upper`, `std::bytes_upper_ascii`,
+  `std::bytes_eq_str_ignore_ascii_case` and
+  `std::bytes_starts_with_str_ignore_ascii_case`, in Cave, ASCII-only.
+  Test: `std_ascii_upper_and_str_ignore_case_match_rust`.
+
+## Overnight development (2026-12-12 night; local branches, not pushed)
+
+- **ADR 0227** (proposed, for owner review), branch `dev/match-literals`.
+  `match` on `i32`, `i64`, `u8` or `bool` takes literal patterns (`0`,
+  `-1`, `'a'`, `true`) and a final `_`. Checked exhaustiveness and
+  repeats; lowered to a hidden binding and an `if` chain, so the IR and
+  backends are unchanged. An alternative (`1 | 2`, `A | B`), a range
+  (`1..5`) or a guard after any pattern is now one targeted `E0100`
+  instead of three or four parse errors. Native, `--release` with data-stack placement,
+  the interpreter and ASan/UBSan agree on the test programs. Test:
+  `match_on_integer_and_bool_literals`.
+
+- **ADR 0228** (proposed, for owner review), branch `dev/std-bits`. `std`
+  gains `count_ones`, `leading_zeros`, `trailing_zeros`, `rotate_left`
+  and `rotate_right` for `i32` and `i64`, written in Cave. 1,500 random
+  and boundary cases agree with Python's integers in debug and release.
+  Test: `std_bit_counts_and_rotation` (native build and interpreter).
+
+- **ADR 0229** (proposed, for owner review), branch `dev/int-min-literals`.
+  `-2147483648` and `-9223372036854775808` are valid literals. Only the
+  negated literal one past the maximum is folded, so every expression
+  that was valid keeps its typed form. The C backend emits minimums as
+  `(INT64_C(-9223372036854775807) - 1)`. Test:
+  `integer_minimum_literals`.
+
+## Signal deaths named (ADR 0231, proposed; 2026-12-13)
+
+- `cave run` prints `cave: the program was killed by signal 11 (SIGSEGV):
+  a stack overflow causes this ..., and so can a fault in C code` and
+  still exits 134 (silent for `SIGPIPE`);
+  `cave test` shows the same text in its `FAILED (...)`. Runtime traps
+  are unchanged. Test: `signal_death_is_named`.
+
+## `cave fmt` (ADR 0230, proposed; 2026-12-13)
+
+- `cave fmt [--check] <file.cave>...` re-indents (four spaces per `{`,
+  one level for `(`/`[` contents and for a line continuing an operator),
+  trims trailing whitespace, and keeps at most one blank line. It never
+  moves a token to another line, refuses a file with syntax errors or
+  `\r`, and leaves a file unchanged unless its token kinds lex the same.
+- Evidence: 5 repository files would change; on the 163-program fuzz
+  corpus `cave check` gives the same result before and after; 699
+  whitespace-scrambled copies of 247 sources all format back to the
+  same text. Unit tests in `cave-syntax/src/fmt.rs`, e2e
+  `fmt_reindents_checks_and_refuses_broken_files`.
+- After review: exclusive temporary file (no writing through a planted
+  link), permissions kept, links and read-only files refused, exit 2 on
+  failure, continuation lines anchored to their statement.
+- The repository's own files are not reformatted in this commit.
+
+## Post-beta development (2026-12-12)
+
+- **ADR 0217.** A shared borrow of a call result can be passed directly
+  to another function, including `consume(&make_bytes()?)`. The
+  interpreter and native compiler agree on evaluation order. The IR
+  drops the two owners in reverse order on success, and sanitizer runs
+  cover failure in either argument with leak detection enabled.
+- **Parser.** On rustc 1.99.1 the dev baseline overflowed an 8 MiB stack
+  on the existing 310-parenthesis test. Moving error formatting out of
+  the recursive parser frame restored the original depth test (`61c9a94`).
+- **Verification.** `cargo fmt --all -- --check` and strict workspace
+  Clippy passed. The workspace suite passed 1,202 tests with one existing
+  SQLite test ignored because it allocates over 2 GiB.
+- **ADR 0219** (option 2, decision L2). A copyable field of a sequence
+  element is read and assigned in place: `rows[i].count`,
+  `rows[i].pos.x = 3`. `SeqGet` and `SeqSet` carry a field path, so the
+  bounds check, the order (index, then value, then bounds check, then
+  store) and the borrow rules are the ones whole elements already had.
+  The verifier requires a copyable field at the end of the path. Owning
+  fields, borrowing a field, indexing inside an element and `+=` stay
+  errors with reworded advice. Both backends agree. A value that empties
+  the sequence makes the store trap. ASan and UBSan are clean, with leak
+  detection, on owning elements.
+- **Next.** ADR 0222 still needs its map design and benchmarks. L1 needs a range
+  and overflow proposal. Declaration-time checking of unused generics is
+  targeted for 0.2.
+
 ## Cave 0.1.0-beta.1 published (2026-12-12)
 
-The annotated tag `v0.1.0-beta.1` points to candidate 5, source
-`3349f16ce1bf68c28d6d3c42ab078a810fa93a8d`. The owner confirmed the
-Debian 13 x86-64 archive and its SHA-256 file were uploaded to the
-[release page](https://code.mattnovak.email/matt/cave/releases).
-Commit `a8a4f9f` records all five release gates for that archive in the
-[readiness assessment](release/beta-0.1-readiness.md).
+- **Tag:** the owner approved the release. The annotated tag
+  `v0.1.0-beta.1` names the source commit
+  `3349f16ce1bf68c28d6d3c42ab078a810fa93a8d`, the fifth candidate. Master
+  fast-forwarded from `26350dc` to the evidence commit `a8a4f9f`, and
+  master and the tag were pushed to origin. Neither was force-pushed.
+- **Archive:** `cave-0.1.0-beta.1-linux-x86_64.tar.gz`, SHA-256
+  `fbb7b56ad58c6866d7ae190e133916063db53268f39dfbfe8640401d51c2bf12`,
+  built on Debian 13. All five ADR 0169 gates passed on it; the
+  evidence is in `docs/release/beta-0.1-readiness.md` on master.
+- **Publication.** The owner confirmed uploading the archive and its
+  companion SHA-256 file to the local forge's release page.
+- **Superseded candidates**, not to be published:
+  - the fourth, `4610f17`: no `-fstack-clash-protection`, which Debian
+    13's GCC leaves off;
+  - the third, `e483bea`: the TLS error-queue bug and unbounded SMTP
+    replies;
+  - the second, `4aed217`: the TLS hostname and NUL bugs;
+  - the first, `9ba2894`.
+- **Owner rulings (2026-12-12):**
+  - ADR 0169 adopted.
+  - ADRs 0213, 0214, 0215, 0223, 0224 and 0225 adopted as reviewed. Of
+    these, 0223 and 0225 are only on the development branch.
+  - ADR 0217 option 2 is implemented on dev after beta.1.
+  - Designs chosen for a later release:
+    - ADR 0219 option 2 (decision L2);
+    - ADR 0222 option B, for detailed design;
+    - unused generics checked at declaration in 0.2;
+    - L1 contextual typing in a later beta.
+
+  `docs/DECISIONS.md` records each as adopted, chosen, or implemented.
+- **Development branch:** `dev/after-beta1` is local and not pushed. It
+  holds the work after the candidate: the parser hint for `if` and
+  `match` used as values, the mutation fuzzer, journey 28, and
+  documentation fixes from gate 4.
+
+## Release candidate 0.1.0-beta.1, third candidate (2026-12-12; superseded)
+
+- **Candidate:** the third, source `e483bea` on local branch
+  `beta/0.1.0-beta.1-candidate-3-src`. It is `4aed217` plus six fix
+  commits. Its archive's SHA-256 is
+  `e110cbb2a736c6844cb82363717ed56d9b5ae2a1c2cc2fc2357a8dcf8e2f50fd`,
+  built on Debian 13.
+- **Gates:** all five ADR 0169 gates passed on that archive. In gate 4,
+  Sonnet and Haiku each scored 63/63 on the held-out task with no human
+  intervention. The evidence commit is `afa2843` on
+  `beta/0.1.0-beta.1-candidate-3`, which adds to
+  `docs/release/beta-0.1-readiness.md`.
+- **Superseded:**
+  - the second candidate, `4aed217`. Its archive has these defects, so
+    it should not be published:
+    - `tls::connect_tls` with an empty hostname skipped the hostname
+      check;
+    - TLS names and paths containing a NUL byte were cut short;
+    - `sqlite::prepare` with a NUL byte ran only the SQL before it;
+    - `http` copied from a NULL pointer on an empty URL, which is
+      undefined behaviour in C.
+  - the first candidate, `9ba2894`. Its shipped release contract
+    contradicted the release notes.
+- **Next:** tagging `v0.1.0-beta.1` and publication wait for the owner.
+  The procedure is in `docs/release/RELEASING.md`.
 
 ## Closing the beta gap (night of 2026-12-10)
 
@@ -212,6 +570,194 @@ gap. Each slice below is gated in a fresh clone and reviewed before master.
   shared reference to a whole `bytes`) is accepted for a `&[u8]`
   parameter; std's read-only byte helpers take slices. Test:
   `a_whole_buffer_is_accepted_for_a_slice`.
+- **Beta journey 28 (`calc`, from scratch, a line-by-line `i64`
+  calculator) on 2026-12-12, the third candidate archive (`e483bea`,
+  SHA-256 `e110cbb2…50fd`).**
+  - **Task:**
+    - `calc FILE` evaluates each line as an expression, or a definition
+      `let NAME = EXPR`. The grammar has the usual precedence,
+      parentheses and unary minus.
+    - It reports `syntax error`, `overflow`, `division by zero` or
+      `undefined name NAME`, with exact rules: the whole line is parsed
+      first, evaluation runs left to right, and a failed definition binds
+      nothing.
+    - Arithmetic is exact on 64-bit integers. `MIN / -1` overflows,
+      `MIN % -1` is 0, and the remainder takes the sign of the dividend.
+      Cave's own integer arithmetic wraps, so overflow has to be detected
+      by hand.
+    - Parentheses nest 2000 deep, and a line is up to 100000 bytes.
+  - **Grader:** 28 held-out checks, md5 `2b7f9911…`, against an
+    independent Python model. They include integer limits, the order in
+    which errors are found, `let` word boundaries, CR handling, other
+    whitespace bytes, NUL and high bytes, deep nesting, long lines, 3000
+    random lines and 200000 lines.
+    - The assessor's reference (recursive descent, 2000-deep recursion at
+      the default `-O0`) passes 28/28.
+    - Ten seeded mutants score 16–27. They break the remainder's sign,
+      overflow in `+`, `*` and literals, `MIN % -1`, the CR rule, the
+      parse-first rule, the 32-byte name limit, the `let` word boundary,
+      and failed definitions.
+
+  | Model | Held-out | Lines | Compiler errors (per its report) |
+  |---|---|---|---|
+  | Sonnet | 28/28 | 364 | E0300 once (`fs::write_all` with a literal) |
+  | Haiku | 28/28 | 456 | none |
+
+  - **Interventions:** none. The assessor rebuilt each submission with
+    the archive compiler and graded it.
+  - Both models wrote an iterative shunting-yard parser to avoid deep
+    recursion, per their reports.
+  - **Gaps the models reported:**
+    - `const` was not documented as absent (Haiku). Added to the
+      reference's not-yet list.
+    - Sonnet wanted the E0300 note to name `fs::write_str`. It already
+      does.
+    - Haiku said the `fs` table does not mention directories. It does:
+      `read_all_bytes` says a directory gives an error.
+    - Both found the reference long, at about 3100 lines.
+
+- **Compiler mutation fuzzing (2026-12-12, `tools/fuzz/mutate_fuzz.py`).**
+  - **Corpus:** about 180 programs from the repository: the examples,
+    `std`, the benchmarks, the end-to-end tests' embedded programs, and
+    the journey 24–27 submissions.
+  - **Token edits (seeds 1 and 2, 15,000 mutants):** no compiler panic,
+    no hang, and no build failure after a clean `cave check`, other than
+    test programs whose `extern "C"` fixtures need `--link`.
+  - **Under ASan and UBSan, token edits (seeds 3 and 4, 20,000
+    mutants):** every mutant that passed `check` was built and run. 1,174
+    runs were clean, and the other 23 hit Cave's own checked traps,
+    stack overflow from unbounded recursion, or the 10-second limit.
+  - **Under ASan and UBSan, line edits (seeds 5 and 6, 14,000
+    mutants):** 2,938 runs were clean, and the rest hit checked traps,
+    stack overflow or the time limit. One real finding, now fixed
+    (`21d3749`):
+    `http::perform` with an empty URL copied from a NULL pointer
+    (`memcpy(c, NULL, 0)`), which is undefined behaviour in C. The
+    candidate-2 archive has it.
+  - **Two design findings:**
+    - A Rust-style `if n < 2 { n }` passes `check` silently and recurses
+      forever. Warning E0207 now reports it (ADR 0225, for owner
+      review).
+    - Debian 13's GCC does not add stack-clash probes. The driver now
+      asks for them (ADR 0224, for owner review).
+- **Beta journey 27 (`runall`, from scratch, runs a list of commands
+  with `proc`) on 2026-12-12, the 0.1.0-beta.1 candidate archive
+  (`4aed217`, SHA-256 `d91df438…5d04`).**
+  - **Task:**
+    - `runall [--keep-going] FILE` runs each line's command (words
+      separated by spaces, an absolute program path, no shell), one at a
+      time, with the standard streams inherited.
+    - After each command it reports `ok`, `exit C`, `signal S`, `cannot
+      run` or `malformed` on stderr, before the next one starts. It stops
+      at the first failure unless `--keep-going` is given.
+    - Arguments are raw bytes, and `argv[0]` is the first word.
+  - **Grader:** 29 held-out checks, md5 `93537526…`. They cover exit
+    codes, signals 9 and 15, missing, non-executable and directory
+    programs, stderr ordering against the children's own stderr, the
+    exact argv (through a small C program), non-UTF-8 arguments, an
+    inherited stdin, and usage errors. The assessor's reference passes
+    29/29. Six seeded mutants score 25–28: no stop after a failure, tabs
+    as separators, a signal reported as an exit, comments not skipped, a
+    `cannot run` counted as run, and the option accepted after FILE.
+
+  | Model | Held-out | Lines | Compiler errors (per its report) |
+  |---|---|---|---|
+  | Sonnet | 29/29 | 148 | none |
+  | Haiku | 29/29 | 212 | none in `runall`; E0315 once in a probe (`to_bytes` of a literal) |
+
+  - **Interventions:** none. The assessor rebuilt each submission with
+    the archive compiler and graded it.
+  - **Found by the models, per their reports, and acted on:**
+    - Sonnet: `proc::arg_append` takes `&bytes`, so each word had to be
+      copied out of the line first. ADR 0223 (`a6b7739`, for owner
+      review) makes it `&[u8]`; existing calls keep their meaning.
+    - Haiku: the reference did not say that a program that cannot be
+      started is `SpawnError` (2 or 13), not an exit of 127. Added
+      (`8a4f848`).
+    - Haiku copied the reference's `proc` example, which built each
+      argument through `to_bytes` of a `str` binding. The example now
+      uses `std::bytes_from_str("...")` (`acaf9dd`).
+- **Beta journey 26 (`splitby`, from scratch, one output file per key)
+  on 2026-12-11, the 0.1.0-beta.1 candidate archive (`4aed217`, SHA-256
+  `d91df438…5d04`).**
+  - **Task:**
+    - `splitby OUTDIR FILE` reads `KEY<TAB>REST` lines and writes each
+      key's values to `OUTDIR/KEY.txt`, in order of first appearance.
+    - Before creating anything it checks every output name. If one
+      exists (a file or a directory), it reports the first and creates
+      nothing. Files are created exclusively.
+    - The input is 1M records over 1,000 keys (about 21 MB).
+  - **Grader:** 31 held-out checks, md5 `2adddda7…`. The assessor's
+    reference passes 31/31. Seven seeded mutants:
+    - six are caught, scoring 19–30: no existence check, uppercase keys
+      accepted, no CR removal, a directory not counted as existing,
+      exit 0 with malformed lines, and 33-byte keys;
+    - one is not caught: truncating instead of creating exclusively.
+      The existence check runs first, so the grader cannot tell them
+      apart.
+
+  | Model | Held-out | Lines | Compiler errors (per its report) |
+  |---|---|---|---|
+  | Sonnet | 31/31 | 175 | none |
+  | Haiku | 31/31 | 203 | none |
+
+  - **Interventions:** none. The assessor rebuilt each submission with
+    the archive compiler and graded it.
+  - **Found by the models, per their reports, and acted on:**
+    - `fs` has no `exists` or `stat` (`46a83fb`). Both models, like the
+      assessor's reference, tested a name by opening it. A dangling
+      symbolic link then looks missing, and the later exclusive create
+      fails. The reference now says to test a name with
+      `fs::create_file`, whose EEXIST covers files, directories and
+      dangling links.
+    - Haiku read the reference as limiting the implicit `&mut` reborrow
+      to non-generic functions, and wrote `&mut *m`. The reference did
+      say that, in a paragraph left over from ADR 0180. ADR 0182 had
+      already allowed it for a generic parameter written as `&mut T`,
+      and a bare `m` passed to `std::map_index_or_put` compiles. Review
+      BR found the stale paragraph; it is corrected.
+  - **Not acted on:** Haiku asked, per its report, when `use fs::FsError`
+    is needed. Matching its variants needs no import, as for `Result`.
+  - The reference's length, raised in journeys 9–25, is answered by the
+    new quick reference (`d251d21`), which this archive does not ship
+    yet.
+- **Beta journey 25 (`groupstat`, from scratch, per-key `f64`
+  statistics) on 2026-12-11, the 0.1.0-beta.1 candidate archive
+  (`4aed217`, SHA-256 `d91df438…5d04`).**
+  - **Task:**
+    - `groupstat [--top N] FILE` reads `KEY<TAB>VALUE` lines, with a
+      strict decimal grammar: no `+`, exponent, `.5` or `5.`. A malformed
+      line is reported with its line number.
+    - Each group's count, sum, mean, minimum and maximum are printed to
+      3 decimals, rounded as `%.3f` does. Groups are ordered by sum
+      descending, then by key, and `--top N` keeps the first N.
+    - The input is 1M records over 100k keys.
+  - **Grader:** 64 held-out checks, md5 `365be2b5…`. The assessor's
+    reference passes 64/64. Eight seeded mutants score 29–63: no CR
+    removal, any number `parse_f64` accepts, no key tie-break, `--top`
+    ignored, blank lines not numbered, 65-byte keys, an integer mean, and
+    exit 0 with malformed lines.
+
+  | Model | Held-out | Lines | Compiler errors (per its report) |
+  |---|---|---|---|
+  | Sonnet | 64/64 | 192 | 2 × E0315 (`&to_bytes("...")` and `to_bytes("literal")`) |
+  | Haiku | 64/64 | 266 | none |
+
+  - **Interventions:** none. The assessor rebuilt each submission with
+    the archive compiler and graded it.
+  - **Found by the models, per their reports, and acted on (`e86f67f`):**
+    - The reference did not say that the index sorts are stable when
+      descending, or that `sort_order_by_f64` exists alongside the
+      others.
+    - Neither model found `fs::write_str(2, "...")` for a fixed stderr
+      message.
+    - The `to_bytes("literal")` note did not offer
+      `std::bytes_from_str`.
+  - **Not acted on:**
+    - Haiku said `parse_f64` accepts `inf` and `nan`. Its doc comment
+      and the reference say it does not, and the reference's grammar for
+      it is exact.
+    - The reference's length (about 3,100 lines) was raised again.
 - **Beta journey 24 (`relay`, from scratch, a many-client chat server on
   epoll) on 2026-12-11, compiler `ece5c87`.**
   - **Task:** `relay PORTFILE`, one process and one thread serving every
@@ -1304,7 +1850,8 @@ gap. Each slice below is gated in a fresh clone and reviewed before master.
   after 0 ms. Prompted by Sonnet's STARTTLS report (drain timeout
   undocumented). No in-tree caller passes a negative value (the smtp app
   and magma bench can pass 0 from the command line, meaning no timeout,
-  as before). Deferred: smtp's `connect_*`/`starttls` should reject
+  as before; since `8b95771` an smtp `timeout_ms` of 0 or less makes
+  every reply `Timeout` at once). Deferred: smtp's `connect_*`/`starttls` should reject
   `timeout_ms < 1`, after the Bedrock smtp-argument feature lands. Test
   `net_timeouts_refuse_negative_ms_and_keep_the_previous_one`.
 
@@ -6612,7 +7159,8 @@ Limitations:
 - Explicit integer conversions `expr as T` among `u8`/`i32`/`i64` (ADR 0029,
   value-preserving or trapping); `i32`/`i64`/`u8` still never mix **implicitly**.
   No `bool`↔int or other casts, and no `From`/`Into` conversions yet.
-- Most-negative integer literal not directly writable (use `-MAX - 1`).
+- Most-negative integer literal: not directly writable in 0.1.0-beta.1 (use `-MAX - 1`); written directly from the next beta (ADR 0229).
+  (Lifted on branch `dev/int-min-literals`, ADR 0229, proposed.)
 - Arithmetic wraps (no checked/trapping mode yet).
 - Aggregates: owning structs are move-only; no partial init; no aggregate `==`; projections only
   on places (not arbitrary rvalues); layout is the C backend's, not a stable ABI.

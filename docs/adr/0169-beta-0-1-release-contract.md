@@ -1,10 +1,9 @@
 # ADR 0169 — Cave 0.1 beta: release contract
 
 **Status:** Adopted by the owner on 2026-12-12, recorded with the fifth
-release candidate. Proposed 2026-12-10; decisions D1–D3 made by the owner on
-2026-12-10: D1 (b) prebuilt archive, D2 as drafted, D3 MIT OR Apache-2.0
-(the owner approved the licence texts the same day; both files are in the
-repository and the archive). A beta is released only when the owner
+release candidate. Proposed 2026-12-10; D1 (prebuilt archive) and D2 (compatibility policy)
+were decided on 2026-12-10. The owner corrected D3 to Apache-2.0 only on
+2026-12-15. A beta is released only when the owner
 tags it (`v0.1.0-beta.N`); the tag, not this file, records the release.
 The evidence is in `docs/release/beta-0.1-readiness.md` in Cave's source
 repository.
@@ -125,7 +124,8 @@ Within the 0.1 beta series:
 - **Release archive (D1), implemented (2026-12-10):**
   `tools/release/build-archive.sh <new-dir>` writes
   `cave-<version>-linux-<arch>.tar.gz` and its `.sha256`: a release
-  `README.md` (`docs/release/ARCHIVE-README.md`), `bin/cave`,
+  `README.md` (from `docs/release/ARCHIVE-README.md` in the source
+  tree), `bin/cave`,
   `bin/quarry`, Quartz and Fetch as source, examples, the language
   reference, `INTERFACE.md`, the specs, the Quarry workflow, this ADR,
   `INSTALL.md`, `BUILD-INFO`, `runtime-dependencies.txt`,
@@ -136,10 +136,9 @@ Within the 0.1 beta series:
 
 ### Licensing (owner decision D3)
 
-**Decided (2026-12-10): MIT OR Apache-2.0,** matching the README and the
-Cargo metadata. The owner approved the licence texts on 2026-12-10, and
-`LICENSE-MIT` and `LICENSE-APACHE` are at the repository root. The release
-archive ships both.
+**Owner decision, corrected 2026-12-15.** Cave uses Apache-2.0 only.
+The repository and release archive include the Apache License, Version 2.0
+as `LICENSE`. Each workspace crate inherits the same SPDX identifier.
 
 ## Release gates
 
@@ -162,7 +161,7 @@ commands and outputs recorded:
    representative feature against a held-out grader. Their interventions
    and guesses are recorded.
 5. **Policy and docs:** the compatibility policy, a "known limitations"
-   page, release notes and licence files are in the tag.
+   page, release notes and Apache `LICENSE` are in the tag.
 
 ## Consequences
 

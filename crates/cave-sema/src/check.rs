@@ -33,9 +33,28 @@ const STD_OPTION: &str = "std::Option";
 
 /// Check a whole module. Returns a typed module only when there were no errors.
 pub fn check_module(module: &Module, diags: &mut Diagnostics) -> Option<TModule> {
+    check_module_with_consts(module, diags).0
+}
+
+/// `check_module`, also returning every constant whose own check succeeded
+/// (ADR 0234), sorted by qualified name: its checked type and computed value.
+/// A constant is listed even when the rest of the program has errors; one
+/// that failed (a bad value, a cycle, a repeated name) is not.
+pub fn check_module_with_consts(
+    module: &Module,
+    diags: &mut Diagnostics,
+) -> (Option<TModule>, Vec<CheckedConst>) {
     let mut checker = Checker::new(diags);
     checker.failed_items = module.failed_items.iter().map(|f| f.name.clone()).collect();
     checker.bare_fn_values = module.bare_fn_values.clone();
+    checker.const_refs = module
+        .const_refs
+        .iter()
+        .map(|(sp, q)| ((sp.start, sp.end), q.clone()))
+        .collect();
+    // Constants are known before any type is resolved: a struct field may
+    // be `[u8; N]` (ADR 0241). Their values are computed on first use.
+    checker.register_consts(module);
     checker.collect_struct_names(module);
     checker.collect_enum_names(module);
     checker.build_struct_table(module);
@@ -55,6 +74,8 @@ pub fn check_module(module: &Module, diags: &mut Diagnostics) -> Option<TModule>
     checker.collect_externs(module);
     checker.check_failed_duplicates(module);
     checker.check_main();
+    checker.check_consts(module);
+    let consts = checker.checked_consts();
 
     let mut functions = Vec::new();
     for func in &module.functions {
@@ -104,7 +125,11 @@ pub fn check_module(module: &Module, diags: &mut Diagnostics) -> Option<TModule>
         }
     }
 
-    if checker.diags.has_errors() {
+    for d in std::mem::take(&mut checker.trap_warnings) {
+        checker.diags.push(d);
+    }
+
+    let module = if checker.diags.has_errors() {
         None
     } else {
         Some(TModule {
@@ -113,7 +138,8 @@ pub fn check_module(module: &Module, diags: &mut Diagnostics) -> Option<TModule>
             functions,
             externs: checker.externs_out,
         })
-    }
+    };
+    (module, consts)
 }
 
 #[derive(Clone)]
@@ -132,6 +158,51 @@ struct Sig {
     params: Vec<Ty>,
     ret: Ty,
     name_span: Span,
+}
+
+/// How a field chain over an index, `base[index].a.b`, resolves (ADR 0219).
+enum ElemField {
+    /// `base` is a sequence: a bounds-checked access to fields of one
+    /// element, lowered to `SeqGet`/`SeqSet` with a field path.
+    Seq {
+        info: PlaceInfo,
+        index: Box<TExpr>,
+        fields: Vec<u32>,
+        ty: Ty,
+        /// The field path as written, `a.b`, for diagnostics.
+        last: String,
+    },
+    /// Anything else (a fixed array): the ordinary place, checked as before.
+    Place(PlaceInfo),
+    /// An error was reported.
+    Failed,
+}
+
+/// `base[index].a.b`: the indexed base, the index, the index expression's
+/// span, and the fields from the element outward with each field's span and
+/// the span of the expression it projects from. `None` unless `expr` is a
+/// field chain (at least one field) directly over an index.
+#[allow(clippy::type_complexity)]
+fn elem_field_chain(expr: &Expr) -> Option<(&Expr, &Expr, Span, Vec<(&str, Span, Span)>)> {
+    let mut fields = Vec::new();
+    let mut cur = expr;
+    while let ExprKind::Field {
+        base,
+        field,
+        field_span,
+    } = &cur.kind
+    {
+        fields.push((field.as_str(), *field_span, base.span));
+        cur = base;
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    fields.reverse();
+    match &cur.kind {
+        ExprKind::Index { base, index } => Some((base, index, cur.span, fields)),
+        _ => None,
+    }
 }
 
 /// Outcome of resolving a place expression.
@@ -165,8 +236,20 @@ struct FnInstance {
     span: Span,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BorrowPosition {
+    Binding,
+    CaveArgument,
+    GenericArgument,
+    ForeignArgument,
+}
+
 struct Checker<'a> {
     diags: &'a mut Diagnostics,
+    /// E0208 warnings (ADR 0243), added to `diags` when checking ends: many
+    /// checks compare `diags.len()` before and after to detect an error, and
+    /// a warning pushed meanwhile would look like one (review of the merge).
+    trap_warnings: Vec<Diagnostic>,
     struct_names: HashSet<String>,
     structs: StructTable,
     enum_names: HashSet<String>,
@@ -206,21 +289,14 @@ struct Checker<'a> {
     generic_fns: HashMap<String, Function>,
     /// Active type-parameter substitution while an instance is being checked.
     type_subst: HashMap<String, Ty>,
+    /// The `*b` of `a * *b` being checked (for the `**` power note).
+    mul_rhs_derefs: HashSet<Span>,
     /// The span of the expression being checked as a `return` operand (for
     /// the ADR 0122 note on `return Ok(...)`).
     return_operand: Option<Span>,
     /// Checking an argument of a generic call: a borrow written in the call
     /// is rejected there, so the borrow note differs (ADR 0127 review).
     in_generic_args: bool,
-    /// Set by `check_generic_call` just before `check_borrowable` checks one
-    /// argument, and cleared by `check_borrowable` on entry, so it never
-    /// leaks into calls nested inside the argument (ADR 0137).
-    generic_arg_next: bool,
-    /// Set just before checking a Cave call's argument whose parameter is
-    /// `&str`: there a bare string literal is accepted (ADR 0189), so the
-    /// E0315 note on `&"text"` says to drop the `&`. Cleared by
-    /// `check_borrowable` on entry, so it never reaches a nested borrow.
-    lit_arg_str_next: bool,
     /// How many `while` bodies enclose the statement being checked, so a
     /// `break` or `continue` outside a loop is reported (ADR 0171).
     loop_depth: u32,
@@ -228,6 +304,13 @@ struct Checker<'a> {
     for_vars: Vec<Span>,
     /// The subset of `for_vars` that name an element (ADR 0186).
     each_vars: Vec<Span>,
+    /// Declaration spans of function parameters, which are immutable (ADR
+    /// 0136), so "declare it with `var`" does not apply to them. Spans, not
+    /// binding ids: ids restart in each function.
+    param_decls: HashSet<Span>,
+    /// Name spans of match-arm payload bindings (`Err(msg) =>`): immutable,
+    /// and not declarable `var` (eval-cfg, 2026-12-14).
+    pattern_decls: HashSet<Span>,
     /// Set when a `match` subject in the current function body failed to
     /// check: its arms were skipped, so "may finish without returning"
     /// (E0306) would be a cascade, not a finding (ADR 0133).
@@ -250,17 +333,48 @@ struct Checker<'a> {
     failed_items: HashSet<String>,
     /// `Module::bare_fn_values`.
     bare_fn_values: Vec<(Span, String)>,
+    /// `Module::const_refs`, by the name's span (ADR 0234).
+    const_refs: HashMap<(u32, u32), String>,
+    /// Each constant by its linked name, with its evaluation state.
+    consts: HashMap<String, (ConstDecl, ConstState)>,
+    /// Source names of constants dropped as repeats of another item (E0201
+    /// reported); an array length naming one adds nothing (ADR 0241).
+    repeated_consts: HashSet<String>,
+    /// Constants already reported as unusable array lengths (ADR 0241): a
+    /// later use adds nothing.
+    bad_len_consts: HashSet<String>,
+    /// The constants being computed, innermost last (cycle reporting).
+    const_stack: Vec<String>,
     /// Checked foreign declarations, carried through to the TAST/IR.
     externs_out: Vec<TForeign>,
 }
 
 impl<'a> Checker<'a> {
+    /// The program's own type names and the type parameters in scope, as
+    /// bare names (ADR 0221's E0311 note never names one of them).
+    fn own_type_names(&self) -> HashSet<&str> {
+        own_bare_names(
+            self.struct_names
+                .iter()
+                .chain(self.enum_names.iter())
+                .chain(self.generic_structs.keys())
+                .chain(self.generic_enums.keys())
+                .chain(self.type_subst.keys()),
+        )
+    }
+
     fn new(diags: &'a mut Diagnostics) -> Checker<'a> {
         Checker {
+            trap_warnings: Vec::new(),
             diags,
             struct_names: HashSet::new(),
             failed_items: HashSet::new(),
             bare_fn_values: Vec::new(),
+            const_refs: HashMap::new(),
+            consts: HashMap::new(),
+            repeated_consts: HashSet::new(),
+            bad_len_consts: HashSet::new(),
+            const_stack: Vec::new(),
             structs: StructTable::new(),
             enum_names: HashSet::new(),
             enums: EnumTable::new(),
@@ -281,13 +395,14 @@ impl<'a> Checker<'a> {
             generic_bad_sig: HashSet::new(),
             generic_fns: HashMap::new(),
             type_subst: HashMap::new(),
+            mul_rhs_derefs: HashSet::new(),
             return_operand: None,
             in_generic_args: false,
-            generic_arg_next: false,
-            lit_arg_str_next: false,
             loop_depth: 0,
             for_vars: Vec::new(),
             each_vars: Vec::new(),
+            param_decls: HashSet::new(),
+            pattern_decls: HashSet::new(),
             match_subject_failed: false,
             enum_done: HashSet::new(),
             enum_args: HashMap::new(),
@@ -809,11 +924,17 @@ impl<'a> Checker<'a> {
                         Ty::Error
                     } else {
                         if !self.failed_items.contains(n) {
-                            self.diags.push(Diagnostic::error(
+                            let mut d = Diagnostic::error(
                                 codes::UNKNOWN_TYPE,
                                 te.span,
                                 format!("unknown type `{n}`"),
-                            ));
+                            );
+                            if let Some(note) =
+                                nearest_builtin_or_std_type_note(n, &self.own_type_names())
+                            {
+                                d = d.with_note(note);
+                            }
+                            self.diags.push(d);
                         }
                         Ty::Error
                     }
@@ -852,16 +973,38 @@ impl<'a> Checker<'a> {
                         "i32" | "i64" | "u8" | "bool" | "str" | "bytes" | "File"
                     )
                 {
-                    self.diags.push(Diagnostic::error(
+                    let mut d = Diagnostic::error(
                         codes::UNKNOWN_TYPE,
                         base.span,
                         format!("unknown type `{base_name}`"),
-                    ));
+                    );
+                    if let Some(note) =
+                        nearest_builtin_or_std_type_note(base_name, &self.own_type_names())
+                    {
+                        d = d.with_note(note);
+                    }
+                    self.diags.push(d);
                     return Ty::Error;
                 }
                 let ty = self.instantiate_enum(base_name, &arg_tys, te.span);
                 self.reject_owning_enum_in_aggregate(&ty, ctx, te.span);
                 ty
+            }
+            TypeExprKind::ArrayNamed(elem, name, name_span) => {
+                // ADR 0241: the constant's value, then exactly `[elem; value]`.
+                match self.const_array_len(name, *name_span) {
+                    Some(n) => self.resolve_type(
+                        &TypeExpr {
+                            kind: TypeExprKind::Array(elem.clone(), n),
+                            span: te.span,
+                        },
+                        ctx,
+                    ),
+                    None => {
+                        let _ = self.resolve_type(elem, TyCtx::ArrayElem);
+                        Ty::Error
+                    }
+                }
             }
             TypeExprKind::Array(elem, len) => {
                 let e = self.resolve_type(elem, TyCtx::ArrayElem);
@@ -1308,6 +1451,7 @@ impl<'a> Checker<'a> {
                 ));
             }
             let id = self.declare(&p.name, ty.clone(), false, p.name_span);
+            self.param_decls.insert(p.name_span);
             params.push(TParam {
                 id,
                 name: p.name.clone(),
@@ -1323,13 +1467,21 @@ impl<'a> Checker<'a> {
         let subject_failed = std::mem::replace(&mut self.match_subject_failed, saved_failed);
 
         if sig_ret != Ty::Unit && !block_always_returns(&body) && !subject_failed {
-            self.diags.push(Diagnostic::error(
+            let d = Diagnostic::error(
                 codes::MISSING_RETURN,
                 func.name_span,
                 format!(
                     "function `{inst_name}` may finish without returning a value of type `{sig_ret}`"
                 ),
-            ));
+            );
+            // Not in a generic function: the tail may have the return type
+            // in one instantiation only (review of 93c8f75).
+            let d = if func.type_params.is_empty() {
+                tail_value_note(d, &func.body, &body, &sig_ret)
+            } else {
+                d
+            };
+            self.diags.push(d);
         }
 
         self.type_subst = saved_subst;
@@ -1365,6 +1517,11 @@ impl<'a> Checker<'a> {
     /// with hidden bindings `end'` and `i'`. Both bounds are evaluated once,
     /// `start` first. The counter advances before the body, so `continue`
     /// moves to the next value; `i' + 1` cannot overflow, since `i' < end'`.
+    ///
+    /// `start..=end` (ADR 0233) adds a flag, `more' = i' <= end'`, as the
+    /// loop condition, set to `i' < end'` before the increment. On the last
+    /// pass (`i' == end'`) the increment may wrap past the maximum, which is
+    /// defined, and the wrapped value is never read.
     #[inline(never)]
     fn check_for(&mut self, stmt: &Stmt) -> TStmt {
         let StmtKind::For {
@@ -1374,6 +1531,7 @@ impl<'a> Checker<'a> {
             end,
             body,
             each,
+            inclusive,
         } = &stmt.kind
         else {
             unreachable!("check_for called on another statement")
@@ -1436,55 +1594,89 @@ impl<'a> Checker<'a> {
             ty: ty.clone(),
             span: range,
         };
-        let loop_body = TBlock {
-            stmts: vec![
-                TStmt::Let {
-                    id: var_id,
-                    name: name.clone(),
-                    ty: ty.clone(),
-                    init: read(ctr_id, &ty, *name_span),
-                    span: *name_span,
-                },
-                TStmt::Assign {
-                    place: local(ctr_id, &ty),
-                    op: Some(BinaryOp::Add),
-                    value: one,
-                    span: range,
-                },
-                TStmt::Block(tbody),
-            ],
-            span: body.span,
-        };
-        let cond = TExpr {
+        let compare = |op: BinaryOp| TExpr {
             kind: TExprKind::Binary {
-                op: BinaryOp::Lt,
+                op,
                 lhs: Box::new(read(ctr_id, &ty, range)),
                 rhs: Box::new(read(end_id, &ty, range)),
             },
             ty: Ty::Bool,
             span: range,
         };
+        // `a..=b` (ADR 0233) keeps a flag, `more`, so the counter never has
+        // to pass `b`: `b` may be the type's maximum. Before the body, `more`
+        // becomes whether this value is below `b`; the increment past the
+        // maximum then wraps (defined), and the loop ends on the flag.
+        let more_id = if *inclusive { self.fresh_id() } else { 0 };
+        let bool_place = TPlace {
+            root: TPlaceRoot::Local(more_id),
+            proj: Vec::new(),
+            ty: Ty::Bool,
+        };
+        let mut head = vec![TStmt::Let {
+            id: var_id,
+            name: name.clone(),
+            ty: ty.clone(),
+            init: read(ctr_id, &ty, *name_span),
+            span: *name_span,
+        }];
+        if *inclusive {
+            head.push(TStmt::Assign {
+                place: bool_place.clone(),
+                op: None,
+                value: compare(BinaryOp::Lt),
+                span: range,
+            });
+        }
+        head.push(TStmt::Assign {
+            place: local(ctr_id, &ty),
+            op: Some(BinaryOp::Add),
+            value: one,
+            span: range,
+        });
+        head.push(TStmt::Block(tbody));
+        let loop_body = TBlock {
+            stmts: head,
+            span: body.span,
+        };
+        let mut stmts = vec![
+            TStmt::Let {
+                id: ctr_id,
+                name: format!("{name}.next"),
+                ty: ty.clone(),
+                init: ts,
+                span: range,
+            },
+            TStmt::Let {
+                id: end_id,
+                name: format!("{name}.end"),
+                ty: ty.clone(),
+                init: te,
+                span: range,
+            },
+        ];
+        let cond = if *inclusive {
+            stmts.push(TStmt::Let {
+                id: more_id,
+                name: format!("{name}.more"),
+                ty: Ty::Bool,
+                init: compare(BinaryOp::Le),
+                span: range,
+            });
+            TExpr {
+                kind: TExprKind::Place(bool_place),
+                ty: Ty::Bool,
+                span: range,
+            }
+        } else {
+            compare(BinaryOp::Lt)
+        };
+        stmts.push(TStmt::While {
+            cond,
+            body: loop_body,
+        });
         TStmt::Block(TBlock {
-            stmts: vec![
-                TStmt::Let {
-                    id: ctr_id,
-                    name: format!("{name}.next"),
-                    ty: ty.clone(),
-                    init: ts,
-                    span: range,
-                },
-                TStmt::Let {
-                    id: end_id,
-                    name: format!("{name}.end"),
-                    ty: ty.clone(),
-                    init: te,
-                    span: range,
-                },
-                TStmt::While {
-                    cond,
-                    body: loop_body,
-                },
-            ],
+            stmts,
             span: stmt.span,
         })
     }
@@ -1713,6 +1905,7 @@ impl<'a> Checker<'a> {
                             span: body.span,
                         },
                         each: false,
+                        inclusive: false,
                     },
                     span,
                 },
@@ -1722,6 +1915,85 @@ impl<'a> Checker<'a> {
         self.for_vars.push(name_span);
         self.each_vars.push(name_span);
         TStmt::Block(self.check_block(&rewritten))
+    }
+
+    /// E0410 on `*e` where `e` is not a reference, with its notes. Out of
+    /// line: `check_place` is on the recursive path of nested places.
+    #[inline(never)]
+    fn deref_non_ref(&mut self, other: &Ty, inner: &Expr, span: Span) {
+        let d = Diagnostic::error(
+            codes::DEREF_NON_REF,
+            inner.span,
+            format!("cannot dereference non-reference type `{other}`"),
+        );
+        let mut d = self.each_var_deref_note(d, inner);
+        // `x ** 2` (Python's power) is `x * (*2)`; true of `x * *2` too
+        // (review of 6bef177).
+        if self.mul_rhs_derefs.contains(&span) {
+            d = d.with_note(
+                "this `*` dereferences the right operand of a `*`: `a ** b` and `a * *b` \
+                 both multiply by `*b`. Cave has no power operator; multiply (`x * x`), or \
+                 multiply in a loop",
+            );
+        }
+        self.diags.push(d);
+    }
+
+    /// Notes for an undefined name that is another language's value: `null`
+    /// and its spellings, and Python's `True`/`False` (an undefined name here,
+    /// so no binding or variant of that name exists). Out of line, as
+    /// `deref_non_ref`.
+    #[inline(never)]
+    fn foreign_value_notes(&self, name: &str, own_variant: bool, d: &mut Diagnostic) {
+        if matches!(name, "null" | "nil" | "NULL" | "nullptr" | "undefined") {
+            d.notes.push(format!(
+                "Cave has no `{name}`: a value that may be absent has type `std::Option<T>`, \
+                 and its empty value is `Option::None` (after `use std::Option`)"
+            ));
+        }
+        let lower = match name {
+            // A type of that name (struct, enum, generic parameter): a value of
+            // it may have been meant (review of ea6b03d). Item names are
+            // module-qualified (`main::True`).
+            _ if own_variant
+                || self.type_subst.contains_key(name)
+                || self
+                    .structs
+                    .iter()
+                    .map(|d| d.name.as_str())
+                    .chain(self.enums.iter().map(|e| e.name.as_str()))
+                    .chain(self.generic_structs.keys().map(String::as_str))
+                    .chain(self.generic_enums.keys().map(String::as_str))
+                    .any(|n| n.rsplit("::").next() == Some(name)) =>
+            {
+                return
+            }
+            "True" | "TRUE" => "true",
+            "False" | "FALSE" => "false",
+            _ => return,
+        };
+        d.notes.push(format!(
+            "Cave's `bool` values are `true` and `false`: write `{lower}`"
+        ));
+    }
+
+    /// `*x` where `x` is the element of a by-value `for x in xs` (ADR 0186):
+    /// `x` already is the element, so the note says to drop the `*`; a `&` or
+    /// `&mut` loop makes `x` a reference, which never reaches this error. It
+    /// does not suggest `&mut xs`: that fails for a `str` (E0315) and for a
+    /// shared slice (review of 9eb6702).
+    #[inline(never)]
+    fn each_var_deref_note(&self, d: Diagnostic, inner: &Expr) -> Diagnostic {
+        let ExprKind::Name(n) = &inner.kind else {
+            return d;
+        };
+        match self.lookup(n) {
+            Some(b) if self.each_vars.contains(&b.name_span) => d.with_note(format!(
+                "a `for` loop over a sequence without `&` gives each element by value, \
+                 so `{n}` already is the element: write `{n}`"
+            )),
+            _ => d,
+        }
     }
 
     /// After a header error: check the body with the loop variable declared
@@ -1838,7 +2110,7 @@ impl<'a> Checker<'a> {
         };
         let annot = ty.as_ref().map(|t| self.resolve_type(t, TyCtx::Value));
         // `let` initializers are an allowed borrow position.
-        let init_t = self.check_borrowable(init, annot.clone());
+        let init_t = self.check_borrowable(init, annot.clone(), BorrowPosition::Binding);
         let binding_ty = match annot {
             Some(want) => {
                 self.expect_ty(
@@ -1906,7 +2178,15 @@ impl<'a> Checker<'a> {
         let ret = self.cur_ret.clone();
         match value {
             Some(v) => {
-                let hint = if ret.is_int() || ret == Ty::Bool || ret.is_aggregate() || ret.is_seq()
+                // `-> Vec<u8>` already failed (E0311): `return seq_new()` then
+                // takes the failed type as its hint, so it adds no E0508.
+                let failed_seq_new = ret == Ty::Error
+                    && matches!(&v.kind, ExprKind::Call { module: None, name, .. } if name == "seq_new");
+                let hint = if ret.is_int()
+                    || ret == Ty::Bool
+                    || ret.is_aggregate()
+                    || ret.is_seq()
+                    || failed_seq_new
                 {
                     Some(ret.clone())
                 } else {
@@ -1917,7 +2197,8 @@ impl<'a> Checker<'a> {
                 let tv = self.check_expr(v, hint);
                 self.return_operand = saved_operand;
                 let tv = self.as_value(tv);
-                if ret == Ty::Unit {
+                // A parser recovery (`ExprKind::Error`) was already reported.
+                if ret == Ty::Unit && !matches!(v.kind, ExprKind::Error) {
                     self.diags.push(Diagnostic::error(
                         codes::RETURN_MISMATCH,
                         v.span,
@@ -1960,6 +2241,59 @@ impl<'a> Checker<'a> {
             unreachable!("check_expr_stmt called on another statement")
         };
         let te = self.check_expr(e, None);
+        // ADR 0225: a value computed without any call and then dropped is
+        // almost always a mistake, often `n` meant as Rust's implicit return.
+        if is_pure_value(e) && !matches!(te.ty, Ty::Error) {
+            let mut d = Diagnostic::warning(
+                codes::VALUE_UNUSED,
+                e.span,
+                "the value of this expression is not used",
+            )
+            .only_without_errors();
+            // A note only where it fits: the return hint when the value has
+            // the function's return type, the assignment hint for `==`.
+            if matches!(
+                &e.kind,
+                ExprKind::Binary {
+                    op: BinaryOp::Eq,
+                    ..
+                }
+            ) {
+                d = d.with_note("`==` compares; to assign, write `=`");
+            } else if let ExprKind::Unary {
+                op: UnaryOp::Neg, ..
+            } = &leftmost_operand(e).kind
+            {
+                // `- b` and `- b + c` (which parses as `(-b) + c`): the line
+                // starts with `-` either way (review BU).
+                d = d.with_note(
+                    "if this line continues the one before, the line break ended that \
+                     statement: an expression continues only when the line ends with the \
+                     operator, so move `-` to the end of the previous line",
+                );
+            } else if te.ty == self.cur_ret
+                && te.ty != Ty::Unit
+                && self.loop_depth == 0
+                && matches!(
+                    &e.kind,
+                    ExprKind::Name(_)
+                        | ExprKind::Field { .. }
+                        | ExprKind::Index { .. }
+                        | ExprKind::Int(_)
+                        | ExprKind::Float(_)
+                        | ExprKind::Bool(_)
+                )
+            {
+                // Not for an operator: `- b` on its own line is more often
+                // the second half of a broken `a\n - b` (review BT). Not in
+                // a loop, where `return` would end the loop.
+                d = d.with_note(
+                    "Cave has no implicit return: a block does not yield its last expression; \
+                     to return this value, write `return` before it",
+                );
+            }
+            self.diags.push(d);
+        }
         // An owning value produced and immediately discarded would leak
         // (temporaries are not yet drop-elaborated); require it be bound.
         if self.enums.is_move_only(&te.ty) {
@@ -2003,6 +2337,73 @@ impl<'a> Checker<'a> {
         t
     }
 
+    /// `s[i].a.b = v` on a sequence element (ADR 0219): a bounds-checked
+    /// store of one copyable field. The index is already checked; the value
+    /// is checked after it, matching the evaluation order (index, value,
+    /// bounds check, store).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn check_elem_field_assign(
+        &mut self,
+        target: &Expr,
+        op: AssignOp,
+        value: &Expr,
+        stmt_span: Span,
+        info: PlaceInfo,
+        index: Box<TExpr>,
+        fields: Vec<u32>,
+        ty: Ty,
+        last: &str,
+    ) -> TStmt {
+        if self.enums.is_move_only(&ty) {
+            self.owning_elem_field(target.span, last, &ty);
+            let _ = self.check_expr(value, Some(ty.clone()));
+            return TStmt::Expr(self.err_expr(target.span));
+        }
+        if op != AssignOp::Assign {
+            self.diags.push(Diagnostic::error(
+                codes::BAD_OPERAND,
+                target.span,
+                format!(
+                    "compound assignment to a field of a sequence element is not supported; \
+                     use `s[i].{last} = s[i].{last} <op> v`"
+                ),
+            ));
+        }
+        if !info.mutable {
+            let msg = if let Some((shared, excl)) = through_shared_ref(&info.place) {
+                format!(
+                    "cannot write to an element through a shared reference `{shared}`; a `{excl}` reference is required"
+                )
+            } else if self.param_decls.contains(&info.root_decl) {
+                PARAM_SEQ_MESSAGE.replace("{head}", "cannot write to an element of a parameter")
+            } else {
+                "cannot write to an element of an immutable sequence (declare it `var`)".to_string()
+            };
+            self.diags
+                .push(Diagnostic::error(codes::ASSIGN_TO_LET, target.span, msg));
+        }
+        let tv = self.check_expr(value, Some(ty.clone()));
+        self.expect_ty(
+            &tv,
+            &ty,
+            value.span,
+            codes::TYPE_MISMATCH,
+            "the assigned field",
+        );
+        let tv = self.as_value(tv);
+        TStmt::Expr(TExpr {
+            kind: TExprKind::SeqSet {
+                seq: info.place,
+                index,
+                fields: field_path(fields),
+                value: Box::new(tv),
+            },
+            ty: Ty::Unit,
+            span: stmt_span,
+        })
+    }
+
     fn check_assign(
         &mut self,
         target: &Expr,
@@ -2010,6 +2411,26 @@ impl<'a> Checker<'a> {
         value: &Expr,
         stmt_span: Span,
     ) -> TStmt {
+        // `s[i].a.b = v` (ADR 0219): a field of a sequence element. Over a
+        // fixed array it is an ordinary place, assigned below.
+        let mut resolved: Option<Option<PlaceInfo>> = None;
+        if elem_field_chain(target).is_some() {
+            match self.resolve_elem_field(target) {
+                ElemField::Seq {
+                    info,
+                    index,
+                    fields,
+                    ty,
+                    last,
+                } => {
+                    return self.check_elem_field_assign(
+                        target, op, value, stmt_span, info, index, fields, ty, &last,
+                    );
+                }
+                ElemField::Place(info) => resolved = Some(Some(info)),
+                ElemField::Failed => resolved = Some(None),
+            }
+        }
         // `seq[i] = v` is a bounds-checked sequence element write (not a place).
         if let ExprKind::Index { base, index } = &target.kind {
             // A base that is not a place reports once here; checking the
@@ -2042,8 +2463,7 @@ impl<'a> Checker<'a> {
                             // ADR 0136: a parameter cannot be declared `var`.
                             format!("cannot write to an element through a shared reference `{shared}`; a `{excl}` reference is required")
                         } else {
-                            "cannot write to an element of an immutable sequence (declare it `var`)"
-                                .to_string()
+                            self.immutable_seq_message("write to an element of", base)
                         };
                         self.diags
                             .push(Diagnostic::error(codes::ASSIGN_TO_LET, target.span, msg));
@@ -2071,6 +2491,7 @@ impl<'a> Checker<'a> {
                         kind: TExprKind::SeqSet {
                             seq: binfo.place,
                             index: Box::new(tindex),
+                            fields: None,
                             value: Box::new(tv),
                         },
                         ty: Ty::Unit,
@@ -2079,7 +2500,11 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        let Some(info) = self.check_place(target) else {
+        let placed = match resolved {
+            Some(placed) => placed,
+            None => self.check_place(target),
+        };
+        let Some(info) = placed else {
             let _ = self.check_expr(value, None);
             return TStmt::Expr(self.err_expr(target.span));
         };
@@ -2109,6 +2534,58 @@ impl<'a> Checker<'a> {
                         "the loop sets it at each step; to change a value, copy it first \
                          (`var j = i`), or use a `while` loop with a `var` counter"
                     }),
+                );
+            } else if self.pattern_decls.contains(&info.root_decl) {
+                self.diags.push(
+                    Diagnostic::error(
+                        codes::ASSIGN_TO_LET,
+                        target.span,
+                        format!(
+                            "cannot assign to `{}`: a match binding is immutable",
+                            info.root_name
+                        ),
+                    )
+                    .with_label(info.root_decl, "bound by this pattern")
+                    .with_note(format!(
+                        "copy it into a `var` local to change it (`var {n}2 = {n}`)",
+                        n = info.root_name
+                    )),
+                );
+            } else if self.param_decls.contains(&info.root_decl) {
+                self.diags.push(
+                    Diagnostic::error(
+                        codes::ASSIGN_TO_LET,
+                        target.span,
+                        format!(
+                            "cannot assign to `{}`: a parameter is immutable",
+                            info.root_name
+                        ),
+                    )
+                    .with_label(info.root_decl, "the parameter")
+                    .with_note(
+                        if matches!(info.place.ty, Ty::Ref { mutable: true, .. })
+                            && info.place.proj.is_empty()
+                        {
+                            // `r = &mut z` on `r: &mut i32` (review of 529791d):
+                            // a reference cannot be copied into a `var`.
+                            format!(
+                                "a reference parameter cannot be rebound; to change what it \
+                                 refers to, assign through it: `*{} = v`",
+                                info.root_name
+                            )
+                        } else if matches!(info.place.ty, Ty::Ref { .. })
+                            && info.place.proj.is_empty()
+                        {
+                            "a reference parameter cannot be rebound".to_string()
+                        } else {
+                            format!(
+                                "copy it into a local to change it (`var {n}2 = {n}`); to \
+                                 change the caller's value, take a `&mut` parameter and assign \
+                                 through it",
+                                n = info.root_name
+                            )
+                        },
+                    ),
                 );
             } else {
                 let mut diagnostic = Diagnostic::error(
@@ -2186,11 +2663,15 @@ impl<'a> Checker<'a> {
                     ),
                 ));
             } else if !numeric && target_ty != Ty::Error {
-                self.diags.push(Diagnostic::error(
+                let mut d = Diagnostic::error(
                     codes::BAD_OPERAND,
                     target.span,
                     format!("compound assignment requires an integer or `f64` place, found `{target_ty}`"),
-                ));
+                );
+                if op == AssignOp::Add && is_text(&target_ty) {
+                    d = d.with_note(TEXT_CONCAT_NOTE);
+                }
+                self.diags.push(d);
             }
             let hint = if numeric {
                 Some(target_ty.clone())
@@ -2250,10 +2731,358 @@ impl<'a> Checker<'a> {
 
     /// Resolve an lvalue expression into a [`TPlace`]. Emits a diagnostic and
     /// returns `None` if the expression is not a place.
+    /// Resolve `base[index].a.b` (ADR 0219), checking `base` once. When it is
+    /// a sequence, the fields are looked up through the element type and the
+    /// index is checked, for a `SeqGet`/`SeqSet` with a field path; otherwise
+    /// the place is projected exactly as `check_place` would.
+    // Out of line: keeps `check_expr`'s recursive frame small (the 8 MiB
+    // nesting test).
+    #[inline(never)]
+    fn resolve_elem_field(&mut self, expr: &Expr) -> ElemField {
+        let Some((base, index, index_span, chain)) = elem_field_chain(expr) else {
+            return match self.check_place(expr) {
+                Some(info) => ElemField::Place(info),
+                None => ElemField::Failed,
+            };
+        };
+        let Some(info) = self.check_place(base) else {
+            return ElemField::Failed;
+        };
+        let info = self.auto_deref(info, base.span);
+        if let Ty::Seq(elem) = info.place.ty.clone() {
+            let mut ty = (*elem).clone();
+            let mut fields = Vec::new();
+            for (name, field_span, _) in &chain {
+                let next = match &ty {
+                    Ty::Struct(sname) => match self.structs.get(sname) {
+                        Some(def) => match def.field(name) {
+                            Some((i, fty)) => {
+                                fields.push(i);
+                                fty.clone()
+                            }
+                            None => {
+                                self.diags.push(Diagnostic::error(
+                                    codes::NO_SUCH_FIELD,
+                                    *field_span,
+                                    format!(
+                                        "struct `{}` has no field `{name}`",
+                                        display_name(sname)
+                                    ),
+                                ));
+                                let _ = self.check_expr(index, None);
+                                return ElemField::Failed;
+                            }
+                        },
+                        None => return ElemField::Failed,
+                    },
+                    Ty::Error => return ElemField::Failed,
+                    other => {
+                        self.diags.push(Diagnostic::error(
+                            codes::FIELD_ON_NON_STRUCT,
+                            *field_span,
+                            format!("cannot access field `{name}` of non-struct type `{other}`"),
+                        ));
+                        let _ = self.check_expr(index, None);
+                        return ElemField::Failed;
+                    }
+                };
+                ty = next;
+            }
+            let tindex = self.check_expr(index, None);
+            if !tindex.ty.is_int() && tindex.ty != Ty::Error {
+                self.diags.push(Diagnostic::error(
+                    codes::INDEX_NOT_INT,
+                    index.span,
+                    format!("index must be an integer, found `{}`", tindex.ty),
+                ));
+            }
+            let last = chain.iter().map(|c| c.0).collect::<Vec<_>>().join(".");
+            return ElemField::Seq {
+                info,
+                index: Box::new(tindex),
+                fields,
+                ty,
+                last,
+            };
+        }
+        let Some(mut cur) = self.project_index(info, base.span, index, index_span) else {
+            return ElemField::Failed;
+        };
+        for (name, field_span, from_span) in &chain {
+            match self.project_field(cur, *from_span, name, *field_span) {
+                Some(next) => cur = next,
+                None => return ElemField::Failed,
+            }
+        }
+        ElemField::Place(cur)
+    }
+
+    /// E0315 for reading or assigning an owning field of a sequence element
+    /// in place (ADR 0219 allows only copyable fields).
+    // Out of line: keeps `check_expr`'s recursive frame small (the 8 MiB
+    // nesting test).
+    #[inline(never)]
+    fn owning_elem_field(&mut self, span: Span, last: &str, ty: &Ty) {
+        self.diags.push(
+            Diagnostic::error(
+                codes::NOT_A_PLACE,
+                span,
+                format!(
+                    "`{last}` is an owning field (`{ty}`), so it cannot be read or \
+                     assigned in place in a sequence element"
+                ),
+            )
+            .with_note(format!(
+                "borrow the element first: `let r = &s[i]` then `r.{last}`, or \
+                 `let w = &mut s[i]` then `w.{last} = v`; copyable fields (numbers, \
+                 `bool`, and structs of them) can be used in place"
+            )),
+        );
+    }
+
+    /// A field chain directly over an index, `base[i].a.b`, as a value. Over a
+    /// sequence it is a bounds-checked copy of a copyable field (ADR 0219);
+    /// over a fixed array, the ordinary place.
+    // Out of line: keeps `check_expr`'s recursive frame small (the 8 MiB
+    // nesting test).
+    #[inline(never)]
+    fn check_field_expr(&mut self, expr: &Expr) -> TExpr {
+        match self.resolve_elem_field(expr) {
+            ElemField::Seq {
+                info,
+                index,
+                fields,
+                ty,
+                last,
+            } => {
+                if self.enums.is_move_only(&ty) {
+                    self.owning_elem_field(expr.span, &last, &ty);
+                    return self.err_expr(expr.span);
+                }
+                TExpr {
+                    kind: TExprKind::SeqGet {
+                        seq: info.place,
+                        index,
+                        fields: field_path(fields),
+                    },
+                    ty,
+                    span: expr.span,
+                }
+            }
+            ElemField::Place(info) => {
+                let ty = info.place.ty.clone();
+                TExpr {
+                    kind: TExprKind::Place(info.place),
+                    ty,
+                    span: expr.span,
+                }
+            }
+            ElemField::Failed => self.err_expr(expr.span),
+        }
+    }
+
+    /// Project a field out of an already-checked place `info` (whose
+    /// expression is at `base_span`): `base.field`.
+    // Out of line: keeps `check_expr`'s recursive frame small (the 8 MiB
+    // nesting test).
+    #[inline(never)]
+    fn project_field(
+        &mut self,
+        info: PlaceInfo,
+        base_span: Span,
+        field: &str,
+        field_span: Span,
+    ) -> Option<PlaceInfo> {
+        let mut info = self.auto_deref(info, base_span);
+        match &info.place.ty {
+            Ty::Struct(sname) => {
+                if let Some(def) = self.structs.get(sname) {
+                    if let Some((idx, fty)) = def.field(field) {
+                        info.place.proj.push(TProj::Field(idx));
+                        info.place.ty = fty.clone();
+                        Some(info)
+                    } else {
+                        self.diags.push(Diagnostic::error(
+                            codes::NO_SUCH_FIELD,
+                            field_span,
+                            format!("struct `{}` has no field `{field}`", display_name(sname)),
+                        ));
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            Ty::Error => None,
+            other => {
+                let d = Diagnostic::error(
+                    codes::FIELD_ON_NON_STRUCT,
+                    field_span,
+                    format!("cannot access field `{field}` of non-struct type `{other}`"),
+                );
+                self.diags.push(length_property_note(d, field, other));
+                None
+            }
+        }
+    }
+
+    /// Index an already-checked place `info` (whose expression is at
+    /// `base_span`): `base[index]`, spanning `span`.
+    // Out of line: keeps `check_expr`'s recursive frame small (the 8 MiB
+    // nesting test).
+    #[inline(never)]
+    fn project_index(
+        &mut self,
+        info: PlaceInfo,
+        base_span: Span,
+        index: &Expr,
+        span: Span,
+    ) -> Option<PlaceInfo> {
+        let mut info = self.auto_deref(info, base_span);
+        let (elem, len) = match &info.place.ty {
+            Ty::Array(elem, len) => ((**elem).clone(), *len),
+            Ty::Seq(elem) => {
+                // The element itself can be borrowed (`&s[i]`, ADR 0039,
+                // handled before this place check), and a copyable field
+                // can be read or assigned (`s[i].f`, ADR 0219, handled by
+                // `resolve_elem_field` before this place check). Borrowing
+                // into it (`&s[i].f`), indexing inside it (`s[i][j]`,
+                // `s[i].a[j]`) and `len(s[i])` for an owning element are
+                // not allowed in this version. For an owning element
+                // `s[i]` cannot be read either (ADR 0039), so do not
+                // suggest it (A2 evaluation).
+                let msg = if self.enums.is_move_only(elem) {
+                    "an owning sequence element cannot be projected or used in place; \
+                     bind a borrow of the owning element first (`let r = &s[i]`), or \
+                     write it with `s[i] = v`; a copyable field can be read or assigned \
+                     directly (`s[i].f`, `s[i].f = v`)"
+                } else {
+                    "borrowing into a sequence element or indexing inside it in place is not \
+                     supported (`&s[i].f`, `s[i][j]`, `s[i].a[j]`); borrow it first with \
+                     `let r = &s[i]`, or use `s[i]` to read or `s[i] = v` to write the \
+                     whole element; a copyable field can be read or assigned directly \
+                     (`s[i].f`, `s[i].f = v`)"
+                };
+                let mut d = Diagnostic::error(codes::NOT_A_PLACE, span, msg);
+                // `rows[i].field`: reading an owning element by value
+                // would be an indexed move, so name the element
+                // reference (ADR 0039) for struct elements (A2
+                // evaluation, 2026-12).
+                if matches!(**elem, Ty::Struct(_)) {
+                    d = d.with_note(
+                        "to borrow a field of a struct element or index inside it, borrow \
+                         the element first: `let r = &s[i]` then `&r.field`, or \
+                         `let w = &mut s[i]` then `w.field[j] = v`",
+                    );
+                }
+                self.diags.push(d);
+                return None;
+            }
+            Ty::Str => {
+                // A `str` byte is read-only through indexing: writing it
+                // could break the UTF-8 invariant (ADR 0015).
+                self.diags.push(Diagnostic::error(
+                    codes::NOT_A_PLACE,
+                    span,
+                    "a `str` byte cannot be borrowed or assigned (it would break the UTF-8 invariant); read it with `s[i]`, or convert via `to_bytes`",
+                ));
+                return None;
+            }
+            Ty::Error => return None,
+            other => {
+                self.diags.push(Diagnostic::error(
+                    codes::NOT_INDEXABLE,
+                    span,
+                    format!("cannot index non-array type `{other}`"),
+                ));
+                return None;
+            }
+        };
+        let tindex = self.check_expr(index, None);
+        if !tindex.ty.is_int() && tindex.ty != Ty::Error {
+            self.diags.push(Diagnostic::error(
+                codes::INDEX_NOT_INT,
+                index.span,
+                format!("array index must be an integer, found `{}`", tindex.ty),
+            ));
+        }
+        let array_ty = info.place.ty.clone();
+        self.always_out_of_bounds(index, len, &array_ty);
+        info.place.proj.push(TProj::Index {
+            index: Box::new(tindex),
+            len,
+        });
+        info.place.ty = elem;
+        Some(info)
+    }
+
+    /// Whether E0208 was already reported here: a generic function's body
+    /// is checked once per type argument (review of 4efaa03).
+    fn warned_at(&self, span: Span) -> bool {
+        self.trap_warnings.iter().any(|d| d.primary == span)
+    }
+
+    /// E0208 (ADR 0243): a literal index outside a fixed array's bounds
+    /// always traps. A warning: the code may never run.
+    #[inline(never)]
+    fn always_out_of_bounds(&mut self, index: &Expr, len: u32, array: &Ty) {
+        let Some(v) = literal_int(index) else {
+            return;
+        };
+        // In bounds; or outside `i32`, already E0302 (review of 4efaa03).
+        if (v >= 0 && (v as u128) < u128::from(len)) || i32::try_from(v).is_err() {
+            return;
+        }
+        if self.warned_at(index.span) {
+            return;
+        }
+        self.trap_warnings.push(
+            Diagnostic::warning(
+                codes::ALWAYS_TRAPS,
+                index.span,
+                format!(
+                    "index `{v}` is always out of bounds for `{array}`: it traps if this code runs"
+                ),
+            )
+            .with_note(if len == 0 {
+                "the array has no elements".to_string()
+            } else {
+                format!("the valid indices are 0 to {}", len - 1)
+            }),
+        );
+    }
+
+    /// E0208 (ADR 0243): an integer division or remainder by a literal `0`.
+    #[inline(never)]
+    fn always_traps_division(&mut self, op: BinaryOp, common: Option<&Ty>, rhs: &Expr) {
+        if !matches!(op, BinaryOp::Div | BinaryOp::Rem)
+            || !common.is_some_and(Ty::is_int)
+            || literal_int(rhs) != Some(0)
+        {
+            return;
+        }
+        let span = rhs.span;
+        let sym = if op == BinaryOp::Div { "/" } else { "%" };
+        if self.warned_at(span) {
+            return;
+        }
+        self.trap_warnings.push(
+            Diagnostic::warning(
+                codes::ALWAYS_TRAPS,
+                span,
+                format!("integer `{sym}` by `0` traps if this code runs"),
+            )
+            .with_note("test the divisor before dividing, or divide by a value that cannot be 0"),
+        );
+    }
+
     fn check_place(&mut self, expr: &Expr) -> Option<PlaceInfo> {
         match &expr.kind {
             ExprKind::Error => None,
             ExprKind::Name(name) => {
+                if self.const_as_place(expr) {
+                    return None;
+                }
                 if let Some(b) = self.lookup(name) {
                     Some(PlaceInfo {
                         place: TPlace {
@@ -2294,6 +3123,7 @@ impl<'a> Checker<'a> {
                     let own_variant = self.enums.iter().any(|e| {
                         !e.name.starts_with("std::") && e.variants.iter().any(|v| v.name == *name)
                     });
+                    self.foreign_value_notes(name, own_variant, &mut d);
                     if name == "None" && !own_variant {
                         d = d.with_note(
                             "`None` is a variant of `std::Option`, not a name: with \
@@ -2310,112 +3140,11 @@ impl<'a> Checker<'a> {
                 field_span,
             } => {
                 let info = self.check_place(base)?;
-                let mut info = self.auto_deref(info, base.span);
-                match &info.place.ty {
-                    Ty::Struct(sname) => {
-                        if let Some(def) = self.structs.get(sname) {
-                            if let Some((idx, fty)) = def.field(field) {
-                                info.place.proj.push(TProj::Field(idx));
-                                info.place.ty = fty.clone();
-                                Some(info)
-                            } else {
-                                self.diags.push(Diagnostic::error(
-                                    codes::NO_SUCH_FIELD,
-                                    *field_span,
-                                    format!(
-                                        "struct `{}` has no field `{field}`",
-                                        display_name(sname)
-                                    ),
-                                ));
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                    Ty::Error => None,
-                    other => {
-                        self.diags.push(Diagnostic::error(
-                            codes::FIELD_ON_NON_STRUCT,
-                            *field_span,
-                            format!("cannot access field `{field}` of non-struct type `{other}`"),
-                        ));
-                        None
-                    }
-                }
+                self.project_field(info, base.span, field, *field_span)
             }
             ExprKind::Index { base, index } => {
                 let info = self.check_place(base)?;
-                let mut info = self.auto_deref(info, base.span);
-                let (elem, len) = match &info.place.ty {
-                    Ty::Array(elem, len) => ((**elem).clone(), *len),
-                    Ty::Seq(elem) => {
-                        // The element itself can be borrowed (`&s[i]`, ADR 0039,
-                        // handled before this place check); reaching inside it
-                        // in place (`s[i].f`, `s[i][j]`, `len(s[i])` for an
-                        // owning element) is not allowed in this version. The
-                        // message used to say the element "cannot be borrowed",
-                        // which contradicted its own fix (beta readiness, L2).
-                        // For an owning element `s[i]` cannot be read either
-                        // (ADR 0039), so do not suggest it (A2 evaluation).
-                        let msg = if self.enums.is_move_only(elem) {
-                            "an owning sequence element cannot be projected or used in place; \
-                             bind a borrow of the owning element first (`let r = &s[i]`), or \
-                             write it with `s[i] = v`"
-                        } else {
-                            "a sequence element cannot be projected in place (`s[i].f`, \
-                             `s[i][j]`); borrow it first with `let r = &s[i]`, or use `s[i]` to \
-                             read or `s[i] = v` to write the whole element"
-                        };
-                        let mut d = Diagnostic::error(codes::NOT_A_PLACE, expr.span, msg);
-                        // `rows[i].field`: reading an owning element by value
-                        // would be an indexed move, so name the element
-                        // reference (ADR 0039) for struct elements (A2
-                        // evaluation, 2026-12).
-                        if matches!(**elem, Ty::Struct(_)) {
-                            d = d.with_note(
-                                "to use a field of a struct element, borrow the element first: \
-                                 `let r = &s[i]` then `r.field`, or `let w = &mut s[i]` then \
-                                 `w.field = v`",
-                            );
-                        }
-                        self.diags.push(d);
-                        return None;
-                    }
-                    Ty::Str => {
-                        // A `str` byte is read-only through indexing: writing it
-                        // could break the UTF-8 invariant (ADR 0015).
-                        self.diags.push(Diagnostic::error(
-                            codes::NOT_A_PLACE,
-                            expr.span,
-                            "a `str` byte cannot be borrowed or assigned (it would break the UTF-8 invariant); read it with `s[i]`, or convert via `to_bytes`",
-                        ));
-                        return None;
-                    }
-                    Ty::Error => return None,
-                    other => {
-                        self.diags.push(Diagnostic::error(
-                            codes::NOT_INDEXABLE,
-                            expr.span,
-                            format!("cannot index non-array type `{other}`"),
-                        ));
-                        return None;
-                    }
-                };
-                let tindex = self.check_expr(index, None);
-                if !tindex.ty.is_int() && tindex.ty != Ty::Error {
-                    self.diags.push(Diagnostic::error(
-                        codes::INDEX_NOT_INT,
-                        index.span,
-                        format!("array index must be an integer, found `{}`", tindex.ty),
-                    ));
-                }
-                info.place.proj.push(TProj::Index {
-                    index: Box::new(tindex),
-                    len,
-                });
-                info.place.ty = elem;
-                Some(info)
+                self.project_index(info, base.span, index, expr.span)
             }
             ExprKind::Deref(inner) => {
                 // `*reference` is a place. Reading the reference value to
@@ -2442,11 +3171,8 @@ impl<'a> Checker<'a> {
                     }
                     Ty::Error => None,
                     other => {
-                        self.diags.push(Diagnostic::error(
-                            codes::DEREF_NON_REF,
-                            inner.span,
-                            format!("cannot dereference non-reference type `{other}`"),
-                        ));
+                        let other = other.clone();
+                        self.deref_non_ref(&other, inner, expr.span);
                         None
                     }
                 }
@@ -2554,12 +3280,25 @@ impl<'a> Checker<'a> {
         })
     }
 
-    fn check_borrowable(&mut self, expr: &Expr, expected: Option<Ty>) -> TExpr {
-        // Read and clear first, before any early return or nested check.
-        let generic_arg = std::mem::take(&mut self.generic_arg_next);
-        let lit_arg_str = std::mem::take(&mut self.lit_arg_str_next);
-        if matches!(expr.kind, ExprKind::Ref { .. }) {
-            return self.check_borrow_with(expr, lit_arg_str);
+    fn check_borrowable(
+        &mut self,
+        expr: &Expr,
+        expected: Option<Ty>,
+        position: BorrowPosition,
+    ) -> TExpr {
+        if let ExprKind::Ref { mutable, place } = &expr.kind {
+            if position != BorrowPosition::Binding && !mutable && is_call_result(place) {
+                return self.check_call_temp_ref(place, expected.as_ref(), expr.span);
+            }
+            let lit_arg_str = matches!(
+                position,
+                BorrowPosition::CaveArgument | BorrowPosition::GenericArgument
+            ) && wants_shared_str(expected.as_ref());
+            // Where a bare `x[a:b]` fits (reviews of b0d625f, 0e4dfc4): a
+            // `&[u8]` slot, or a binding without a type annotation.
+            let slice_fits = matches!(expected, Some(Ty::ByteSlice))
+                || (position == BorrowPosition::Binding && expected.is_none());
+            return self.check_borrow(expr, lit_arg_str, slice_fits);
         }
         let wants_mut_ref = expected.as_ref().is_some_and(|t| t.is_mut_ref());
         // A shared reference `&T` expected: an exclusive `&mut T` is still
@@ -2585,7 +3324,7 @@ impl<'a> Checker<'a> {
             // At a generic call this argument meets a bare type parameter
             // (a `&mut ...` parameter is reborrowed, ADR 0182), and a type
             // parameter cannot stand for a reference (review AM1).
-            if generic_arg {
+            if position == BorrowPosition::GenericArgument {
                 d = d.with_note(
                     "a type parameter cannot stand for a reference; to take an exclusive \
                      reference, declare the parameter as `&mut T` (a `&mut` argument \
@@ -2649,7 +3388,7 @@ impl<'a> Checker<'a> {
     /// constructors never take references, so there `&x` stays E0409.
     fn check_arg_for_recovery(&mut self, a: &Expr) {
         if matches!(a.kind, ExprKind::Ref { .. }) {
-            let _ = self.check_borrow(a);
+            let _ = self.check_borrowable(a, None, BorrowPosition::CaveArgument);
         } else {
             let _ = self.check_expr(a, None);
         }
@@ -2714,6 +3453,41 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// `&x[a:b]` / `&mut x[a:b]`: E0315, noting that a slice is already a
+    /// read-only borrow (ADR 0037), when the slice itself checks.
+    #[inline(never)]
+    fn borrowed_slice(&mut self, slice: &Expr, mutable: bool, fits: bool, span: Span) -> TExpr {
+        let before = self.diags.len();
+        let _ = self.check_expr(slice, None);
+        if !self.diags.has_errors_since(before) {
+            // The advice only where a bare slice is accepted: a binding or a
+            // `&[u8]` parameter (review of b0d625f).
+            let note = match (mutable, fits) {
+                (true, true) => {
+                    "a slice `x[a:b]` is a read-only borrow (Cave has no mutable slices): \
+                     write it without `&mut`"
+                }
+                (true, false) => {
+                    "a slice `x[a:b]` is a read-only borrow, and Cave has no mutable slices"
+                }
+                (false, true) => {
+                    "a slice `x[a:b]` is already a read-only borrow of `x`: write it without `&`"
+                }
+                (false, false) => "a slice `x[a:b]` is already a read-only borrow (`&[u8]`)",
+            };
+            self.diags.push(
+                Diagnostic::error(
+                    codes::NOT_A_PLACE,
+                    slice.span,
+                    "this expression is not a place; only variables, fields, elements, and \
+                     dereferences can be assigned or projected",
+                )
+                .with_note(note),
+            );
+        }
+        self.err_expr(span)
+    }
+
     /// `&seq[index]` / `&mut seq[index]` — a reference to a sequence element
     /// (ADR 0039). `&mut` requires a mutable sequence; the result is `&elem` /
     /// `&mut elem`, and the borrow loans the whole sequence.
@@ -2748,6 +3522,13 @@ impl<'a> Checker<'a> {
                         "the sequence is reached through a shared reference `{shared}`; a \
                          `{excl}` reference is required"
                     ),
+                    None if self.place_is_param(&seq) => "a parameter is immutable; to change \
+                        the caller's sequence, take a `&mut` parameter, or copy it into a `var` \
+                        local"
+                        .to_string(),
+                    None if self.place_in(&seq, &self.pattern_decls) => {
+                        "a match binding is immutable; copy it into a `var` local first".to_string()
+                    }
                     None => "declare the sequence with `var` to allow `&mut`".to_string(),
                 }),
             );
@@ -2812,14 +3593,45 @@ impl<'a> Checker<'a> {
         ))
     }
 
-    fn check_borrow(&mut self, expr: &Expr) -> TExpr {
-        self.check_borrow_with(expr, false)
+    /// ADR 0217: the result occupies an ordinary owner slot until the call ends.
+    fn check_call_temp_ref(&mut self, result: &Expr, expected: Option<&Ty>, span: Span) -> TExpr {
+        let hint = match expected {
+            Some(Ty::Ref { inner, .. }) => Some((**inner).clone()),
+            Some(Ty::ByteSlice) => Some(Ty::Seq(Box::new(Ty::U8))),
+            _ => None,
+        };
+        let value = self.check_expr(result, hint);
+        match value.ty {
+            Ty::Error => return self.err_expr(span),
+            Ty::Unit => {
+                self.diags.push(Diagnostic::error(
+                    codes::UNIT_AS_VALUE,
+                    result.span,
+                    "cannot borrow this call's result because it produces no value",
+                ));
+                return self.err_expr(span);
+            }
+            Ty::Ref { .. } | Ty::ByteSlice => {
+                self.diags.push(Diagnostic::error(
+                    codes::BORROW_OF_REFERENCE,
+                    span,
+                    "a reference cannot itself be borrowed",
+                ));
+                return self.err_expr(span);
+            }
+            _ => {}
+        }
+        TExpr {
+            ty: Ty::Ref {
+                mutable: false,
+                inner: Box::new(value.ty.clone()),
+            },
+            kind: TExprKind::TempRef(Box::new(value)),
+            span,
+        }
     }
 
-    /// `check_borrow`; `lit_arg_str` says the borrow is a Cave call's
-    /// argument for a `&str` parameter, which changes only the note on
-    /// `&"text"`.
-    fn check_borrow_with(&mut self, expr: &Expr, lit_arg_str: bool) -> TExpr {
+    fn check_borrow(&mut self, expr: &Expr, lit_arg_str: bool, slice_fits: bool) -> TExpr {
         let ExprKind::Ref { mutable, place } = &expr.kind else {
             unreachable!("check_borrow called on a non-borrow");
         };
@@ -2872,6 +3684,11 @@ impl<'a> Checker<'a> {
             );
             return self.err_expr(expr.span);
         }
+        // `&x[a:b]` (header evaluation, 2026-12-14): a slice is already a
+        // borrow. Only when the slice itself checks.
+        if matches!(place.kind, ExprKind::Slice { .. }) {
+            return self.borrowed_slice(place, *mutable, slice_fits, expr.span);
+        }
         let Some(info) = self.check_place(place) else {
             return self.err_expr(expr.span);
         };
@@ -2901,8 +3718,29 @@ impl<'a> Checker<'a> {
                         info.root_name
                     ),
                 )
-                .with_label(info.root_decl, "this binding is immutable (`let`)")
-                .with_note("declare the root binding with `var` to allow `&mut`"),
+                .with_label(
+                    info.root_decl,
+                    if self.param_decls.contains(&info.root_decl) {
+                        "this parameter is immutable"
+                    } else if self.pattern_decls.contains(&info.root_decl) {
+                        "this match binding is immutable"
+                    } else {
+                        "this binding is immutable (`let`)"
+                    },
+                )
+                .with_note(if self.param_decls.contains(&info.root_decl) {
+                    "a parameter is immutable; to change the caller's value, take a `&mut` \
+                     parameter, or copy it into a `var` local"
+                        .to_string()
+                } else if self.pattern_decls.contains(&info.root_decl) {
+                    format!(
+                        "a match binding cannot be declared `var`: copy it into a `var` local \
+                         first (`var m = {}`), and borrow the copy",
+                        info.root_name
+                    )
+                } else {
+                    "declare the root binding with `var` to allow `&mut`".to_string()
+                }),
             );
         }
         let ty = Ty::Ref {
@@ -2919,11 +3757,423 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// A name that refers to a constant here (ADR 0234; `const_ref` is
+    /// `Some`), as its value. A constant whose own check failed is an error
+    /// value, reported once at its declaration.
+    #[inline(never)]
+    fn const_use(&mut self, expr: &Expr) -> TExpr {
+        let q = self.const_ref(expr).cloned().unwrap_or_default();
+        match self.const_value(&q, expr.span) {
+            Some((kind, ty)) => TExpr {
+                kind,
+                ty,
+                span: expr.span,
+            },
+            None => self.err_expr(expr.span),
+        }
+    }
+
+    /// The constant a bare name refers to (as the linker recorded it), when
+    /// no local hides it. Returns a borrow, so the caller on the recursive
+    /// path (`check_place_expr`) holds no `TExpr` of its own.
+    #[inline(never)]
+    fn const_ref(&self, expr: &Expr) -> Option<&String> {
+        let ExprKind::Name(name) = &expr.kind else {
+            return None;
+        };
+        if self.lookup(name).is_some() {
+            return None;
+        }
+        self.const_refs.get(&(expr.span.start, expr.span.end))
+    }
+
+    /// A constant written where a place is needed (assigned or borrowed,
+    /// ADR 0234): reported, and `true`. Out of line, off the recursive
+    /// checking path's frames.
+    #[inline(never)]
+    fn const_as_place(&mut self, expr: &Expr) -> bool {
+        let ExprKind::Name(name) = &expr.kind else {
+            return false;
+        };
+        if self.lookup(name).is_some() {
+            return false;
+        }
+        let Some(q) = self.const_refs.get(&(expr.span.start, expr.span.end)) else {
+            return false;
+        };
+        // A constant whose declaration was rejected is reported there.
+        if matches!(self.consts.get(q), Some((_, ConstState::Failed)) | None) {
+            return true;
+        }
+        let msg = format!(
+            "`{}` is a constant, a value with no place in memory",
+            source_name(q)
+        );
+        self.diags.push(
+            Diagnostic::error(codes::NOT_A_PLACE, expr.span, msg).with_note(format!(
+                "a constant cannot be assigned or borrowed, and has no fields or elements; \
+                 to change or borrow a copy, write `var v = {name}` and use `v`"
+            )),
+        );
+        true
+    }
+
+    /// `N(...)` where `N` is a constant (ADR 0234): reported, and `true`.
+    #[inline(never)]
+    fn const_called(&mut self, name: &str, span: Span) -> bool {
+        if !self.consts.contains_key(name) {
+            return false;
+        }
+        self.diags.push(Diagnostic::error(
+            codes::UNDEFINED_NAME,
+            span,
+            format!("`{}` is a constant, not a function", source_name(name)),
+        ));
+        true
+    }
+
+    /// Every constant computed successfully so far (after `check_consts`,
+    /// all of them), sorted by qualified name.
+    fn checked_consts(&self) -> Vec<CheckedConst> {
+        let mut out: Vec<CheckedConst> = self
+            .consts
+            .iter()
+            .filter_map(|(name, (_, state))| {
+                let ConstState::Done(kind, ty) = state else {
+                    return None;
+                };
+                let value = match kind {
+                    TExprKind::Int(v) => ConstValue::Int(*v),
+                    TExprKind::Float(bits) => ConstValue::Float(*bits),
+                    TExprKind::Bool(b) => ConstValue::Bool(*b),
+                    // A negative `f64` folds to `-` applied to a literal
+                    // (`fold_const`): the same value with its sign set.
+                    TExprKind::Unary {
+                        op: UnaryOp::Neg,
+                        expr,
+                    } => match expr.kind {
+                        TExprKind::Float(bits) => ConstValue::Float(bits ^ (1 << 63)),
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                Some(CheckedConst {
+                    name: name.clone(),
+                    ty: ty.clone(),
+                    value,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// Enter every constant as pending, the first of a repeated name only
+    /// (`check_consts` reports repeats). A constant that repeats a function, struct, enum or extern name is
+    /// not entered (`check_consts` reports it), and an array length naming
+    /// it adds nothing.
+    fn register_consts(&mut self, module: &Module) {
+        for c in &module.consts {
+            let other_item = module.functions.iter().any(|f| f.name == c.name)
+                || module.structs.iter().any(|d| d.name == c.name)
+                || module.enums.iter().any(|d| d.name == c.name)
+                || module.externs.iter().any(|d| d.name == c.name);
+            if other_item {
+                self.repeated_consts
+                    .insert(source_name(&c.name).to_string());
+                continue;
+            }
+            self.consts
+                .entry(c.name.clone())
+                .or_insert_with(|| (c.clone(), ConstState::Pending));
+        }
+    }
+
+    /// Check every constant once, in source order (ADR 0234), so each error
+    /// is reported at its declaration, used or not.
+    fn check_consts(&mut self, module: &Module) {
+        let mut seen: HashMap<String, Span> = HashMap::new();
+        for c in &module.consts {
+            // One namespace for items: a function, extern, struct or enum of
+            // the same name is a repeat (as `use m::E` beside `const E` is).
+            let earlier = seen.get(&c.name).copied().or_else(|| {
+                self.sigs
+                    .get(&c.name)
+                    .map(|f| f.name_span)
+                    .or_else(|| self.generic_fns.get(&c.name).map(|f| f.name_span))
+                    .or_else(|| {
+                        let item = |n: &String| *n == c.name;
+                        module
+                            .structs
+                            .iter()
+                            .find(|d| item(&d.name))
+                            .map(|d| d.name_span)
+                            .or_else(|| {
+                                module
+                                    .enums
+                                    .iter()
+                                    .find(|d| item(&d.name))
+                                    .map(|d| d.name_span)
+                            })
+                            .or_else(|| {
+                                module
+                                    .externs
+                                    .iter()
+                                    .find(|d| item(&d.name))
+                                    .map(|d| d.name_span)
+                            })
+                    })
+            });
+            if let Some(prev) = earlier {
+                // A constant beside a function, struct, enum or extern of
+                // its name is not a constant (as before ADR 0241); the first
+                // of two constants stays.
+                if !seen.contains_key(&c.name) {
+                    self.consts.remove(&c.name);
+                    self.repeated_consts
+                        .insert(source_name(&c.name).to_string());
+                }
+                self.diags.push(
+                    Diagnostic::error(
+                        codes::DUPLICATE_DEF,
+                        c.name_span,
+                        format!("`{}` is already defined", source_name(&c.name)),
+                    )
+                    .with_label(prev, "previous definition here"),
+                );
+                continue;
+            }
+            seen.insert(c.name.clone(), c.name_span);
+        }
+        let names: Vec<String> = module
+            .consts
+            .iter()
+            .map(|c| c.name.clone())
+            .filter(|n| self.consts.contains_key(n))
+            .collect();
+        for n in names {
+            let span = self.consts[&n].0.name_span;
+            let _ = self.const_value(&n, span);
+        }
+    }
+
+    /// The length named by `name` in `[T; name]` or `[v; name]` (ADR 0241):
+    /// a constant of an integer type, read as `u64`. `None` after one error;
+    /// a value of 0 or less is reported as `E0313` here, with the constant
+    /// named.
+    #[inline(never)]
+    fn const_array_len(&mut self, name: &str, span: Span) -> Option<u64> {
+        if let Some(q) = self.const_refs.get(&(span.start, span.end)).cloned() {
+            if self.lookup(name).is_some() {
+                self.diags.push(
+                    Diagnostic::error(
+                        codes::TYPE_MISMATCH,
+                        span,
+                        format!(
+                            "`{name}` is a local variable here, which hides the constant `{}`; an array length is an integer literal or a constant",
+                            source_name(&q)
+                        ),
+                    )
+                    .with_note("rename the local to use the constant as a length"),
+                );
+                return None;
+            }
+            if self.bad_len_consts.contains(&q) {
+                return None;
+            }
+            let (kind, ty) = self.const_value(&q, span)?;
+            let v = match (&kind, &ty) {
+                (TExprKind::Int(v), Ty::I32 | Ty::I64 | Ty::U8) => *v,
+                (
+                    TExprKind::Unary {
+                        op: UnaryOp::Neg,
+                        expr,
+                    },
+                    Ty::I32 | Ty::I64,
+                ) => match expr.kind {
+                    TExprKind::Int(v) => -v,
+                    _ => 0,
+                },
+                _ => {
+                    self.diags.push(Diagnostic::error(
+                        codes::TYPE_MISMATCH,
+                        span,
+                        format!(
+                            "an array length is an integer, but constant `{}` has type `{ty}`",
+                            source_name(&q)
+                        ),
+                    ));
+                    self.bad_len_consts.insert(q);
+                    return None;
+                }
+            };
+            if v < 1 || v > i128::from(u32::MAX) {
+                self.bad_len_consts.insert(q.clone());
+                self.diags.push(Diagnostic::error(
+                    codes::BAD_ARRAY_LEN,
+                    span,
+                    format!(
+                        "invalid array length {v} (constant `{}`); must be between 1 and {}",
+                        source_name(&q),
+                        u32::MAX
+                    ),
+                ));
+                return None;
+            }
+            return Some(v as u64);
+        }
+        if self.repeated_consts.contains(name) {
+            return None;
+        }
+        let mut d = Diagnostic::error(
+            codes::UNDEFINED_NAME,
+            span,
+            format!(
+                "`{name}` is not a constant; an array length is an integer literal or a constant"
+            ),
+        );
+        if self.lookup(name).is_some() {
+            d = d.with_note("an array's length is fixed when the program is compiled; for a length known only at run time, use a sequence `[T]`");
+        }
+        self.diags.push(d);
+        None
+    }
+
+    /// The value of constant `q`, computing it on first use. `None` after
+    /// an error (reported once).
+    fn const_value(&mut self, q: &str, use_span: Span) -> Option<(TExprKind, Ty)> {
+        let (decl, state) = self.consts.get(q)?.clone();
+        match state {
+            ConstState::Done(kind, ty) => return Some((kind, ty)),
+            ConstState::Failed => return None,
+            ConstState::Running => {
+                // A cycle through constants of two modules is also a module
+                // import cycle, reported once as E0604.
+                let module = |n: &str| n.rsplit_once("::").map(|(m, _)| m.to_string());
+                let pos = self.const_stack.iter().position(|n| n == q).unwrap_or(0);
+                let cross = self.const_stack[pos..]
+                    .iter()
+                    .any(|n| module(n) != module(q));
+                if cross {
+                    return None;
+                }
+                self.diags.push(
+                    Diagnostic::error(
+                        codes::CONST_CYCLE,
+                        use_span,
+                        format!("constant `{}` depends on its own value", source_name(q)),
+                    )
+                    .with_label(decl.name_span, "declared here"),
+                );
+                // The constant itself is marked failed by its own frame.
+                return None;
+            }
+            ConstState::Pending => {}
+        }
+        if let Some(entry) = self.consts.get_mut(q) {
+            entry.1 = ConstState::Running;
+        }
+        self.const_stack.push(q.to_string());
+        // A constant is computed while checking: the evaluator reports a
+        // division by zero it actually performs, and one in a branch not
+        // taken (`false && 1 / 0 == 0`) never runs, so no E0208 here.
+        let mark = self.trap_warnings.len();
+        let result = self.eval_const(&decl);
+        self.trap_warnings.truncate(mark);
+        self.const_stack.pop();
+        if let Some(entry) = self.consts.get_mut(q) {
+            entry.1 = match &result {
+                Some((k, t)) => ConstState::Done(k.clone(), t.clone()),
+                None => ConstState::Failed,
+            };
+        }
+        result
+    }
+
+    #[inline(never)]
+    fn eval_const(&mut self, decl: &ConstDecl) -> Option<(TExprKind, Ty)> {
+        let start = self.diags.len();
+        let ty = self.resolve_type(&decl.ty, TyCtx::Value);
+        match ty {
+            Ty::I32 | Ty::I64 | Ty::U8 | Ty::Bool | Ty::F64 => {}
+            Ty::Error => return None,
+            ref other => {
+                self.diags.push(
+                    Diagnostic::error(
+                        codes::CONST_TYPE,
+                        decl.ty.span,
+                        format!(
+                            "a constant's type is `i32`, `i64`, `u8`, `bool` or `f64`, found `{other}`"
+                        ),
+                    )
+                    .with_note("for other values, write a function that returns one"),
+                );
+                return None;
+            }
+        }
+        // A call, cast, index, field or other form is rejected before it is
+        // checked, so a broken function it calls adds nothing.
+        if let Some(span) = const_shape(&decl.value) {
+            self.const_not_computable(
+                decl,
+                span,
+                "uses something other than literals, constants and operators",
+            );
+            return None;
+        }
+        // The value is checked with no local in scope: a name in it is a
+        // constant or an error, whatever the use site has.
+        let saved = std::mem::take(&mut self.scopes);
+        self.push_scope();
+        let value = self.check_expr(&decl.value, Some(ty.clone()));
+        self.scopes = saved;
+        if self.diags.len() > start || value.ty == Ty::Error {
+            return None;
+        }
+        self.expect_ty(
+            &value,
+            &ty,
+            decl.value.span,
+            codes::TYPE_MISMATCH,
+            "this constant",
+        );
+        if self.diags.len() > start {
+            return None;
+        }
+        match fold_const(&value) {
+            Ok(kind) => Some((kind, ty)),
+            Err((span, why)) => {
+                self.const_not_computable(decl, span, why);
+                None
+            }
+        }
+    }
+
+    fn const_not_computable(&mut self, decl: &ConstDecl, span: Span, why: &str) {
+        self.diags.push(
+            Diagnostic::error(
+                codes::CONST_NOT_COMPUTABLE,
+                span,
+                format!("the value of constant `{}` {why}", source_name(&decl.name)),
+            )
+            .with_note(
+                "a constant may use literals, other constants and operators; \
+                 for anything else, write a function that returns the value",
+            ),
+        );
+    }
+
     /// A place read as a value. Out of line: `check_expr` recurses once per
     /// level of nesting, and in unoptimized builds this arm's locals would
     /// otherwise occupy every one of its frames.
     #[inline(never)]
     fn check_place_expr(&mut self, expr: &Expr) -> TExpr {
+        if elem_field_chain(expr).is_some() {
+            return self.check_field_expr(expr);
+        }
+        if self.const_ref(expr).is_some() {
+            return self.const_use(expr);
+        }
         match self.check_place(expr) {
             Some(info) => {
                 let ty = info.place.ty.clone();
@@ -2935,6 +4185,35 @@ impl<'a> Checker<'a> {
             }
             None => self.err_expr(expr.span),
         }
+    }
+
+    /// `[v; N]` with a constant length (ADR 0241), out of line so that
+    /// `check_expr`, which recursion goes through, keeps its frame. A failed
+    /// length has been reported; the value is still checked, and the array
+    /// takes no length.
+    #[inline(never)]
+    fn check_array_repeat_named(&mut self, expr: &Expr, expected: Option<Ty>) -> TExpr {
+        let ExprKind::ArrayRepeat {
+            value,
+            len,
+            len_span,
+            len_name,
+        } = &expr.kind
+        else {
+            return self.err_expr(expr.span);
+        };
+        let span = expr.span;
+        let len = match len_name {
+            Some(n) => match self.const_array_len(n, *len_span) {
+                Some(v) => v,
+                None => {
+                    let _ = self.check_expr(value, None);
+                    return self.err_expr(span);
+                }
+            },
+            None => *len,
+        };
+        self.check_array_repeat(value, len, span, expected)
     }
 
     fn check_expr(&mut self, expr: &Expr, expected: Option<Ty>) -> TExpr {
@@ -2965,6 +4244,9 @@ impl<'a> Checker<'a> {
 
             ExprKind::Slice { base, start, end } => self.check_slice(base, start, end, expr.span),
 
+            // One arm, so `check_expr`'s recursive frame does not grow: a field
+            // chain over a sequence index (ADR 0219) is handled inside
+            // `check_place_expr` (the 8 MiB nesting test).
             ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Deref(_) => {
                 self.check_place_expr(expr)
             }
@@ -3016,9 +4298,7 @@ impl<'a> Checker<'a> {
 
             ExprKind::ArrayLit(elems) => self.check_array_lit(elems, expr.span, expected),
 
-            ExprKind::ArrayRepeat { value, len, .. } => {
-                self.check_array_repeat(value, *len, expr.span, expected)
-            }
+            ExprKind::ArrayRepeat { .. } => self.check_array_repeat_named(expr, expected),
 
             ExprKind::VariantNew {
                 enum_name,
@@ -3196,6 +4476,107 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// An enum arm written `A | B(_) | C =>` (ADR 0232). Each alternative
+    /// is checked as its own arm would be (an unknown variant, a variant
+    /// already covered, the wrong number of `_`s); the body is checked
+    /// once, with nothing bound, and runs for every variant that remains.
+    #[inline(never)]
+    fn check_enum_alternatives_arm(
+        &mut self,
+        arm: &cave_syntax::ast::MatchArm,
+        enum_name: &str,
+        def: &crate::ty::EnumDef,
+        covered: &mut [bool],
+        first_arm: &mut [Option<cave_diagnostics::Span>],
+        hide_missing: &mut bool,
+    ) -> Option<crate::tast::TMatchArm> {
+        let mut idxs: Vec<u32> = Vec::new();
+        let mut rejected = false;
+        for p in arm_patterns(arm) {
+            if p.variant == "_" && p.literal.is_none() {
+                // Reported by the parser; it was meant to cover the rest.
+                rejected = true;
+                continue;
+            }
+            if p.literal.is_some() {
+                if !p.recovered {
+                    self.diags.push(Diagnostic::error(
+                        codes::TYPE_MISMATCH,
+                        p.span,
+                        format!(
+                            "expected a variant of enum `{}`, found the literal `{}`",
+                            display_name(enum_name),
+                            p.variant
+                        ),
+                    ));
+                }
+                rejected = true;
+                continue;
+            }
+            let Some((idx, field_tys)) = def.variant(p.variant) else {
+                self.diags.push(Diagnostic::error(
+                    codes::UNKNOWN_VARIANT,
+                    p.span,
+                    format!(
+                        "enum `{}` has no variant `{}`",
+                        display_name(enum_name),
+                        p.variant
+                    ),
+                ));
+                rejected = true;
+                continue;
+            };
+            if p.binders != field_tys.len() {
+                self.diags.push(
+                    Diagnostic::error(
+                        codes::VARIANT_ARITY,
+                        p.span,
+                        format!(
+                            "variant `{}` has {} payload field(s), but the pattern binds {}",
+                            p.variant,
+                            field_tys.len(),
+                            p.binders
+                        ),
+                    )
+                    .with_note("in an arm with alternatives, write `_` for each payload field"),
+                );
+            }
+            if covered[idx as usize] {
+                let mut d = Diagnostic::error(
+                    codes::DUPLICATE_MATCH_ARM,
+                    p.span,
+                    format!("variant `{}` is already covered", p.variant),
+                );
+                if let Some(prev) = first_arm[idx as usize] {
+                    d = d.with_label(prev, "first arm covering this variant");
+                }
+                self.diags.push(d);
+                continue;
+            }
+            first_arm[idx as usize] = Some(p.span);
+            covered[idx as usize] = true;
+            idxs.push(idx);
+        }
+        if rejected {
+            // The arm meant to cover a variant it could not name; listing
+            // the variants still missing would describe that mistake again.
+            *hide_missing = true;
+        }
+        self.push_scope();
+        let body = self.check_block(&arm.body);
+        self.pop_scope();
+        let (&variant, also) = idxs.split_first()?;
+        Some(crate::tast::TMatchArm {
+            variant,
+            wildcard: false,
+            binders: Vec::new(),
+            binder_names: Vec::new(),
+            body,
+            also: also.to_vec(),
+            binds_nothing: true,
+        })
+    }
+
     /// A `_ =>` arm (ADR 0172): it covers every variant not yet covered and
     /// binds nothing. A `_` that covers no variant is `E0703`, like an arm
     /// repeating a variant; `_(...)` with binders is `E0704`.
@@ -3238,6 +4619,8 @@ impl<'a> Checker<'a> {
             binders: Vec::new(),
             binder_names: Vec::new(),
             body,
+            also: Vec::new(),
+            binds_nothing: false,
         })
     }
 
@@ -3251,6 +4634,14 @@ impl<'a> Checker<'a> {
         // enum subject is moved in (and its active payload moves to the arm
         // binders); a copyable enum is copied. `as_value` makes that choice.
         let tsubj = self.check_expr(subject, None);
+        // `"HELO" =>` was reported by the parser with what to write instead.
+        // On a text subject (`str`, `bytes`, a reference to one) E0700 would
+        // describe the same mistake; another subject (a struct, `f64`) is a
+        // second mistake and keeps its error (review of 944892e).
+        if string_pattern_in(arms) && text_ty(&tsubj.ty) {
+            self.match_subject_failed = true;
+            return TStmt::Expr(self.err_expr(span));
+        }
         let shown = match &subject.kind {
             ExprKind::Name(name) => name.clone(),
             ExprKind::Deref(inner) => match &inner.kind {
@@ -3284,6 +4675,10 @@ impl<'a> Checker<'a> {
             }
         }
         let tsubj = self.as_value(tsubj);
+        // ADR 0227: an integer or `bool` subject is matched against literals.
+        if tsubj.ty.is_int() || tsubj.ty == Ty::Bool {
+            return self.check_literal_match(tsubj, arms, span);
+        }
         let enum_name = match &tsubj.ty {
             Ty::Enum(n) => n.clone(),
             Ty::Error => {
@@ -3294,9 +4689,17 @@ impl<'a> Checker<'a> {
                 let mut d = Diagnostic::error(
                     codes::NOT_AN_ENUM,
                     subject.span,
-                    format!("`match` requires an enum, found `{other}`"),
+                    format!("`match` requires an enum, an integer or `bool`, found `{other}`"),
                 );
+                if text_ty(other) {
+                    d = d.with_note(text_match_note(other, &subject.kind));
+                }
                 if let Ty::Ref { inner, .. } = other {
+                    if inner.is_int() || **inner == Ty::Bool {
+                        d = d.with_note(format!(
+                            "`{shown}` is a reference: match the value behind it with `match *{shown}`"
+                        ));
+                    }
                     if matches!(**inner, Ty::Enum(_)) {
                         d = d.with_note(if self.enums.is_move_only(inner) {
                             format!(
@@ -3330,6 +4733,8 @@ impl<'a> Checker<'a> {
         let mut tarms = Vec::new();
         // The `_` arm, once seen (ADR 0172): every later arm is unreachable.
         let mut wildcard: Option<cave_diagnostics::Span> = None;
+        let mut hide_missing = false;
+        let mut unknown_arm = false;
         for arm in arms {
             if let Some(w) = wildcard {
                 self.diags.push(
@@ -3343,6 +4748,56 @@ impl<'a> Checker<'a> {
                 );
                 continue;
             }
+            if !arm.alternatives.is_empty() && arm.variant == "_" {
+                // `_ | A =>`: reported by the parser. Not a catch-all, so the
+                // arms after it are not "unreachable"; coverage is hidden.
+                hide_missing = true;
+                self.push_scope();
+                let _ = self.check_block(&arm.body);
+                self.pop_scope();
+                continue;
+            }
+            if !arm.alternatives.is_empty() {
+                if let Some(t) = self.check_enum_alternatives_arm(
+                    arm,
+                    &enum_name,
+                    &def,
+                    &mut covered,
+                    &mut first_arm,
+                    &mut hide_missing,
+                ) {
+                    tarms.push(t);
+                }
+                continue;
+            }
+            if arm.literal.is_some() {
+                // A literal the lexer already rejected (E0003) is not quoted
+                // again as the value it recovered to. A string pattern was
+                // reported by the parser; the variant it was meant to cover is
+                // unknown, so coverage is not reported either.
+                if arm.recovered {
+                    if string_pattern_in(std::slice::from_ref(arm)) {
+                        hide_missing = true;
+                    }
+                    self.push_scope();
+                    let _ = self.check_block(&arm.body);
+                    self.pop_scope();
+                    continue;
+                }
+                self.diags.push(Diagnostic::error(
+                    codes::TYPE_MISMATCH,
+                    arm.variant_span,
+                    format!(
+                        "expected a variant of enum `{}`, found the literal `{}`",
+                        display_name(&enum_name),
+                        arm.variant
+                    ),
+                ));
+                self.push_scope();
+                let _ = self.check_block(&arm.body);
+                self.pop_scope();
+                continue;
+            }
             if arm.variant == "_" {
                 if let Some(t) = self.check_wildcard_arm(arm, &mut covered, &first_arm) {
                     tarms.push(t);
@@ -3351,7 +4806,8 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let Some((idx, field_tys)) = def.variant(&arm.variant) else {
-                self.diags.push(Diagnostic::error(
+                let names: Vec<&str> = def.variants.iter().map(|v| v.name.as_str()).collect();
+                let d = Diagnostic::error(
                     codes::UNKNOWN_VARIANT,
                     arm.variant_span,
                     format!(
@@ -3359,7 +4815,12 @@ impl<'a> Checker<'a> {
                         display_name(&enum_name),
                         arm.variant
                     ),
-                ));
+                );
+                // A generic enum's instance (`Option__G3_i32`) shows its base.
+                let shown = self.enum_base.get(&enum_name).unwrap_or(&enum_name);
+                let d = unknown_variant_notes(d, shown, &arm.variant, &names, false);
+                self.diags.push(d);
+                unknown_arm = true;
                 continue;
             };
             let field_tys: Vec<Ty> = field_tys.to_vec();
@@ -3397,6 +4858,7 @@ impl<'a> Checker<'a> {
             for (i, (bname, bspan)) in arm.binders.iter().enumerate() {
                 let bty = field_tys.get(i).cloned().unwrap_or(Ty::Error);
                 let id = self.declare(bname, bty.clone(), false, *bspan);
+                self.pattern_decls.insert(*bspan);
                 binders.push((id, bty));
                 binder_names.push(bname.clone());
             }
@@ -3408,6 +4870,8 @@ impl<'a> Checker<'a> {
                 binders,
                 binder_names,
                 body,
+                also: Vec::new(),
+                binds_nothing: false,
             });
         }
         let missing: Vec<String> = def
@@ -3417,7 +4881,16 @@ impl<'a> Checker<'a> {
             .filter(|(i, _)| !covered[*i])
             .map(|(_, v)| v.name.clone())
             .collect();
-        if !missing.is_empty() {
+        // An arm written `A | B =>` or with a guard was reported by the
+        // parser; the variants it meant to cover are not listed again.
+        // An arm naming no variant was reported with the list of variants;
+        // it is most likely a misspelling of a missing one, so no second
+        // error for the same arm.
+        if !missing.is_empty()
+            && !hide_missing
+            && !arms.iter().any(|a| a.unsupported_tail)
+            && !unknown_arm
+        {
             // Show the arm(s) to add, with `_` for each payload value. A note,
             // not a fix: what each arm should do is the author's decision
             // (A2 evaluation, 2026-12).
@@ -3456,6 +4929,310 @@ impl<'a> Checker<'a> {
             enum_name,
             arms: tarms,
         }
+    }
+
+    /// `match` on an integer or `bool` (ADR 0227). Each arm is a literal of
+    /// the subject's type or the final `_`. Lowered to a hidden binding that
+    /// holds the subject, evaluated once, and an `if`/`else if` chain that
+    /// compares it with each literal in order; the `_` arm, or the last arm
+    /// when the literals cover every value, is the final `else`.
+    ///
+    /// The arm bodies recurse through this frame, so everything that builds
+    /// a diagnostic or the chain lives in helpers that are not inlined.
+    #[inline(never)]
+    fn check_literal_match(
+        &mut self,
+        tsubj: TExpr,
+        arms: &[cave_syntax::ast::MatchArm],
+        span: Span,
+    ) -> TStmt {
+        let ty = tsubj.ty.clone();
+        self.push_scope();
+        // A name no source can spell, so the arms cannot refer to it.
+        let id = self.declare("match subject", ty.clone(), false, tsubj.span);
+        let mut seen: Vec<(PatLiteral, Span)> = Vec::new();
+        let mut wildcard: Option<Span> = None;
+        let mut tests: Vec<(Vec<PatLiteral>, TBlock)> = Vec::new();
+        let mut otherwise: Option<TBlock> = None;
+        // An arm whose pattern was rejected and might have covered values:
+        // coverage and the missing-return check would only describe that
+        // error again. A redundant arm (a repeat, after `_`) covers nothing
+        // and does not count.
+        let mut failed = arms.iter().any(|a| a.recovered);
+        for arm in arms {
+            let pats = arm_patterns(arm);
+            let mut lits: Vec<PatLiteral> = Vec::new();
+            let mut is_wildcard = false;
+            if wildcard.is_some() || arm.recovered {
+                // After `_` the whole arm is unreachable: one error, for
+                // its first pattern.
+                if let ArmPattern::Rejected =
+                    self.literal_arm_pattern(&pats[0], arm.recovered, &ty, &seen, wildcard)
+                {
+                    failed = true;
+                }
+            } else {
+                for p in &pats {
+                    match self.literal_arm_pattern(p, false, &ty, &seen, wildcard) {
+                        ArmPattern::Literal(lit) => {
+                            // Seen at once, so a repeat within the arm
+                            // (`1 | 1`) is reported like one across arms.
+                            seen.push((lit, p.span));
+                            lits.push(lit);
+                        }
+                        ArmPattern::Wildcard => is_wildcard = true,
+                        ArmPattern::Rejected => failed = true,
+                        ArmPattern::Redundant => {}
+                    }
+                }
+            }
+            self.push_scope();
+            // A rejected pattern's names (`n =>`, `1 | n =>`, `S(a, b) =>`,
+            // `_(z) =>`) are bound, so the arm's uses add nothing to its
+            // one error.
+            // A constant's name (ADR 0238) is not bound: in the body it is
+            // still the constant.
+            for p in pats.iter().filter(|_| !is_wildcard) {
+                if p.literal.is_none()
+                    && p.variant != "_"
+                    && p.binders == 0
+                    && !self.const_refs.contains_key(&(p.span.start, p.span.end))
+                {
+                    self.declare(p.variant, ty.clone(), false, p.span);
+                }
+            }
+            if lits.is_empty() {
+                for (b, bs) in &arm.binders {
+                    self.declare(b, Ty::Error, false, *bs);
+                }
+            }
+            let body = self.check_block(&arm.body);
+            self.pop_scope();
+            if is_wildcard {
+                wildcard = Some(arm.variant_span);
+                otherwise = Some(body);
+            } else if !lits.is_empty() {
+                tests.push((lits, body));
+            }
+        }
+        if failed {
+            self.match_subject_failed = true;
+        } else if otherwise.is_none() && !literal_values_covered(&ty, &seen) {
+            self.report_literal_match_not_exhaustive(&ty, &seen, span);
+        }
+        self.pop_scope();
+        literal_match_chain(id, tsubj, tests, otherwise, span)
+    }
+
+    /// A constant's name as a pattern on a literal `match` (ADR 0238): its
+    /// value, `Err` after reporting a mismatch, `None` when the name is not
+    /// a constant here.
+    #[inline(never)]
+    fn const_pattern(&mut self, arm: &PatView<'_>, ty: &Ty) -> Option<Result<PatLiteral, ()>> {
+        if arm.binders != 0 || arm.variant == "_" {
+            return None;
+        }
+        let q = self
+            .const_refs
+            .get(&(arm.span.start, arm.span.end))?
+            .clone();
+        // A local of the same name hides the constant, as in an expression;
+        // a local is never a pattern.
+        if self.lookup(arm.variant).is_some() {
+            self.diags.push(
+                Diagnostic::error(
+                    codes::TYPE_MISMATCH,
+                    arm.span,
+                    format!(
+                        "`{}` is a local variable here, which hides the constant `{}`; a pattern is a literal, a constant or `_`",
+                        arm.variant,
+                        source_name(&q)
+                    ),
+                )
+                .with_note("rename the local to use the constant as a pattern"),
+            );
+            return Some(Err(()));
+        }
+        let Some((kind, cty)) = self.const_value(&q, arm.span) else {
+            // Reported at the constant's declaration.
+            return Some(Err(()));
+        };
+        let lit = match kind {
+            TExprKind::Int(v) if cty == *ty => PatLiteral::Int(v),
+            TExprKind::Bool(b) if cty == *ty => PatLiteral::Bool(b),
+            _ => {
+                let mut d = Diagnostic::error(
+                    codes::TYPE_MISMATCH,
+                    arm.span,
+                    format!(
+                        "constant `{}` has type `{cty}`, but this `match` is on `{ty}`",
+                        source_name(&q)
+                    ),
+                );
+                if cty == Ty::F64 {
+                    d = d.with_note("an `f64` is not a pattern; compare with `==` in an `if`");
+                }
+                self.diags.push(d);
+                return Some(Err(()));
+            }
+        };
+        Some(Ok(lit))
+    }
+
+    /// Classify one arm of a literal `match` and report what is wrong with
+    /// its pattern (ADR 0227).
+    #[inline(never)]
+    fn literal_arm_pattern(
+        &mut self,
+        arm: &PatView<'_>,
+        recovered: bool,
+        ty: &Ty,
+        seen: &[(PatLiteral, Span)],
+        wildcard: Option<Span>,
+    ) -> ArmPattern {
+        if recovered || arm.recovered {
+            // Already reported by the lexer or parser.
+            return ArmPattern::Rejected;
+        }
+        if let Some(w) = wildcard {
+            self.diags.push(
+                Diagnostic::error(
+                    codes::DUPLICATE_MATCH_ARM,
+                    arm.span,
+                    "this arm is unreachable: the `_` arm above already covers every remaining value",
+                )
+                .with_label(w, "the `_` arm")
+                .with_note("a `_` arm must be the last arm of a `match`"),
+            );
+            return ArmPattern::Redundant;
+        }
+        let const_lit = match arm.literal {
+            Some(_) => None,
+            None => self.const_pattern(arm, ty),
+        };
+        if let Some(Err(())) = const_lit {
+            return ArmPattern::Rejected;
+        }
+        let Some(lit) = arm.literal.or(const_lit.and_then(Result::ok)) else {
+            if arm.variant == "_" {
+                if arm.binders != 0 {
+                    self.diags.push(Diagnostic::error(
+                        codes::VARIANT_ARITY,
+                        arm.span,
+                        "a `_` arm matches any value and binds nothing; it takes no `(...)`",
+                    ));
+                    // Still a catch-all for coverage.
+                    return ArmPattern::Wildcard;
+                }
+                if literal_values_covered(ty, seen) {
+                    let mut d = Diagnostic::error(
+                        codes::DUPLICATE_MATCH_ARM,
+                        arm.span,
+                        format!(
+                            "the `_` arm covers no value: every `{ty}` value is already covered"
+                        ),
+                    )
+                    .with_note("remove the `_` arm");
+                    if let Some((_, last)) = seen.last() {
+                        d = d.with_label(*last, "the values are covered by the arms above");
+                    }
+                    self.diags.push(d);
+                    return ArmPattern::Redundant;
+                }
+                return ArmPattern::Wildcard;
+            }
+            // `m::NAME =>` was reported by the parser (a pattern names the
+            // variant alone); one error.
+            if self.diags.iter().any(|d| {
+                d.id == codes::UNEXPECTED_TOKEN
+                    && d.primary.start <= arm.span.start
+                    && arm.span.end <= d.primary.end
+            }) {
+                return ArmPattern::Rejected;
+            }
+            self.diags.push(
+                Diagnostic::error(
+                    codes::TYPE_MISMATCH,
+                    arm.span,
+                    format!("a pattern on `{ty}` is a literal or `_`, found `{}`", arm.variant),
+                )
+                .with_note(
+                    "write `_ =>` to match every other value; the arm can use the `match` subject itself",
+                ),
+            );
+            return ArmPattern::Rejected;
+        };
+        match (lit, ty) {
+            (PatLiteral::Bool(_), Ty::Bool) => {}
+            (PatLiteral::Int(v), t) if t.is_int() => {
+                let (min, max) = int_range(t);
+                if v < min || v > max {
+                    self.diags.push(
+                        Diagnostic::error(
+                            codes::INT_OUT_OF_RANGE,
+                            arm.span,
+                            format!(
+                                "integer literal `{}` is out of range for type `{t}`",
+                                arm.variant
+                            ),
+                        )
+                        .with_note(format!("a `{t}` is between {min} and {max}")),
+                    );
+                    return ArmPattern::Rejected;
+                }
+            }
+            _ => {
+                self.diags.push(Diagnostic::error(
+                    codes::TYPE_MISMATCH,
+                    arm.span,
+                    if *ty == Ty::Bool {
+                        format!("expected `true` or `false`, found `{}`", arm.variant)
+                    } else {
+                        format!(
+                            "expected an integer pattern of type `{ty}`, found `{}`",
+                            arm.variant
+                        )
+                    },
+                ));
+                return ArmPattern::Rejected;
+            }
+        }
+        if let Some((_, prev)) = seen.iter().find(|(l, _)| *l == lit) {
+            self.diags.push(
+                Diagnostic::error(
+                    codes::DUPLICATE_MATCH_ARM,
+                    arm.span,
+                    format!("value `{}` is already covered", arm.variant),
+                )
+                .with_label(*prev, "first arm covering this value"),
+            );
+            return ArmPattern::Redundant;
+        }
+        ArmPattern::Literal(lit)
+    }
+
+    #[inline(never)]
+    fn report_literal_match_not_exhaustive(
+        &mut self,
+        ty: &Ty,
+        seen: &[(PatLiteral, Span)],
+        span: Span,
+    ) {
+        let msg = if *ty == Ty::Bool {
+            let has = |b| seen.iter().any(|(l, _)| *l == PatLiteral::Bool(b));
+            let missing = match (has(true), has(false)) {
+                (true, _) => "false",
+                (_, true) => "true",
+                _ => "true, false",
+            };
+            format!("non-exhaustive `match` on `bool`: missing {missing}")
+        } else {
+            format!("non-exhaustive `match` on `{ty}`: not every value has an arm")
+        };
+        self.diags.push(
+            Diagnostic::error(codes::MATCH_NOT_EXHAUSTIVE, span, msg)
+                .with_note("add a final `_ => { ... }` arm for the remaining values"),
+        );
     }
 
     fn check_variant_new(
@@ -3498,14 +5275,17 @@ impl<'a> Checker<'a> {
             return self.err_expr(span);
         };
         let Some((idx, field_tys)) = def.variant(variant) else {
-            self.diags.push(Diagnostic::error(
+            let names: Vec<&str> = def.variants.iter().map(|v| v.name.as_str()).collect();
+            let d = Diagnostic::error(
                 codes::UNKNOWN_VARIANT,
                 variant_span,
                 format!(
                     "enum `{}` has no variant `{variant}`",
                     display_name(enum_name)
                 ),
-            ));
+            );
+            let d = unknown_variant_notes(d, enum_name, variant, &names, true);
+            self.diags.push(d);
             for a in args {
                 let _ = self.check_expr(a, None);
             }
@@ -3872,7 +5652,7 @@ impl<'a> Checker<'a> {
                     self.unify_texpr(e, inner, params, subst, span);
                 }
             }
-            TypeExprKind::Array(e, _) => {
+            TypeExprKind::Array(e, _) | TypeExprKind::ArrayNamed(e, ..) => {
                 if let Ty::Array(inner, _) = actual {
                     self.unify_texpr(e, inner, params, subst, span);
                 }
@@ -3901,11 +5681,19 @@ impl<'a> Checker<'a> {
             .find(|(n, _)| n == variant)
             .map(|(_, f)| (variant, f.clone()))
         else {
-            self.diags.push(Diagnostic::error(
+            let names: Vec<String> = self.generic_enums[base]
+                .variants
+                .iter()
+                .map(|(n, _)| n.clone())
+                .collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let d = Diagnostic::error(
                 codes::UNKNOWN_VARIANT,
                 variant_span,
                 format!("enum `{base}` has no variant `{variant}`"),
-            ));
+            );
+            let d = unknown_variant_notes(d, base, variant, &names, true);
+            self.diags.push(d);
             for a in args {
                 let _ = self.check_expr(a, None);
             }
@@ -4099,8 +5887,7 @@ impl<'a> Checker<'a> {
                         .get(i)
                         .and_then(|p| self.implicit_reborrow_to(a, &p.ty));
                     let a = reborrow.as_ref().unwrap_or(a);
-                    self.generic_arg_next = true;
-                    let ta = self.check_borrowable(a, None);
+                    let ta = self.check_borrowable(a, None, BorrowPosition::GenericArgument);
                     if let Some(p) = tmpl.params.get(i) {
                         let before: HashSet<String> = subst.keys().cloned().collect();
                         self.unify_texpr(&p.ty, &ta.ty, &params, &mut subst, a.span);
@@ -4259,9 +6046,7 @@ impl<'a> Checker<'a> {
             // ADR 0180: the instance's parameter is concrete here.
             let reborrow = self.implicit_reborrow(a, &want);
             let a = reborrow.as_ref().unwrap_or(a);
-            self.generic_arg_next = true;
-            self.lit_arg_str_next = wants_shared_str(want.as_ref());
-            let ta = self.check_borrowable(a, want.clone());
+            let ta = self.check_borrowable(a, want.clone(), BorrowPosition::GenericArgument);
             let ta = whole_slice(lit_ref(ta, want.as_ref()), want.as_ref());
             if let Some(w) = want {
                 self.in_generic_args = true;
@@ -4304,6 +6089,13 @@ impl<'a> Checker<'a> {
     }
 
     fn check_int_literal(&mut self, v: i128, span: Span, expected: Option<Ty>) -> TExpr {
+        // The lexer lets `9223372036854775808` through for ADR 0229's
+        // `-9223372036854775808`; anywhere else the parser has already
+        // reported it as `E0003` (it sees every body, including ones this
+        // checker never visits), so only recover here.
+        if v > i128::from(i64::MAX) {
+            return self.err_expr(span);
+        }
         let ty = match expected {
             Some(Ty::I32) => Ty::I32,
             Some(Ty::I64) => Ty::I64,
@@ -4352,6 +6144,52 @@ impl<'a> Checker<'a> {
         span: Span,
         expected: Option<Ty>,
     ) -> TExpr {
+        // ADR 0229: `-2147483648` and `-9223372036854775808` name a type's
+        // minimum directly. Only a literal one past the type's maximum is
+        // folded with its minus sign: that is the one negated literal that
+        // was an error, so every other expression keeps its typed form.
+        if op == UnaryOp::Neg {
+            if let ExprKind::Int(v) = inner.kind {
+                let target = match &expected {
+                    None => Some(Ty::I32),
+                    Some(t) if *t == Ty::I32 || *t == Ty::I64 => Some(t.clone()),
+                    Some(_) => None,
+                };
+                if let Some(t) = target {
+                    if t.int_max().is_some_and(|max| v == max + 1) {
+                        return TExpr {
+                            kind: TExprKind::Int(-v),
+                            ty: t,
+                            span,
+                        };
+                    }
+                    if t == Ty::I32 && v == i128::from(i64::MAX) + 1 {
+                        // The `i64` minimum where an `i32` is meant: it fits
+                        // `i64`, so "too large for `i64`" would be wrong.
+                        self.diags.push(
+                            Diagnostic::error(
+                                codes::INT_OUT_OF_RANGE,
+                                span,
+                                "integer literal `-9223372036854775808` is out of range for type `i32`",
+                            )
+                            .with_note("the minimum value of `i32` is -2147483648; for the `i64` minimum, give the value the type `i64` (`let x: i64 = -9223372036854775808`)"),
+                        );
+                        return self.err_expr(span);
+                    }
+                }
+                if v > i128::from(i64::MAX) {
+                    // Not folded (another type is expected): the magnitude
+                    // fits no type here. The parser left this one to the
+                    // checker because it is negated.
+                    self.diags.push(Diagnostic::error(
+                        codes::INT_LITERAL_TOO_LARGE,
+                        inner.span,
+                        "integer literal is too large for the widest integer type `i64`",
+                    ));
+                    return self.err_expr(span);
+                }
+            }
+        }
         match op {
             UnaryOp::Neg | UnaryOp::BitNot => {
                 let hint = expected.filter(|t| t.is_int() || (op == UnaryOp::Neg && t.is_float()));
@@ -4414,6 +6252,9 @@ impl<'a> Checker<'a> {
         span: Span,
         expected: Option<Ty>,
     ) -> TExpr {
+        if op == BinaryOp::Mul && matches!(rhs.kind, ExprKind::Deref(_)) {
+            self.mul_rhs_derefs.insert(rhs.span);
+        }
         if op.is_logical() {
             let tl = self.check_expr(lhs, Some(Ty::Bool));
             self.expect_ty(
@@ -4452,6 +6293,7 @@ impl<'a> Checker<'a> {
             None
         };
         let (tl, tr, common) = self.check_operand_pair(lhs, rhs, hint);
+        self.always_traps_division(op, common.as_ref(), rhs);
 
         if op.is_arithmetic() {
             let ty = match &common {
@@ -4525,13 +6367,33 @@ impl<'a> Checker<'a> {
         }
 
         // Integers and `f64` (ADR 0195). `f64` to an integer truncates
-        // toward zero and traps on NaN or a value out of range.
+        // toward zero and traps on NaN or a value out of range. A `bool`
+        // converts to an integer, `1` or `0` (ADR 0236).
         if !to.is_int() && !to.is_float() {
-            self.diags.push(Diagnostic::error(
-                codes::BAD_CAST,
-                ty.span,
-                format!("`as` can only convert to an integer type (`u8`/`i32`/`i64`) or `f64`, not `{to}`"),
-            ));
+            self.bad_cast_target(&operand.ty, &to, ty.span, inner);
+            return self.err_expr(span);
+        }
+        if operand.ty == Ty::Bool && to.is_int() {
+            return TExpr {
+                kind: TExprKind::Cast {
+                    expr: Box::new(operand),
+                },
+                ty: to,
+                span,
+            };
+        }
+        if operand.ty == Ty::Bool {
+            self.diags.push(
+                Diagnostic::error(
+                    codes::BAD_CAST,
+                    inner.span,
+                    "`as` converts a `bool` to an integer type (`u8`/`i32`/`i64`) only, not to `f64`",
+                )
+                .with_note(format!(
+                    "convert through an integer: `({} as i32) as f64`",
+                    operand_text(inner, "b")
+                )),
+            );
             return self.err_expr(span);
         }
         if !operand.ty.is_int() && !operand.ty.is_float() {
@@ -4553,6 +6415,31 @@ impl<'a> Checker<'a> {
             ty: to,
             span,
         }
+    }
+
+    /// E0714 for `as T` with a target that is not a number. To `bool`, the
+    /// comparison that means "non-zero" is the certain fix (ADR 0236).
+    #[inline(never)]
+    fn bad_cast_target(&mut self, from: &Ty, to: &Ty, span: Span, operand: &Expr) {
+        let mut d = Diagnostic::error(
+            codes::BAD_CAST,
+            span,
+            format!(
+                "`as` can only convert to an integer type (`u8`/`i32`/`i64`) or `f64`, not `{to}`"
+            ),
+        );
+        if *to == Ty::Bool && from.is_int() {
+            d = d.with_note(format!(
+                "for \"not zero\", compare instead: `{} != 0`",
+                operand_text(operand, "n")
+            ));
+        } else if *to == Ty::Bool && from.is_float() {
+            d = d.with_note(format!(
+                "for \"not zero\", compare instead: `{} != 0.0`",
+                operand_text(operand, "x")
+            ));
+        }
+        self.diags.push(d);
     }
 
     fn check_operand_pair(
@@ -4738,6 +6625,9 @@ impl<'a> Checker<'a> {
                     tr.ty
                 ),
             );
+            if op == BinaryOp::Add && (is_text(&tl.ty) || is_text(&tr.ty)) {
+                d = d.with_note(TEXT_CONCAT_NOTE);
+            }
             // C and Java habits: `|`/`&`/`^` on conditions (review of
             // f4b0fd8). The logical forms short-circuit; `!=` is xor.
             if tl.ty == Ty::Bool && tr.ty == Ty::Bool {
@@ -4884,7 +6774,8 @@ impl<'a> Checker<'a> {
                 // Keep checking arguments, but do not repeat that failure here.
                 // A function whose declaration failed to parse was reported
                 // there; its calls are not also "undefined".
-                if !self.failed_items.contains(name)
+                if !self.const_called(name, name_span)
+                    && !self.failed_items.contains(name)
                     && !self.diags.iter().any(|d| {
                         d.primary == name_span
                             && (d.id == codes::UNKNOWN_MODULE || d.id == codes::NOT_PUBLIC)
@@ -4974,6 +6865,16 @@ impl<'a> Checker<'a> {
                              or call it as `std::{name}(...)`"
                         ));
                     }
+                    foreign_builtin_note(name, args.len(), &mut d);
+                    // A misspelled builtin or `std` function (ADR 0221). Both
+                    // are reachable from every module, so the note is a fact
+                    // wherever the call is. Only when nothing above applied.
+                    if d.notes.is_empty() && !name.contains("::") {
+                        let own = own_bare_names(self.sigs.keys().chain(self.generic_fns.keys()));
+                        if let Some(note) = nearest_builtin_or_std_note(name, &own) {
+                            d = d.with_note(note);
+                        }
+                    }
                     self.diags.push(d);
                 }
                 for a in args {
@@ -4983,7 +6884,23 @@ impl<'a> Checker<'a> {
             }
         };
         if args.len() != params.len() {
-            self.diags.push(Diagnostic::error(
+            // The parameter types, so the call can be fixed without looking
+            // the signature up (quick-reference drafting, 2026-12-11). Not
+            // when a type failed to resolve: the note would show `<error>`
+            // (review BR).
+            let certain = !params.iter().any(|t| self.has_error(t)) && !self.has_error(&ret);
+            let list = params.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>();
+            let takes = if list.is_empty() {
+                "no arguments".to_string()
+            } else {
+                list.join(", ")
+            };
+            let returns = if ret == Ty::Unit {
+                "returns nothing".to_string()
+            } else {
+                format!("returns `{ret}`")
+            };
+            let mut d = Diagnostic::error(
                 codes::ARG_COUNT,
                 span,
                 format!(
@@ -4991,7 +6908,11 @@ impl<'a> Checker<'a> {
                     params.len(),
                     args.len()
                 ),
-            ));
+            );
+            if certain {
+                d = d.with_note(format!("`{name}` takes {takes} and {returns}"));
+            }
+            self.diags.push(d);
         }
         let is_foreign = self.foreign.contains_key(name);
         let mut targs = Vec::with_capacity(args.len());
@@ -5002,8 +6923,12 @@ impl<'a> Checker<'a> {
             let reborrow = self.implicit_reborrow(a, &want);
             let a = reborrow.as_ref().unwrap_or(a);
             // Call arguments are an allowed borrow position.
-            self.lit_arg_str_next = !is_foreign && wants_shared_str(want.as_ref());
-            let ta = self.check_borrowable(a, want.clone());
+            let position = if is_foreign {
+                BorrowPosition::ForeignArgument
+            } else {
+                BorrowPosition::CaveArgument
+            };
+            let ta = self.check_borrowable(a, want.clone(), position);
             let ta = if is_foreign {
                 ta
             } else {
@@ -5044,14 +6969,38 @@ impl<'a> Checker<'a> {
 
     fn check_print(&mut self, args: &[Expr], span: Span) -> TExpr {
         if args.len() != 1 {
-            self.diags.push(Diagnostic::error(
+            let mut d = Diagnostic::error(
                 codes::ARG_COUNT,
                 span,
                 format!(
                     "`print` expects exactly 1 argument, but {} were supplied",
                     args.len()
                 ),
-            ));
+            );
+            // `print("x = {}", x)`, `print("%d", x)`: a format string.
+            let format_string = matches!(
+                args.first().map(|a| &a.kind),
+                Some(ExprKind::Str(text))
+                    if text.contains(&b'{') || text.contains(&b'%')
+            );
+            if args.len() > 1 && format_string {
+                d = d.with_note(
+                    "`print` has no format string: it prints one value and a line break. \
+                         Print each value with its own `print`, or build the line in a `bytes` \
+                         with `std::append_str` and `std::append_i64_decimal` (which takes an \
+                         `i64`: pass an `i32` as `x as i64`)",
+                );
+            } else if args.len() > 1 && args.iter().any(|a| matches!(a.kind, ExprKind::Str(_))) {
+                // `print("x =", x)` (Python, Go's Println): a text label among
+                // the values (`print(x, x)` gets no note, as before).
+                d = d.with_note(
+                    "`print` prints one value and a newline; for several values on one line, \
+                     build the text in a `bytes` buffer with `std::append_str` and \
+                     `std::append_i64_decimal` (an integer converted `as i64`), then \
+                     `print(&buf)`",
+                );
+            }
+            self.diags.push(d);
             for a in args {
                 let _ = self.check_expr(a, None);
             }
@@ -5091,7 +7040,11 @@ impl<'a> Checker<'a> {
             }
             _ => None,
         };
-        let ta = self.check_borrowable(reborrow.as_ref().unwrap_or(&args[0]), None);
+        let ta = self.check_borrowable(
+            reborrow.as_ref().unwrap_or(&args[0]),
+            None,
+            BorrowPosition::CaveArgument,
+        );
         let is_text_ref = |t: &Ty| match t {
             Ty::Ref { inner, .. } => {
                 matches!(&**inner, Ty::Str) || matches!(&**inner, Ty::Seq(e) if **e == Ty::U8)
@@ -5119,14 +7072,15 @@ impl<'a> Checker<'a> {
                     format!("`print` expects an integer, `f64`, `bool` or text argument, found `{other}`"),
                 );
                 if matches!(other, Ty::Str) || matches!(other, Ty::Seq(e) if **e == Ty::U8) {
-                    // Name the variable, or for a computed value say to bind
-                    // it first: `print(&mk())` is not a place (review of ADR
-                    // 0177).
+                    // A call result can be borrowed directly for this call (ADR 0217).
                     d = d.with_note(match &args[0].kind {
                         ExprKind::Name(n) => format!(
                             "to print text, pass a borrow: `print(&{n})` (passing `{n}` itself \
                              would move it)"
                         ),
+                        _ if is_call_result(&args[0]) => {
+                            "borrow the result for this call: put `&` before the call that produces the text".to_string()
+                        }
                         _ => "to print a computed text value, bind it first: `let t = ...`, \
                               then `print(&t)`"
                             .to_string(),
@@ -5201,6 +7155,7 @@ impl<'a> Checker<'a> {
                     kind: TExprKind::SeqGet {
                         seq: info.place,
                         index: Box::new(tindex),
+                        fields: None,
                     },
                     ty: elem,
                     span,
@@ -5221,6 +7176,7 @@ impl<'a> Checker<'a> {
                 span,
             },
             Ty::Array(elem, len) => {
+                self.always_out_of_bounds(index, len, &info.place.ty);
                 let mut place = info.place;
                 place.proj.push(TProj::Index {
                     index: Box::new(tindex),
@@ -5298,6 +7254,84 @@ impl<'a> Checker<'a> {
 
     // ----- sequence builtins (ADR 0013) ---------------------------------
 
+    /// Whether a place's root is a local bound to a function parameter (found
+    /// by binding id in the current function's scopes).
+    fn place_is_param(&self, place: &TPlace) -> bool {
+        self.place_in(place, &self.param_decls)
+    }
+
+    /// Whether a place's root local was declared at one of `decls`.
+    fn place_in(&self, place: &TPlace, decls: &HashSet<Span>) -> bool {
+        let TPlaceRoot::Local(id) = place.root else {
+            return false;
+        };
+        self.scopes
+            .iter()
+            .flat_map(|s| s.values())
+            .any(|b| b.id == id && decls.contains(&b.name_span))
+    }
+
+    /// Whether an expression's root is a name bound to a function parameter
+    /// (`v`, `v.f`, `v[i]`; not through a dereference).
+    fn is_param_root(&self, expr: &Expr) -> bool {
+        self.root_decl_in(expr, &self.param_decls)
+    }
+
+    /// Whether an expression's root is a name declared at one of `decls`.
+    fn root_decl_in(&self, expr: &Expr, decls: &HashSet<Span>) -> bool {
+        let mut e = expr;
+        loop {
+            match &e.kind {
+                ExprKind::Name(n) => {
+                    return self.lookup(n).is_some_and(|b| decls.contains(&b.name_span))
+                }
+                ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => e = base,
+                _ => return false,
+            }
+        }
+    }
+
+    /// E0402 for `push`/`pop`/`swap` (or an element write) on an immutable
+    /// sequence: a parameter cannot be declared `var` (ADR 0136).
+    fn immutable_seq_message(&self, what: &str, arg: &Expr) -> String {
+        let write = what.starts_with("write");
+        if self.is_param_root(arg) {
+            let head = if write {
+                "cannot write to an element of a parameter".to_string()
+            } else {
+                format!("`{what}` cannot change a parameter")
+            };
+            // `push(s.items, x)` on a struct parameter needs `&mut S`, not
+            // `&mut [T]` (review of 529791d).
+            if matches!(arg.kind, ExprKind::Name(_)) {
+                PARAM_SEQ_MESSAGE.replace("{head}", &head)
+            } else {
+                format!(
+                    "{head}: a parameter is immutable; to change the caller's value, take a \
+                     `&mut` parameter, or copy it into a `var` local"
+                )
+            }
+        } else if self.root_decl_in(arg, &self.pattern_decls) {
+            // `push(msg, x)` in `Err(msg) =>`: a pattern cannot be `var`.
+            let head = if write {
+                "cannot write to an element of a match binding".to_string()
+            } else {
+                format!("`{what}` cannot change a match binding")
+            };
+            match &arg.kind {
+                ExprKind::Name(n) => format!(
+                    "{head}: it is immutable; copy it into a `var` local first (`var m = {n}`), \
+                     then change the copy"
+                ),
+                _ => format!("{head}: it is immutable; copy it into a `var` local first"),
+            }
+        } else if write {
+            "cannot write to an element of an immutable sequence (declare it `var`)".to_string()
+        } else {
+            format!("`{what}` requires a mutable sequence (declare it with `var`)")
+        }
+    }
+
     /// Resolve an argument expected to be an owning-sequence place; returns the
     /// place, its element type, and whether it is mutable.
     fn check_seq_arg(&mut self, arg: &Expr, builtin: &str) -> Option<(TPlace, Ty, bool)> {
@@ -5305,6 +7339,9 @@ impl<'a> Checker<'a> {
         // and so is a reference variable to one; delete the `&mut`.
         if let ExprKind::Ref { mutable, place } = &arg.kind {
             let mut seq_mutable = false;
+            // The sequence's type already failed (`var v: Vec<u8>`): the `&`
+            // is still a mistake of its own, but mutability is unknown.
+            let mut seq_failed = false;
             let seq_path = place_path(place).filter(|_| {
                 let mark = self.diags.len();
                 let seq = self.check_place(place).map(|i| {
@@ -5315,6 +7352,10 @@ impl<'a> Checker<'a> {
                 match seq {
                     Some((Ty::Seq(_), m)) => {
                         seq_mutable = m;
+                        true
+                    }
+                    Some((Ty::Error, _)) => {
+                        seq_failed = true;
                         true
                     }
                     _ => false,
@@ -5334,7 +7375,7 @@ impl<'a> Checker<'a> {
                             "write `{builtin}({p}{rest})`: a sequence variable is passed as it is, \
                              and so is a reference variable to one (`fn f(out: &mut bytes)` can \
                              call `{builtin}(out{rest})`){}",
-                            if seq_mutable {
+                            if seq_mutable || seq_failed {
                                 ""
                             } else {
                                 "; it must also be mutable: a `var` sequence, or a `&mut` reference"
@@ -5392,6 +7433,8 @@ impl<'a> Checker<'a> {
                 ty,
                 span,
             },
+            // The annotation was already reported (an unknown type, say).
+            Some(Ty::Error) => self.err_expr(span),
             _ => {
                 self.diags.push(Diagnostic::error(
                     codes::SEQ_TYPE_UNINFERRED,
@@ -5430,7 +7473,7 @@ impl<'a> Checker<'a> {
                     // ADR 0136: a parameter cannot be declared `var`.
                     format!("`push` requires a mutable sequence, but this is reached through a shared reference `{shared}`; a `{excl}` reference is required")
                 } else {
-                    "`push` requires a mutable sequence (declare it with `var`)".to_string()
+                    self.immutable_seq_message("push", &args[0])
                 },
             ));
         }
@@ -5483,7 +7526,7 @@ impl<'a> Checker<'a> {
                     // ADR 0136: a parameter cannot be declared `var`.
                     format!("`pop` requires a mutable sequence, but this is reached through a shared reference `{shared}`; a `{excl}` reference is required")
                 } else {
-                    "`pop` requires a mutable sequence (declare it with `var`)".to_string()
+                    self.immutable_seq_message("pop", &args[0])
                 },
             ));
         }
@@ -5553,7 +7596,7 @@ impl<'a> Checker<'a> {
                 if let Some((shared, excl)) = through_shared_ref(&place) {
                     format!("`swap` requires a mutable sequence, but this is reached through a shared reference `{shared}`; a `{excl}` reference is required")
                 } else {
-                    "`swap` requires a mutable sequence (declare it with `var`)".to_string()
+                    self.immutable_seq_message("swap", &args[0])
                 },
             ));
         }
@@ -5996,7 +8039,12 @@ impl<'a> Checker<'a> {
                 )
                 .with_note(format!(
                     "`{name}` converts a binding by moving it, and a string literal is a \
-                     temporary value: bind it first, e.g. `let s = \"...\"`, then `{name}(s)`"
+                     temporary value: bind it first, e.g. `let s = \"...\"`, then `{name}(s)`{}",
+                    if name == "to_bytes" {
+                        ", or copy the literal with `std::bytes_from_str(\"...\")`"
+                    } else {
+                        ""
+                    }
                 )),
             );
             return None;
@@ -6611,6 +8659,29 @@ impl<'a> Checker<'a> {
                 d = d.with_note(note);
             }
         }
+        // A call's result of type `T` passed where `&T` is wanted: ADR 0217
+        // lets the argument borrow it directly (shared only, not in a
+        // generic call). Held-out evaluation 2026-12-13: the model bound
+        // each result first, not knowing this.
+        // A `bytes` result where a byte slice `&[u8]` is wanted works the
+        // same way: `&buf` becomes the whole slice (ADR 0037).
+        let bytes_to_slice = *want == Ty::ByteSlice && got.ty == Ty::Seq(Box::new(Ty::U8));
+        // `f()?` too: `&f()?` borrows the unwrapped result the same way.
+        let call_result = match &got.kind {
+            TExprKind::Call { .. } => true,
+            TExprKind::Try { operand, .. } => matches!(operand.kind, TExprKind::Call { .. }),
+            _ => false,
+        };
+        if let (true, "this argument", false) = (call_result, context, self.in_generic_args) {
+            let borrowable = bytes_to_slice
+                || matches!(want, Ty::Ref { mutable: false, inner } if **inner == got.ty);
+            if borrowable {
+                d = d.with_note(
+                    "this expects a reference: borrow the call's result by writing `&` before \
+                     the call; it lives until this call returns",
+                );
+            }
+        }
         // Text where bytes are wanted, or bytes where text is wanted: the
         // most frequent E0300 in beta journeys 14 to 17. No conversion is
         // implicit; name the text and byte forms of the two common writers.
@@ -6655,7 +8726,12 @@ const BYTES_FOR_STR_NOTE: &str = "bytes are not converted to text (`str`) implic
      buffer you own with `std::try_to_str(b)`, which moves it and checks that it is UTF-8; \
      copy a borrowed buffer or a slice into a new one first";
 
-/// The note on a string literal used where a `&str` (or a place) is needed.
+/// A call, optionally followed by error propagation, as in `consume(&make()?)`.
+fn is_call_result(expr: &Expr) -> bool {
+    matches!(expr.kind, ExprKind::Call { .. })
+        || matches!(&expr.kind, ExprKind::Try { expr, .. } if matches!(expr.kind, ExprKind::Call { .. }))
+}
+
 /// ADR 0189: a string literal where a Cave function expects `&str` is
 /// passed by reference to a temporary that lives for the call.
 fn lit_ref(ta: TExpr, want: Option<&Ty>) -> TExpr {
@@ -6668,7 +8744,7 @@ fn lit_ref(ta: TExpr, want: Option<&Ty>) -> TExpr {
         ) if **inner == Ty::Str && matches!(ta.kind, TExprKind::StrLit(_)) => TExpr {
             span: ta.span,
             ty: w.clone(),
-            kind: TExprKind::LitRef(Box::new(ta)),
+            kind: TExprKind::TempRef(Box::new(ta)),
         },
         _ => ta,
     }
@@ -6715,6 +8791,37 @@ const STR_LITERAL_ARG_NOTE: &str = "a string literal is passed to a `&str` param
 const STR_LITERAL_NOTE: &str = "a string literal is an owning `str` value, not a reference \
      or a place: bind it first, e.g. `let s = \"...\"`, then pass `&s`";
 
+/// An expression built only from literals, names, unary and binary
+/// operators, fields, indexing and slicing (ADR 0225). Its only possible effect is a
+/// trap (a bounds check, division by zero), so as a statement its value is
+/// the point, and dropping it is a mistake.
+fn is_pure_value(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Name(_) => true,
+        ExprKind::Unary { expr, .. } => is_pure_value(expr),
+        ExprKind::Binary { lhs, rhs, .. } => is_pure_value(lhs) && is_pure_value(rhs),
+        ExprKind::Field { base, .. } => is_pure_value(base),
+        ExprKind::Index { base, index } => is_pure_value(base) && is_pure_value(index),
+        ExprKind::Slice { base, start, end } => {
+            is_pure_value(base) && is_pure_value(start) && is_pure_value(end)
+        }
+        _ => false,
+    }
+}
+
+/// The operand a binary expression starts with, following left operands:
+/// for `-b + c` (parsed as `(-b) + c`) it is `-b`.
+fn leftmost_operand(e: &Expr) -> &Expr {
+    match &e.kind {
+        ExprKind::Binary { lhs, .. } => leftmost_operand(lhs),
+        _ => e,
+    }
+}
+
 /// Whether a type is, or is built from, the error type.
 fn contains_error(t: &Ty) -> bool {
     match t {
@@ -6725,17 +8832,45 @@ fn contains_error(t: &Ty) -> bool {
     }
 }
 
-/// The `std` call for `==`/`!=`/ordering on two `bytes` names, or `==`/`!=`
-/// between `bytes` and `str` names (E0309). Only for two plain names, so
-/// `&a` and `&b` are certain to borrow them.
+/// The `std` call for `==`/`!=`/ordering on two `bytes` names, `==`/`!=`
+/// between `bytes` and `str` names, or any comparison of two `str`/`&str`
+/// operands that are names or plain ASCII literals (`str_operand`, ADR
+/// 0239) (E0309). Only for operands written again exactly, so `&a` is
+/// certain to borrow `a`. The note translates the comparison; another error
+/// in the program (a moved `a`) stays an error.
 #[inline(never)]
 fn bytes_compare_note(op: BinaryOp, lhs: &Expr, rhs: &Expr, lt: &Ty, rt: &Ty) -> Option<String> {
+    let sym = op.symbol();
+    let neg = if sym == "!=" { "!" } else { "" };
+    // Two `str` (ADR 0239): each side a plain name (`&s`) or a string
+    // literal written out again, which `&str` accepts as it is.
+    // A `&str` name (a parameter) is passed as it is.
+    let is_text = |t: &Ty| match t {
+        Ty::Str => Some(false),
+        Ty::Ref { inner, .. } if **inner == Ty::Str => Some(true),
+        _ => None,
+    };
+    if let (Some(lr), Some(rr)) = (is_text(lt), is_text(rt)) {
+        let a = str_operand(lhs, lr)?;
+        let b = str_operand(rhs, rr)?;
+        let call = if op.is_ordering() {
+            format!("`std::str_cmp({a}, {b}) {sym} 0`")
+        } else {
+            format!("`{neg}std::str_eq({a}, {b})`")
+        };
+        let operands = if op.is_ordering() {
+            "integers"
+        } else {
+            "integers and `bool`"
+        };
+        return Some(format!(
+            "`{sym}` compares only {operands}; to compare text by content, write {call}"
+        ));
+    }
     let (ExprKind::Name(a), ExprKind::Name(b)) = (&lhs.kind, &rhs.kind) else {
         return None;
     };
     let bytes = Ty::Seq(Box::new(Ty::U8));
-    let sym = op.symbol();
-    let neg = if sym == "!=" { "!" } else { "" };
     let call = if *lt == bytes && *rt == bytes {
         if op.is_ordering() {
             format!("`std::bytes_cmp(&{a}, &{b}) {sym} 0`")
@@ -6757,6 +8892,23 @@ fn bytes_compare_note(op: BinaryOp, lhs: &Expr, rhs: &Expr, lt: &Ty, rt: &Ty) ->
     Some(format!(
         "`{sym}` compares only {operands}; to compare bytes by content, write {call}"
     ))
+}
+
+/// A `str` operand as a `&str` argument: `&name` (`name` when it is
+/// already a `&str`), or a string literal
+/// written again when it is printable ASCII with nothing to escape.
+fn str_operand(e: &Expr, is_ref: bool) -> Option<String> {
+    match &e.kind {
+        ExprKind::Name(n) if is_ref => Some(n.to_string()),
+        ExprKind::Name(n) => Some(format!("&{n}")),
+        ExprKind::Str(b)
+            if b.iter()
+                .all(|&c| (0x20..0x7f).contains(&c) && c != b'"' && c != b'\\') =>
+        {
+            Some(format!("\"{}\"", String::from_utf8_lossy(b)))
+        }
+        _ => None,
+    }
 }
 
 /// The note on `&mut "text"`: an exclusive borrow needs a `var` binding.
@@ -6787,7 +8939,9 @@ enum TyCtx {
 /// An integer literal is written with `.0`; any other integer converts with
 /// `as f64`.
 /// Is the integer literal `v` at `span` written as exactly its decimal
-/// digits (not `'a'`, `0x10`, `1_000`, or a value recovered after E0003)?
+/// digits (not `'a'`, `1_000`, or a value recovered after E0003)? A radix
+/// literal (ADR 0235) as long as its decimal form (`0xFFFFF`, 1048575)
+/// passes too; the note's `1048575.0` is still the same value.
 fn plain_decimal_literal(v: i128, span: Span) -> bool {
     v >= 0 && (span.end - span.start) as usize == v.to_string().len()
 }
@@ -6900,7 +9054,9 @@ fn mangle_qname(n: &str) -> String {
 fn nested_ref_span(te: &TypeExpr) -> Option<Span> {
     let inner: Vec<&TypeExpr> = match &te.kind {
         TypeExprKind::App { args, .. } => args.iter().collect(),
-        TypeExprKind::Seq(e) | TypeExprKind::Array(e, _) => vec![&**e],
+        TypeExprKind::Seq(e) | TypeExprKind::Array(e, _) | TypeExprKind::ArrayNamed(e, ..) => {
+            vec![&**e]
+        }
         TypeExprKind::Ref { inner, .. } => vec![&**inner],
         TypeExprKind::Name(_) | TypeExprKind::Qualified { .. } => Vec::new(),
     };
@@ -6922,7 +9078,9 @@ fn texpr_mentions(te: &TypeExpr, params: &[String]) -> bool {
         TypeExprKind::Qualified { .. } => false,
         TypeExprKind::App { args, .. } => args.iter().any(|a| texpr_mentions(a, params)),
         TypeExprKind::Ref { inner, .. } => texpr_mentions(inner, params),
-        TypeExprKind::Seq(e) | TypeExprKind::Array(e, _) => texpr_mentions(e, params),
+        TypeExprKind::Seq(e) | TypeExprKind::Array(e, _) | TypeExprKind::ArrayNamed(e, ..) => {
+            texpr_mentions(e, params)
+        }
     }
 }
 
@@ -7033,6 +9191,154 @@ fn compound_binop(op: AssignOp) -> BinaryOp {
     }
 }
 
+/// One pattern of an arm: the first, or an alternative after `|` (ADR
+/// 0232).
+struct PatView<'a> {
+    variant: &'a str,
+    span: Span,
+    /// How many payload binders it has (each `_` in an arm with
+    /// alternatives).
+    binders: usize,
+    literal: Option<PatLiteral>,
+    recovered: bool,
+}
+
+/// Every pattern of an arm, in source order.
+fn arm_patterns(arm: &cave_syntax::ast::MatchArm) -> Vec<PatView<'_>> {
+    std::iter::once(PatView {
+        variant: &arm.variant,
+        span: arm.variant_span,
+        binders: arm.binders.len(),
+        literal: arm.literal,
+        recovered: arm.first_recovered,
+    })
+    .chain(arm.alternatives.iter().map(|a| PatView {
+        variant: &a.variant,
+        span: a.variant_span,
+        binders: a.binders.len(),
+        literal: a.literal,
+        recovered: a.recovered,
+    }))
+    .collect()
+}
+
+/// How one arm of a literal `match` reads (ADR 0227).
+enum ArmPattern {
+    Literal(PatLiteral),
+    Wildcard,
+    /// A pattern error; the arm might have been meant to cover values.
+    Rejected,
+    /// Repeats coverage the arms above have (a repeated value, an arm
+    /// after `_`, a `_` that covers nothing): reported, and it changes
+    /// neither coverage nor the return check.
+    Redundant,
+}
+
+/// The least and greatest value of an integer type.
+fn int_range(t: &Ty) -> (i128, i128) {
+    match t {
+        Ty::U8 => (0, 255),
+        Ty::I32 => (i128::from(i32::MIN), i128::from(i32::MAX)),
+        _ => (i128::from(i64::MIN), i128::from(i64::MAX)),
+    }
+}
+
+/// The lowering of a literal `match` (ADR 0227): `{ let s = subject; if s ==
+/// l1 { .. } else if s == l2 { .. } else { otherwise } }`. Without `_` the
+/// literals cover every value, so the last arm needs no test.
+#[inline(never)]
+fn literal_match_chain(
+    id: u32,
+    tsubj: TExpr,
+    mut tests: Vec<(Vec<PatLiteral>, TBlock)>,
+    mut otherwise: Option<TBlock>,
+    span: Span,
+) -> TStmt {
+    let ty = tsubj.ty.clone();
+    let subject_span = tsubj.span;
+    if otherwise.is_none() {
+        otherwise = tests.pop().map(|(_, b)| b);
+    }
+    let mut chain = otherwise;
+    for (lits, body) in tests.into_iter().rev() {
+        // `s == l1 || s == l2 || ...` for an arm with alternatives (ADR
+        // 0232); a comparison has no effect, so short-circuiting is safe.
+        let eq = |lit: PatLiteral| {
+            let rhs = match lit {
+                PatLiteral::Bool(b) => TExprKind::Bool(b),
+                PatLiteral::Int(v) => TExprKind::Int(v),
+            };
+            TExpr {
+                kind: TExprKind::Binary {
+                    op: BinaryOp::Eq,
+                    lhs: Box::new(TExpr {
+                        kind: TExprKind::Place(TPlace {
+                            root: TPlaceRoot::Local(id),
+                            proj: Vec::new(),
+                            ty: ty.clone(),
+                        }),
+                        ty: ty.clone(),
+                        span: subject_span,
+                    }),
+                    rhs: Box::new(TExpr {
+                        kind: rhs,
+                        ty: ty.clone(),
+                        span: body.span,
+                    }),
+                },
+                ty: Ty::Bool,
+                span: subject_span,
+            }
+        };
+        let mut lits = lits.into_iter();
+        let first = eq(lits.next().expect("an arm with a test has a literal"));
+        let cond = lits.fold(first, |acc, lit| TExpr {
+            kind: TExprKind::Binary {
+                op: BinaryOp::Or,
+                lhs: Box::new(acc),
+                rhs: Box::new(eq(lit)),
+            },
+            ty: Ty::Bool,
+            span: subject_span,
+        });
+        let block_span = body.span;
+        chain = Some(TBlock {
+            stmts: vec![TStmt::If {
+                cond,
+                then_block: body,
+                else_block: chain,
+            }],
+            span: block_span,
+        });
+    }
+    let mut stmts = vec![TStmt::Let {
+        id,
+        name: "match subject".to_string(),
+        ty,
+        init: tsubj,
+        span: subject_span,
+    }];
+    if let Some(b) = chain {
+        // The chain's head, not a block around it: one level less for the
+        // recursive passes over nested matches.
+        stmts.extend(b.stmts);
+    }
+    TStmt::Block(TBlock { stmts, span })
+}
+
+/// Whether literal patterns cover every value of `ty` (ADR 0227): both
+/// `bool` values, or all 256 `u8` values. A wider integer needs `_`.
+fn literal_values_covered(ty: &Ty, seen: &[(PatLiteral, Span)]) -> bool {
+    match ty {
+        Ty::Bool => {
+            seen.iter().any(|(l, _)| *l == PatLiteral::Bool(true))
+                && seen.iter().any(|(l, _)| *l == PatLiteral::Bool(false))
+        }
+        Ty::U8 => seen.len() >= 256,
+        _ => false,
+    }
+}
+
 /// Conservative definite-return analysis: does this block return on every path?
 fn block_always_returns(block: &TBlock) -> bool {
     block.stmts.iter().any(stmt_always_returns)
@@ -7059,6 +9365,294 @@ fn stmt_always_returns(stmt: &TStmt) -> bool {
         _ => false,
     }
 }
+
+/// The builtin functions a program can call, for ADR 0221's note.
+const CALLABLE_BUILTINS: [&str; 9] = [
+    "print", "swap", "seq_new", "push", "pop", "len", "is_utf8", "to_str", "to_bytes",
+];
+
+/// The names of `std`'s public functions.
+fn std_pub_fn_names() -> impl Iterator<Item = &'static str> {
+    crate::STD_SOURCE.lines().filter_map(|l| {
+        let r = l.strip_prefix("pub fn ")?;
+        let end = r.find(['(', '<'])?;
+        Some(&r[..end])
+    })
+}
+
+/// Other languages' names for a built-in (`append(a, x)`, Go): only the
+/// names and argument counts that cannot be an ordinary function the
+/// program forgot to define (review of 06cf971: `add(1, 2)` is not an
+/// append), and only when `d` has no note yet. Out of line: `check_call` is
+/// on the recursive path of nested calls.
+#[inline(never)]
+fn foreign_builtin_note(name: &str, nargs: usize, d: &mut Diagnostic) {
+    let note = match (name, nargs) {
+        ("append" | "push_back", 2) => "a sequence appends with the built-in `push(v, x)`",
+        ("strlen", 1) => "the length is the built-in `len(x)`, an `i32`",
+        _ => return,
+    };
+    if d.notes.is_empty() {
+        d.notes.push(note.to_string());
+    }
+}
+
+/// The bare names of the program's own items among `names` (qualified or
+/// not): everything outside `std`.
+fn own_bare_names<'a>(names: impl Iterator<Item = &'a String>) -> HashSet<&'a str> {
+    names
+        .filter(|q| !q.starts_with("std::"))
+        .map(|q| q.rsplit_once("::").map_or(q.as_str(), |(_, n)| n))
+        .collect()
+}
+
+/// For E0200 on a bare call: the one builtin or `std` function within two
+/// edits of `name` (ADR 0221), as a note. The program's own function names
+/// (`own`) are candidates too, so a nearer or equally near own function, or
+/// one that shadows the builtin or would collide with a `use`, gives no
+/// note.
+fn nearest_builtin_or_std_note(name: &str, own: &HashSet<&str>) -> Option<String> {
+    let mut candidates: Vec<&str> = CALLABLE_BUILTINS.to_vec();
+    for n in std_pub_fn_names() {
+        candidates.push(n);
+    }
+    candidates.extend(own.iter().copied());
+    let (d, near) = cave_diagnostics::nearest_name(name, candidates)?;
+    if own.contains(near) {
+        return None;
+    }
+    let edits = cave_diagnostics::edits_phrase(d);
+    Some(if CALLABLE_BUILTINS.contains(&near) {
+        format!("`{near}` is a builtin function, {edits} from `{name}`")
+    } else {
+        format!(
+            "module `std` has a public function `{near}`, {edits} from `{name}`: call it as \
+             `std::{near}(...)`, or as `{near}(...)` after `use std::{near}`"
+        )
+    })
+}
+
+/// The built-in type names, in scope in every module.
+const BUILTIN_TYPES: [&str; 8] = ["i32", "i64", "u8", "f64", "bool", "str", "bytes", "File"];
+
+/// The names of `std`'s public structs and enums.
+fn std_pub_type_names() -> impl Iterator<Item = &'static str> {
+    crate::STD_SOURCE.lines().filter_map(|l| {
+        let r = l
+            .strip_prefix("pub struct ")
+            .or_else(|| l.strip_prefix("pub enum "))?;
+        let end = r.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+        Some(&r[..end])
+    })
+}
+
+/// Another language's name for a kind of type Cave has: the note lists what
+/// Cave spells instead, without choosing a width or a type for the program
+/// (a different range could change its meaning; review BO).
+fn foreign_type_note(name: &str) -> Option<String> {
+    const INTS: [&str; 16] = [
+        "int", "uint", "long", "short", "i8", "i16", "i128", "u16", "u32", "u64", "u128", "usize",
+        "isize", "size_t", "int32", "int64",
+    ];
+    Some(match name {
+        n if INTS.contains(&n) => format!(
+            "Cave has no `{n}`; its integer types are `u8`, `i32` and `i64`: choose one whose \
+             range holds every value (an index or length is `i32`)"
+        ),
+        "f32" | "f16" | "float" | "double" | "float64" => {
+            format!("Cave has no `{name}`; its floating-point type is `f64`")
+        }
+        "char" | "rune" => format!(
+            "Cave has no `{name}`; text is bytes (UTF-8): a byte is `u8`, and a character \
+             literal such as `'a'` is an integer"
+        ),
+        "String" | "string" | "Str" => format!(
+            "Cave has no `{name}`; owned UTF-8 text is `str`, and a growable byte buffer is \
+             `bytes`"
+        ),
+        "Vec" | "List" | "ArrayList" | "vector" => format!(
+            "Cave has no `{name}`; a growable sequence of `T` is written `[T]` (for example \
+             `var v: [i32] = seq_new()`), and a fixed array is `[T; N]`"
+        ),
+        "slice" => "Cave has no `slice`; a read-only view of bytes is `&[u8]`, and a \
+             borrowed sequence is `&[T]`"
+            .to_string(),
+        "boolean" | "Bool" => format!("Cave has no `{name}`; the type is `bool`"),
+        _ => return None,
+    })
+}
+
+/// For E0311 on a bare type name: the one built-in or `std` type within
+/// two edits of `name` (ADR 0221), as a note. Both are reachable from every
+/// module. The program's own types and type parameters (`own`) count as
+/// candidates but are never named, as for functions.
+fn nearest_builtin_or_std_type_note(name: &str, own: &HashSet<&str>) -> Option<String> {
+    // A qualified name, or another language's type that Cave lacks: naming
+    // the nearest Cave type (`i32` for `f32`, `i32` for `u32`) would point
+    // at a different kind of number (review BO).
+    const FOREIGN: [&str; 13] = [
+        "f32", "f16", "i8", "i16", "i128", "u16", "u32", "u64", "u128", "usize", "isize", "char",
+        "String",
+    ];
+    if name.contains("::") {
+        return None;
+    }
+    if let Some(note) = foreign_type_note(name) {
+        return (!own.contains(name)).then_some(note);
+    }
+    if FOREIGN.contains(&name) {
+        return None;
+    }
+    let mut candidates: Vec<&str> = BUILTIN_TYPES.to_vec();
+    for n in std_pub_type_names() {
+        candidates.push(n);
+    }
+    candidates.extend(own.iter().copied());
+    let (d, near) = cave_diagnostics::nearest_name(name, candidates)?;
+    if own.contains(near) {
+        return None;
+    }
+    let edits = cave_diagnostics::edits_phrase(d);
+    Some(if BUILTIN_TYPES.contains(&near) {
+        format!("`{near}` is a built-in type, {edits} from `{name}`")
+    } else {
+        format!(
+            "module `std` has a public type `{near}`, {edits} from `{name}`: write \
+             `std::{near}`, or `{near}` after `use std::{near}`"
+        )
+    })
+}
+
+/// E0306 when the body ends with an expression of the return type (`x * 2`,
+/// Rust's implicit return): Cave returns only with `return`, so writing it
+/// before that last line is certainly the fix. ADR 0225's note on the same
+/// line is a warning shown only without errors, so it says it here. Not for
+/// a line that starts with `-`, which may be a broken continuation (review
+/// BT).
+fn tail_value_note(d: Diagnostic, src: &Block, body: &TBlock, ret: &Ty) -> Diagnostic {
+    let (Some(last), Some(TStmt::Expr(te))) = (src.stmts.last(), body.stmts.last()) else {
+        return d;
+    };
+    let StmtKind::Expr(e) = &last.kind else {
+        return d;
+    };
+    if te.ty != *ret
+        || matches!(
+            &leftmost_operand(e).kind,
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                ..
+            }
+        )
+    {
+        return d;
+    }
+    d.with_label(e.span, "this value is computed, then dropped")
+        .with_note(
+            "Cave has no implicit return: a block does not yield its last expression; \
+             write `return` before it",
+        )
+        .with_fix(cave_diagnostics::Fix {
+            rationale: "return the last expression's value".to_string(),
+            edits: vec![cave_diagnostics::Edit {
+                span: Span {
+                    start: e.span.start,
+                    end: e.span.start,
+                },
+                replacement: "return ".to_string(),
+            }],
+        })
+}
+
+/// `xs.len` (a property in other languages) on a value with a length: say how
+/// Cave spells it. A sequence, `bytes`, `str` or byte slice (or a reference to
+/// one) has the built-in `len(xs)`; a fixed array's length is in its type.
+fn length_property_note(d: Diagnostic, field: &str, ty: &Ty) -> Diagnostic {
+    if !matches!(field, "len" | "length" | "size" | "count") {
+        return d;
+    }
+    let inner: &Ty = match ty {
+        Ty::Ref { inner, .. } => inner,
+        t => t,
+    };
+    match inner {
+        Ty::Seq(_) | Ty::Str | Ty::ByteSlice => d.with_note(
+            "Cave has no properties or methods: the length is the built-in function `len`, \
+             called with the value (`len(xs)`), and it is an `i32`",
+        ),
+        Ty::Array(_, n) => d.with_note(format!(
+            "a fixed array's length is part of its type: `{ty}` has {n} elements"
+        )),
+        _ => d,
+    }
+}
+
+/// The value of an integer literal, or a negated one (`-1`).
+fn literal_int(e: &Expr) -> Option<i128> {
+    match &e.kind {
+        ExprKind::Int(v) => Some(*v),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => match &expr.kind {
+            ExprKind::Int(v) => Some(-*v),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Notes for `E::x(...)` naming no variant of `E`: its variants, and for a
+/// lowercase name (Rust's `E::from(1)`, `E::new()`), that Cave has no
+/// associated functions.
+fn unknown_variant_notes(
+    mut d: Diagnostic,
+    enum_name: &str,
+    variant: &str,
+    names: &[&str],
+    call: bool,
+) -> Diagnostic {
+    let short = enum_name.rsplit("::").next().unwrap_or(enum_name);
+    // Only when every variant is capitalized: with lowercase variants, a
+    // lowercase name is as likely a misspelled variant (review of 314e6c4).
+    if call
+        && variant.starts_with(|c: char| c.is_ascii_lowercase())
+        && names
+            .iter()
+            .all(|n| n.starts_with(|c: char| c.is_ascii_uppercase()))
+    {
+        d = d.with_note(format!(
+            "Cave has no associated functions: `{short}::{variant}` can only name a variant; \
+             to compute one from other values, declare a top-level function that returns \
+             `{short}`"
+        ));
+    }
+    if !names.is_empty() && names.len() <= 12 {
+        let list: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+        d = d.with_note(format!("the variants of `{short}` are {}", list.join(", ")));
+    }
+    d
+}
+
+/// `"x is " + x` or `s += "d"` (most languages join text with `+`).
+const TEXT_CONCAT_NOTE: &str = "Cave has no `+` on text: build it in a `bytes` buffer \
+     (`var b: bytes = seq_new()`, then `std::append_str(&mut b, \"x is \")` and \
+     `std::append_i64_decimal(&mut b, x as i64)`), and convert with `to_str(b)` if a `str` \
+     is needed";
+
+/// `str`, `bytes`, a byte slice, or a reference to one.
+fn is_text(t: &Ty) -> bool {
+    let inner = match t {
+        Ty::Ref { inner, .. } => &**inner,
+        t => t,
+    };
+    matches!(inner, Ty::Str | Ty::ByteSlice) || matches!(inner, Ty::Seq(e) if **e == Ty::U8)
+}
+
+/// A by-value sequence parameter changed in place (ADR 0136: a parameter
+/// cannot be declared `var`); `{head}` is the operation.
+const PARAM_SEQ_MESSAGE: &str = "{head}: a parameter is immutable; to change the caller's \
+     sequence, take `&mut [T]` (and pass `&mut xs`), or copy it into a `var` local";
 
 /// Whether the built-in `std` module declares `pub fn name` (for the E0200
 /// note on an unimported `std` function).
@@ -7131,6 +9725,15 @@ fn through_shared_ref(place: &TPlace) -> Option<(String, String)> {
     }
 }
 
+/// A cast operand's own name for a note (ADR 0236 review), or `fallback`
+/// when it is not a plain name.
+fn operand_text<'a>(e: &'a Expr, fallback: &'a str) -> &'a str {
+    match &e.kind {
+        ExprKind::Name(n) => n,
+        _ => fallback,
+    }
+}
+
 #[cfg(test)]
 mod mono_display_tests {
     use super::*;
@@ -7183,5 +9786,224 @@ mod mono_display_tests {
         ] {
             assert_eq!(display_name(invalid), invalid);
         }
+    }
+}
+
+/// Where a constant's evaluation stands (ADR 0234).
+#[derive(Clone)]
+enum ConstState {
+    Pending,
+    /// Being computed: a use now is a cycle (E0327).
+    Running,
+    Done(TExprKind, Ty),
+    Failed,
+}
+
+/// Compute a checked constant initializer (ADR 0234) with the run-time
+/// semantics of `docs/spec/semantics.md`: integer `+ - *` and unary `-`
+/// wrap, `MIN / -1` is `MIN` and `MIN % -1` is `0`; a division by zero or a
+/// shift count outside the type's width, which stop a program, are errors
+/// here. `f64` allows literals, other constants and unary `-` only.
+fn fold_const(e: &TExpr) -> Result<TExprKind, (Span, &'static str)> {
+    match &e.kind {
+        TExprKind::Int(_) | TExprKind::Bool(_) | TExprKind::Float(_) => Ok(e.kind.clone()),
+        TExprKind::Unary { op, expr } => {
+            let v = fold_const(expr)?;
+            Ok(match (op, v) {
+                (UnaryOp::Neg, TExprKind::Int(x)) => TExprKind::Int(wrap_int(&e.ty, -x)),
+                // An `f64` literal is never negative in the typed tree: a
+                // negative value is `-` applied to one, and `--x` is `x`.
+                (UnaryOp::Neg, TExprKind::Float(bits)) => TExprKind::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(TExpr {
+                        kind: TExprKind::Float(bits),
+                        ty: Ty::F64,
+                        span: e.span,
+                    }),
+                },
+                (
+                    UnaryOp::Neg,
+                    TExprKind::Unary {
+                        op: UnaryOp::Neg,
+                        expr,
+                    },
+                ) => expr.kind,
+                (UnaryOp::BitNot, TExprKind::Int(x)) => TExprKind::Int(wrap_int(&e.ty, !x)),
+                (UnaryOp::Not, TExprKind::Bool(b)) => TExprKind::Bool(!b),
+                _ => return Err((e.span, "is not computable here")),
+            })
+        }
+        TExprKind::Binary { op, lhs, rhs } => {
+            let a = fold_const(lhs)?;
+            // `&&` and `||` short-circuit, as at run time.
+            match (op, &a) {
+                (BinaryOp::And, TExprKind::Bool(false)) => return Ok(TExprKind::Bool(false)),
+                (BinaryOp::Or, TExprKind::Bool(true)) => return Ok(TExprKind::Bool(true)),
+                _ => {}
+            }
+            let b = fold_const(rhs)?;
+            fold_binary(*op, &lhs.ty, a, b).map_err(|why| (e.span, why))
+        }
+        _ => Err((
+            e.span,
+            "uses something other than literals, constants and operators",
+        )),
+    }
+}
+
+/// Wrap an exact result to the integer type `t` (two's complement).
+fn wrap_int(t: &Ty, v: i128) -> i128 {
+    match t {
+        Ty::U8 => i128::from(v as u8),
+        Ty::I32 => i128::from(v as i32),
+        _ => i128::from(v as i64),
+    }
+}
+
+fn fold_binary(
+    op: BinaryOp,
+    t: &Ty,
+    a: TExprKind,
+    b: TExprKind,
+) -> Result<TExprKind, &'static str> {
+    use BinaryOp::*;
+    match (a, b) {
+        (TExprKind::Int(x), TExprKind::Int(y)) => {
+            let bits: i128 = match t {
+                Ty::U8 => 8,
+                Ty::I32 => 32,
+                _ => 64,
+            };
+            let (min, _) = int_range(t);
+            Ok(match op {
+                Add => TExprKind::Int(wrap_int(t, x + y)),
+                Sub => TExprKind::Int(wrap_int(t, x - y)),
+                Mul => TExprKind::Int(wrap_int(t, x.wrapping_mul(y))),
+                Div | Rem if y == 0 => return Err("divides by zero"),
+                Div if x == min && y == -1 => TExprKind::Int(min),
+                Rem if x == min && y == -1 => TExprKind::Int(0),
+                Div => TExprKind::Int(x / y),
+                Rem => TExprKind::Int(x % y),
+                BitAnd => TExprKind::Int(wrap_int(t, x & y)),
+                BitOr => TExprKind::Int(wrap_int(t, x | y)),
+                BitXor => TExprKind::Int(wrap_int(t, x ^ y)),
+                Shl | Shr if y < 0 || y >= bits => {
+                    return Err("shifts by a count outside the type's width")
+                }
+                Shl => TExprKind::Int(wrap_int(t, x << y)),
+                // Arithmetic for signed types, logical for `u8` (which is
+                // never negative here), as at run time.
+                Shr => TExprKind::Int(x >> y),
+                Eq => TExprKind::Bool(x == y),
+                Ne => TExprKind::Bool(x != y),
+                Lt => TExprKind::Bool(x < y),
+                Le => TExprKind::Bool(x <= y),
+                Gt => TExprKind::Bool(x > y),
+                Ge => TExprKind::Bool(x >= y),
+                And | Or => return Err("is not computable here"),
+            })
+        }
+        (TExprKind::Bool(x), TExprKind::Bool(y)) => Ok(match op {
+            Eq => TExprKind::Bool(x == y),
+            Ne => TExprKind::Bool(x != y),
+            And => TExprKind::Bool(x && y),
+            Or => TExprKind::Bool(x || y),
+            _ => return Err("is not computable here"),
+        }),
+        // `f64` comparisons are exact IEEE results (NaN cannot occur: no
+        // arithmetic is folded); arithmetic is not computed.
+        (a, b) => match (const_f64(&a), const_f64(&b)) {
+            (Some(x), Some(y)) => Ok(TExprKind::Bool(match op {
+                Eq => x == y,
+                Ne => x != y,
+                Lt => x < y,
+                Le => x <= y,
+                Gt => x > y,
+                Ge => x >= y,
+                _ => return Err("uses `f64` arithmetic, which is not computed when checking"),
+            })),
+            _ => Err("is not computable here"),
+        },
+    }
+}
+
+/// The name a constant was declared with, without its module (ADR 0234).
+fn source_name(q: &str) -> &str {
+    q.rsplit("::").next().unwrap_or(q)
+}
+
+/// The first part of a constant's value that is not a literal, a name or an
+/// operator (ADR 0234), before any checking.
+fn const_shape(e: &Expr) -> Option<Span> {
+    match &e.kind {
+        ExprKind::Error
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Name(_)
+        | ExprKind::Path { .. }
+        | ExprKind::LongPath { .. }
+        | ExprKind::VariantNew { .. } => None,
+        ExprKind::Unary { expr, .. } => const_shape(expr),
+        ExprKind::Binary { lhs, rhs, .. } => const_shape(lhs).or_else(|| const_shape(rhs)),
+        _ => Some(e.span),
+    }
+}
+
+/// A folded `f64` constant's value: a literal, or `-` applied to one.
+fn const_f64(k: &TExprKind) -> Option<f64> {
+    match k {
+        TExprKind::Float(bits) => Some(f64::from_bits(*bits)),
+        TExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => match expr.kind {
+            TExprKind::Float(bits) => Some(-f64::from_bits(bits)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether an arm of `arms` is a string literal pattern, which the parser
+/// reports (`"HELO" =>`); its recovered pattern's name starts with `"`.
+fn string_pattern_in(arms: &[cave_syntax::ast::MatchArm]) -> bool {
+    arms.iter().any(|a| {
+        a.variant.starts_with('"') || a.alternatives.iter().any(|p| p.variant.starts_with('"'))
+    })
+}
+
+/// A `str`, `bytes` or byte slice, or a reference to one: a subject that is
+/// compared as text rather than matched.
+fn text_ty(t: &Ty) -> bool {
+    let text = |t: &Ty| matches!(t, Ty::Str | Ty::ByteSlice) || *t == Ty::Seq(Box::new(Ty::U8));
+    match t {
+        Ty::Ref { inner, .. } => text(inner),
+        t => text(t),
+    }
+}
+
+/// The E0700 note for a text subject: the comparison to write, with the
+/// subject's own name when it is one (borrowed with `&` unless it already is
+/// a reference; review of 944892e), else in general terms.
+fn text_match_note(t: &Ty, subject: &ExprKind) -> String {
+    let inner: &Ty = match t {
+        Ty::Ref { inner, .. } => inner,
+        t => t,
+    };
+    let func = if *inner == Ty::Str {
+        "str_eq"
+    } else {
+        "bytes_eq_str"
+    };
+    let is_ref = matches!(t, Ty::Ref { .. } | Ty::ByteSlice);
+    match subject {
+        ExprKind::Name(n) => format!(
+            "to choose by text, compare in an `if` chain: `if std::{func}({}{n}, \"HELO\") {{ }} \
+             else if ...`",
+            if is_ref { "" } else { "&" }
+        ),
+        _ => format!("to choose by text, compare in an `if` chain with `std::{func}`"),
     }
 }

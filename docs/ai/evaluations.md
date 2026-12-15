@@ -5,6 +5,136 @@ newcomer (human or agent) gets stuck. Each run records the docs opened, the
 obstacles, and whether the compiler's diagnostics help recovery; the first
 concrete obstacle is fixed before new feature work (per CLAUDE.md §4.4).
 
+## 2026-12-14 — Unfamiliar package with constants, on Haiku and Sonnet (development build)
+
+- **Compiler:** local branch `dev/inspect-named-lengths` at `c28809e`
+  (`--inspect` describes public constants and named array lengths,
+  proposed ADR 0246).
+- **Task:** `wirestat FILE` reads binary records through an installed
+  package `wire` and prints record, data-byte, ping and other counts and
+  a checksum sum; a truncated record is an error with its offset; usage
+  is exit 2, an unreadable file exit 1. The record kinds are public
+  constants (`KIND_DATA: u8 = 1`, ...), and `Record` has a
+  `[u8; MAX_PAYLOAD]` field.
+- **Materials:** the task, the two references, the compiler, the
+  package bound with `--dep`, and a sample file. The agents were told not
+  to open the package's source and to learn its API from the compiler.
+  The grader (9 cases: the sample, no END, two truncations, an empty
+  file, END only, 2,000 records, no argument, a missing file) and its
+  expected outputs were generated separately (Python) and not shown.
+
+**Result (graded by the assessor):** Haiku 9/9, Sonnet 9/9.
+
+**Per the agents' reports:** neither opened the package source. Both
+learned the kinds and the record type from `--inspect wire` and
+`--inspect wire::NAME --json`, the only queries that describe them, and
+`decode`'s return convention from its doc comment there. Sonnet hit one
+error, `E0100` for a bare `use wire`, and fixed it from the note; Haiku
+hit none. Gaps they named:
+- `--export` and `--context` list the constants and `Record` as
+  unsupported or undescribed, which reads as inconsistent with
+  `--inspect` (both).
+- `--export` and `--context` carry no doc comments, so `decode`'s `-1`
+  convention is visible only through `--inspect` (Sonnet).
+- `--inspect` needs an entry file that parses; both wrote a stub.
+- `decode`'s doc does not say what happens at or past the end of the
+  buffer (Haiku).
+
+**Follow-up:** proposals, not implemented: constants and named lengths
+in the manifest (needs an `api-diff` policy and fingerprint semantics),
+then in the context bundle; doc comments in `--context` (ADR 0108 left
+that as a schema decision); `--inspect` without an entry file.
+
+## 2026-12-14 — Held-out byte statistics on Haiku (development build)
+
+- **Compiler:** local integration branch `dev/night-2026-12-14` at
+  `600be00` (beta.1 plus ADRs 0227-0235 and the call-borrow note), with
+  its language and quick references.
+- **Task:** for any file, print the byte count, LF count, longest line,
+  counts of printable, control (below 0x20 except LF), DEL and high
+  bytes, the XOR of all bytes as two hex digits, and the 32-bit FNV-1a
+  hash as eight hex digits. Exit 1 with no argument or an unreadable
+  file.
+- **Materials:** the task, the two references, the compiler and a
+  9,332-byte sample mixing text and random bytes. The expected outputs
+  for the sample, an empty file and a file without a final LF were
+  generated separately (Python) and not shown to the agent.
+
+**Result (checked by the assessor):** all three outputs match exactly;
+no argument and a missing file both exit 1 with a message on standard
+error.
+
+**Per the agent's report:** one `cave check` and eleven `cave run`
+invocations, no compiler errors. Its program (checked) uses none of the
+development-branch features: no `const`, no `0x` literal, no `..=`; the
+FNV constants are written in decimal. Documentation gaps
+it named: the references do not say there is no `u32` (it masked an
+`i64` with `& 4294967295`); there is no hex formatting in `std` and no
+recipe; development-branch features are mixed into the same sections as
+released ones; `push` on a `&mut bytes` parameter is not shown.
+
+**Follow-up:** the quick reference now names the missing integer types
+with the masking idiom, and has a tested `append_hex` helper (branch
+`dev/call-borrow-note`). A `std` hex formatter is a candidate for a
+later ADR.
+
+## 2026-12-13 — Held-out per-domain delivery statistics on Sonnet (development build)
+
+- **Compiler:** development branch `dev/match-alternatives` at `e768571`
+  (beta.1 plus ADRs 0227-0232).
+- **Task:** read a CSV of `<address>,<code>` lines; validate each line
+  (one comma, one `@` with non-empty parts, a three-digit code starting
+  with 2, 4 or 5); per domain, count ok, temporary and permanent results;
+  print the domains sorted by failures descending, then by name, with an
+  integer failure percentage, and the count of invalid lines. Exit 1 with
+  no argument or an unreadable file.
+- **Materials:** the task, `docs/ai/quick-reference.md`,
+  `docs/ai/language-reference.md`, the compiler and a 500-line sample
+  input. The expected output and a tie-ordering input were generated
+  separately and not shown to the agent.
+
+**Result (checked by the assessor):** the output matches the held-out
+expected output exactly; the tie input sorts by domain; no argument and
+a missing file both exit 1 with a message on standard error.
+
+**Per the agent's report:** no compiler errors. Documentation gaps it
+named: the quick reference shows neither `while` nor `else if`, and does
+not say that `args::count()` includes the program's name.
+
+**Follow-up:** the quick reference now has a control-flow line and says
+where the first argument is (branch `dev/call-borrow-note`).
+
+## 2026-12-13 — Held-out mail-queue report on Haiku (development build)
+
+- **Compiler:** development branch `dev/match-alternatives` at `e768571`
+  (beta.1 plus ADRs 0227-0232).
+- **Task:** read a mail-queue log of `<id> <status>` lines; print
+  per-status counts, the number of malformed lines, the queue IDs whose
+  last status is `bounced` or `expired` in order of first appearance,
+  and per-status counts of final states. Exit 1 with no argument or an
+  unreadable file.
+- **Materials:** the task, `docs/ai/quick-reference.md`,
+  `docs/ai/language-reference.md`, the compiler and a 400-line sample
+  input. The expected output was generated separately (Python) and not
+  shown to the agent.
+
+**Result (checked by the assessor):** the output matches the held-out
+expected output exactly; no argument and a missing file both exit 1.
+
+**Per the agent's report:** two `cave check` and fifteen `cave run`
+invocations. One kind of compiler error, on the first check: three
+`E0300` "expected `&str` for this argument, found `str`" from passing a
+`str`-returning call straight to a `&str` parameter. It bound each result
+to a local; `&name(c)` (ADR 0217) was not tried. Documentation gaps it
+named: the quick reference's `E0300` row covers a variable (`&s`) but not
+a call's result, and the documents do not state that `len` returns
+`i32`.
+
+**Follow-up:** branch `dev/call-borrow-note` adds the note to write `&`
+before the call and updates the quick-reference row. The language
+reference already says `len` returns `i32` (sequences section); the
+quick reference's `len` example now says so too.
+
 ## 2026-12-10 — Beta journey 4: a feature in a small CLI tool on Haiku and Sonnet
 
 - **Purpose:** journey 4 of the beta readiness assessment

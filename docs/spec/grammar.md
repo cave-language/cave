@@ -20,10 +20,20 @@ is a deliberate, documented restriction to be lifted later.
   (non-nesting). An unterminated block comment is error `E0002`.
 - **Integer literals**: decimal digits with optional `_` separators
   (`1_000_000`). Literals are written non-negative; negation is the unary `-`
-  operator. A literal that does not fit `i64` is error `E0003`. A number
+  operator. A literal that does not fit `i64` is error `E0003`, with one
+  exception (ADR 0229): `9223372036854775808` directly after a unary `-`
+  is the `i64` minimum (see `docs/spec/semantics.md`). A number
   (integer or float) followed directly by an ASCII letter is error `E0010`
-  (ADR 0198): there are no hex, binary, octal, exponent-only or suffixed
-  literals.
+  (ADR 0198): there are no exponent-only or suffixed literals.
+- **Radix integer literals** (ADR 0235, adopted 2026-12-14): `0x` then
+  hexadecimal digits (`0`-`9`, `a`-`f`, `A`-`F`), `0b` then binary digits,
+  `0o` then octal digits, with `_` allowed after the first digit as in
+  decimal. The
+  prefix is lowercase (`0X1F` is `E0010`). It is the same token as a decimal
+  literal: a value, typed by context and range-checked like any integer
+  literal (`let x: i32 = 0xFFFFFFFF` is `E0302`, not `-1`); over `i64::MAX`
+  is `E0003`, except `-0x8000000000000000`. A digit outside the base, a
+  suffix or a fraction (`0b102`, `0x10u8`, `0x1.5`) is one `E0010`.
 - **Float literals** (ADR 0195): digits, `.`, digits, then an optional
   exponent `e` or `E`, an optional sign and digits (`1.5`, `0.25`,
   `1.0e-3`, `1_000.0_1`). A digit is required on both sides of the `.`, so
@@ -35,6 +45,8 @@ is a deliberate, documented restriction to be lifted later.
   `'`. It is an integer literal whose value is that byte (0–255), typed like
   any integer literal. Anything else between the quotes is error `E0008`.
 - **Keywords**: `fn let var return break continue if else while true false struct mut`.
+  `const` (ADR 0234) is not a keyword: it starts a constant only when it
+  begins a top-level item and a name follows; elsewhere it is an identifier.
 - **Type names** (`i32 i64 bool`) are ordinary identifiers recognized in type
   position, not reserved keywords.
 - **Operators / punctuation**: `( ) { } [ ] , ; . : -> = += -= *= /= %= + - * / %
@@ -62,23 +74,37 @@ expression across a newline outside brackets, end the line with the operator
 (`a +` then `b` on the next line). Two consequences, both conventional (as in
 Go): a multi-line struct literal needs trailing commas on its fields, and
 `} else {` / `} else if` must keep `else` on the same line as the closing brace.
+In a struct *declaration* (ADR 0244, adopted 2026-12-14) a `;` inserted at the
+end of the last field's line, before `}`, ends the field list, so the last
+field's comma is optional whether or not its type ends in `>`; fields are
+still separated by `,`.
+
+Two statements may share a line without `;` throughout 0.1
+(`let x = 3 let y = 4`). ADR 0245, accepted for 0.2 and not yet implemented,
+requires `;` between two statements on one line; a line break stays
+sufficient, and a block's last statement may end at `}`.
 
 ## Grammar (EBNF)
 
 ```ebnf
 program     = { item } ;
-item        = function | struct_decl ;
-struct_decl = "struct" ident "{" [ field { "," field } [ "," ] ] "}" ;
+item        = function | struct_decl | const_decl ;
+const_decl  = [ "pub" ] "const" ident ":" type "=" expr ;   (* ADR 0234; a scalar
+                                                 type; the value is computed when
+                                                 checking, see semantics.md *)
+struct_decl = "struct" ident "{" [ field { "," field } [ "," ] ] "}" ;   (* the last
+                                                 field's `,` is optional, also before
+                                                 a `}` on the next line, ADR 0244 *)
 field       = ident ":" type ;
 function    = "fn" ident "(" [ params ] ")" [ "->" type ] block ;
 params      = param { "," param } [ "," ] ;
 param       = ident ":" type ;
 type        = ident                          (* i32/i64/bool or a struct name *)
-            | "[" type ";" int "]"           (* fixed array *)
+            | "[" type ";" length "]"        (* fixed array *)
             | "&" [ "mut" ] type ;           (* shared / exclusive reference *)
 
 block       = "{" { statement } "}" ;
-statement   = let | assign | return | break | continue | if | while | for | block | expr ;
+statement   = let | assign | return | break | continue | if | while | for | match | block | expr ;
 let         = ( "let" | "var" ) ident [ ":" type ] "=" expr ;
 assign      = place assign_op expr ;                 (* place is any lvalue expression *)
 assign_op   = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
@@ -87,10 +113,20 @@ break       = "break" ;                      (* ADR 0171; ends a line like an id
 continue    = "continue" ;
 if          = "if" cond block [ "else" ( if | block ) ] ;
 while       = "while" cond block ;
-for         = "for" ident "in" cond ".." cond block ;  (* ADR 0178; `for`/`in` are
-                                                 identifiers, read as this rule only
-                                                 at the start of a statement *)
+for         = "for" ident "in" cond ( ".." | "..=" ) cond block ;  (* ADR 0178;
+                                                 `..=`, ADR 0233, with no space
+                                                 inside; `for`/`in` are identifiers,
+                                                 read as this rule only at the
+                                                 start of a statement *)
 cond        = expr ;   (* struct literals disallowed at top level; see below *)
+match       = "match" cond "{" { arm [ "," ] } "}" ;   (* a statement *)
+arm         = pattern { "|" pattern } "=>" block ;   (* alternatives, ADR 0232 *)
+pattern     = ident [ "(" [ ident { "," ident } [ "," ] ] ")" ]  (* enum variant, named
+                                                 alone; `_` covers the rest (ADR 0172);
+                                                 on a literal subject a bare ident
+                                                 names a constant, ADR 0238 *)
+            | [ "-" ] int | "true" | "false" ;  (* literal, ADR 0227; `int` includes a
+                                                 character literal *)
 
 expr        = or ;
 or          = and { "||" and } ;
@@ -109,7 +145,8 @@ primary     = int | float | "true" | "false" | array_lit | ident | call | struct
 call        = ident "(" [ expr { "," expr } [ "," ] ] ")" ;
 struct_lit  = ident "{" [ field_init { "," field_init } [ "," ] ] "}" ;
 field_init  = ident ":" expr ;
-array_lit   = "[" expr ( ( ";" int ) | ( { "," expr } ) ) "]" ;   (* repeat or element list *)
+array_lit   = "[" expr ( ( ";" length ) | ( { "," expr } ) ) "]" ;   (* repeat or element list *)
+length      = int | ident ;                  (* an integer constant's bare name, ADR 0241 *)
 ```
 
 ### Precedence (lowest to highest)
@@ -151,6 +188,21 @@ follows. Any other argument, including an owning `str` or `bytes` variable, is
 - Auto-deref currently applies to `.`/`[]` on a reference; a broader deref-sugar
   policy is unspecified.
 - Literal type suffixes (e.g. `5i64`) to disambiguate without annotations.
-- Unary minus and the most-negative literal: `-2147483648` is currently
-  rejected because the magnitude `2147483648` exceeds `i32::MAX`. Workaround:
-  `-2147483647 - 1`. See `docs/spec/semantics.md`.
+- Unary minus and the most-negative literal: settled by ADR 0229.
+  `-2147483648` and `-9223372036854775808` are the `i32` and `i64`
+  minimums; see `docs/spec/semantics.md`.
+
+## Match patterns (ADR 0227)
+
+A literal pattern matches a subject of type `i32`, `i64`, `u8` or `bool`;
+a variant pattern matches an enum. The `-` belongs to the literal, so
+`-2147483648 =>` names the `i32` minimum. An arm may list alternatives
+(ADR 0232): `1 | 2 =>` on a literal subject, `A | B(_) =>` on an enum,
+where an alternative binds no names and discards a payload with `_`; each
+alternative counts for coverage and reachability, and `_` is not an
+alternative. On a literal subject a bare name in scope that names a
+constant of the subject's type is that constant's value (ADR 0238). There
+are no ranges (`..`) or guards (`if`): each is one `E0100` naming what is
+missing. The subject is evaluated once, and the arms are tried in source order; `i32` and `i64` subjects
+need `_`, and `u8` and `bool` subjects need every value or `_`
+(`E0701`). Full rules: ADR 0227 and `docs/ai/language-reference.md`.

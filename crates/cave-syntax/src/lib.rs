@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ast;
+pub mod fmt;
 pub mod lexer;
 pub mod parser;
 pub mod refine;
@@ -28,9 +29,24 @@ pub fn parse(src: &str, diags: &mut Diagnostics) -> ast::Module {
 pub fn parse_with_base(src: &str, base: usize, diags: &mut Diagnostics) -> ast::Module {
     let mut parsed_diags = Diagnostics::new();
     let module = parse_unvalidated(src, base, &mut parsed_diags);
-    for mut diagnostic in parsed_diags.into_vec() {
+    let items = parsed_diags.into_vec();
+    let errors: Vec<String> = items
+        .iter()
+        .filter(|d| d.severity == cave_diagnostics::Severity::Error)
+        .map(|d| d.message.clone())
+        .collect();
+    // Past the CLI's validation budget (64) none of the comma fixes would
+    // be shown, and validating each re-parses the file: drop them unchecked
+    // (review of 721b8b1: 500 missing commas took 14s).
+    let comma_fixes = items
+        .iter()
+        .filter(|d| d.fix.as_ref().is_some_and(is_comma_fix))
+        .count();
+    for mut diagnostic in items {
         if let Some(fix) = &diagnostic.fix {
-            if !fix_is_valid(src, base, fix) {
+            if (comma_fixes > 64 && is_comma_fix(fix))
+                || !fix_is_valid(src, base, fix, &diagnostic.message, &errors)
+            {
                 diagnostic.fix = None;
             }
         }
@@ -39,10 +55,26 @@ pub fn parse_with_base(src: &str, base: usize, diags: &mut Diagnostics) -> ast::
     module
 }
 
+/// An inserted `,` (a missing comma at a line end).
+fn is_comma_fix(fix: &cave_diagnostics::Fix) -> bool {
+    matches!(fix.edits.as_slice(), [e] if e.replacement == "," && e.span.start == e.span.end)
+}
+
 /// The parser offers two kinds of edit: `let mut` -> `var` (the adjacent
 /// tokens only, never erasing a comment between them) and a missing closing
 /// delimiter, kept only when the edited source parses.
-fn fix_is_valid(src: &str, base: usize, fix: &cave_diagnostics::Fix) -> bool {
+///
+/// A missing `,` at a line end (one inserted `,`) is also kept when the
+/// edited source's only parse errors are others the original had: with
+/// several missing commas no single insertion parses alone, and the CLI's
+/// re-check certifies them together (review of 6aeccc1).
+fn fix_is_valid(
+    src: &str,
+    base: usize,
+    fix: &cave_diagnostics::Fix,
+    message: &str,
+    errors: &[String],
+) -> bool {
     let [edit] = fix.edits.as_slice() else {
         return false;
     };
@@ -64,7 +96,28 @@ fn fix_is_valid(src: &str, base: usize, fix: &cave_diagnostics::Fix) -> bool {
     edited.replace_range(start..end, &edit.replacement);
     let mut validation_diags = Diagnostics::new();
     parse_unvalidated(&edited, base, &mut validation_diags);
-    !validation_diags.has_errors()
+    if !validation_diags.has_errors() {
+        return true;
+    }
+    if edit.replacement != "," || start != end {
+        return false;
+    }
+    let mut allowed: Vec<&str> = errors.iter().map(String::as_str).collect();
+    let Some(i) = allowed.iter().position(|m| *m == message) else {
+        return false;
+    };
+    allowed.remove(i);
+    let ok = validation_diags
+        .iter()
+        .filter(|d| d.severity == cave_diagnostics::Severity::Error)
+        .all(|d| match allowed.iter().position(|m| *m == d.message) {
+            Some(i) => {
+                allowed.remove(i);
+                true
+            }
+            None => false,
+        });
+    ok
 }
 
 fn parse_unvalidated(src: &str, base: usize, diags: &mut Diagnostics) -> ast::Module {

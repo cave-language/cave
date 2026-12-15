@@ -32,10 +32,10 @@
       "exclusive_ref": true
     },
     "pattern_matching": {
-      "match": "statement; exhaustive over an enum's variants (every variant exactly once, no wildcard); positional payload binders scoped to the arm; a match whose arms all return satisfies the function return obligation; consumes a move-only enum subject by value and moves the active payload to the binders (ADR 0022)",
+      "match": "statement; exhaustive over an enum's variants, or literal and named constant patterns on integer and boolean subjects; a final wildcard covers remaining cases; alternatives without named bindings use |; positional payload binders scoped to the arm; a match whose arms all return satisfies the function return obligation; consumes a move-only enum subject by value and moves the active payload to the binders (ADR 0022)",
       "construction": "Enum::Variant or Enum::Variant(args...) (always enum-qualified); an owning payload is moved into the enum",
       "diagnostics": { "non_enum_subject": "E0700", "non_exhaustive": "E0701", "unknown_variant": "E0702", "duplicate_arm": "E0703", "wrong_arity": "E0704" },
-      "not_implemented": ["match expression", "wildcard/nested patterns"]
+      "not_implemented": ["match expression", "nested patterns"]
     },
     "generics": {
       "model": "monomorphization (ADR 0019); no runtime cost, no type erasure",
@@ -47,7 +47,7 @@
       "diagnostics": { "ambiguous_type_arg": "E0705", "conflicting_type_arg": "E0706", "wrong_type_arg_count_or_non_generic": "E0707" },
       "restrictions": "generic enum AND function type arguments may be owning/move-only (so `Option<str>` and `identity<str>` both work, ADR 0022/0023); no trait/where bounds",
       "return_type_inference": "a generic function's type arguments are inferred from value arguments only; the expected/return type never drives them, so a type parameter that appears only in the return type (e.g. `fn none<T>() -> Option<T>`) is ambiguous (E0705) and needs turbofish: `none::<i32>()`",
-      "not_implemented": ["turbofish on construction", "generic structs", "bounds/where-clauses", "automatic prelude import"]
+      "not_implemented": ["turbofish on construction", "bounds/where-clauses", "automatic prelude import"]
     },
     "stdlib": {
       "model": "built-in modules compiled into the driver and injected when referenced; imported explicitly (no automatic prelude yet)",
@@ -56,7 +56,7 @@
       "bytes_eq": "pub fn bytes_eq(a: &bytes, b: &bytes) -> bool in module `std` — compares two borrowed byte buffers by length then content (exact match, not prefix); operates over borrowed data so neither is consumed",
       "identity": "`std::Option`/`std::Result` are ordinary generic enums with module-qualified identity; the same type passes across module boundaries",
       "fs": "built-in `fs` module (ADR 0024/0025/0026/0027/0028): ordinary-Cave over libc via a header-checked C shim (cave_fs_*; links automatically, no --link). Descriptor ops: close_fd, dup_fd, sync_fd, truncate_fd, seek_fd (+ seek_set/seek_cur/seek_end), is_terminal; read(fd, &mut bytes)->i64 / write(fd, &bytes)->i64 over descriptors (partial transfers; EOF=0; error=-1). write_all(fd, &bytes)->bool loops over short writes to emit a whole buffer (false on error/zero-progress) — used for diagnostics to stderr (fd 2). realpath(path: &bytes, out: &mut bytes)->i64 (ADR 0033) resolves path to its canonical symlink-free absolute form into pre-sized out, returning the length (>=0) or -errno; used for package identity. Open by path: open(path: &str)->i32 (read-only; fd>=0, -1 OS error, -2 interior-NUL). Typed (ADR 0027): enum FsError { InteriorNul, Os(i32-errno) }; try_open(path)->Result<i32,FsError> and create_new(path)->Result<i32,FsError> (O_WRONLY|O_CREAT|O_EXCL, mode 0644; Err(Os(EEXIST)) if the file exists, contents intact). errno captured in the shim right after a failed open, sign-encoded in one i32 return (fd>=0, else -errno). Owning handles (ADR 0028): `File` is a built-in move-only, needs-drop type that owns one descriptor and closes it exactly once on scope exit (no retry). open_file(path)/create_file(path)->Result<File,FsError>. Normal I/O borrows the handle: read_file(&f, &mut buf)->i64 / write_file(&f, &buf)->i64 (no raw fd exposed). close(f)->i32 consumes+closes+reports; into_fd(f)->i32 is the explicit consuming ownership transfer (caller then owns the fd). There is no borrowing fd accessor (a copyable descriptor would outlive the borrow; removed in ADR 0029 — use read_file/write_file or into_fd). The primitive intrinsics (file_adopt/file_release) are gated to the fs module (E0200 elsewhere). Moving a File transfers the close; reuse after move/close is E0500; File may be a struct field but not a sequence element (E0506; `owning_fields_can_be_borrowed_read_and_copyable_fields_copied`, `rejects_file_sequence_element`). The raw descriptor APIs stay for callers who manage their own descriptors. The shim functions are weak (overridable for mocking/counting).",
-      "proc": "built-in `proc` module (ADR 0030): synchronous process execution. spawn_wait(path: &str, argv: &bytes) -> ProcResult runs the executable at `path` with a packed argv buffer, inherits stdin/stdout/stderr, and waits (posix_spawn + waitpid via a header-checked shim; execv-style, no PATH search, no shell, args verbatim). argv is a caller-owned NUL-separated packed buffer (each arg, possibly empty, followed by 0; argv[i] points in place), the whole argv INCLUDING argv[0] (so argv[0] and the executed path may differ). arg_append(buf: &mut bytes, arg: &bytes) -> bool builds it (rejects interior NUL, preserves empty args; a helper holding &mut bytes can pass a shorter reborrow &mut *buf per call, ADR 0036). enum ProcResult { Exited(i32), Signaled(i32), SpawnError(i32-errno), WaitError(i32-errno) } keeps a launch failure separate from exit code/terminating signal; the shim encodes outcome as tag*1000+payload decoded with / and %. Native-only (the interpreter traps on the foreign call).",
+      "proc": "built-in `proc` module (ADR 0030): synchronous process execution. spawn_wait(path: &str, argv: &bytes) -> ProcResult runs the executable at `path` with a packed argv buffer, inherits stdin/stdout/stderr, and waits (posix_spawn + waitpid via a header-checked shim; execv-style, no PATH search, no shell, args verbatim). argv is a caller-owned NUL-separated packed buffer (each arg, possibly empty, followed by 0; argv[i] points in place), the whole argv INCLUDING argv[0] (so argv[0] and the executed path may differ). arg_append(buf: &mut bytes, arg: &[u8]) -> bool builds it (rejects interior NUL, preserves empty args; a helper holding &mut bytes can pass a shorter reborrow &mut *buf per call, ADR 0036). enum ProcResult { Exited(i32), Signaled(i32), SpawnError(i32-errno), WaitError(i32-errno) } keeps a launch failure separate from exit code/terminating signal; the shim encodes outcome as tag*1000+payload decoded with / and %. env_get(name: &str, out: &mut bytes) -> bool (ADR 0240, beta.2) appends an environment variable's raw bytes to out, like args::get; false with out unchanged if unset or if name is empty or holds '=' or NUL; an empty value is true; no setter. Native-only (the interpreter traps on the foreign call).",
       "args": "built-in `args` module (ADR 0031): command-line arguments. count() -> i32 is argc (incl. the program name); get(i: i32, out: &mut bytes) -> bool COPIES argument i's raw bytes into a caller-owned buffer (false if out of range). Arguments are raw bytes (argv need not be UTF-8); to use one as a str path, validate with is_utf8 then to_str (report, do not trap, on non-UTF-8). When a program uses args the C backend emits main(int argc, char**argv) and publishes them into globals the shim reads; native-only (the interpreter traps).",
       "not_implemented": ["automatic prelude", "nested module paths (std::fs)", "open creation flags/modes", "foreign buffer ownership (allocator pairing)", "symbolic errno constants", "other std types/functions"]
     },
@@ -90,7 +90,7 @@
       "unary": ["-", "!", "&", "&mut", "*"],
       "postfix": [".field", "[index]"],
       "cast": ["as"],
-      "cast_note": "expr as T converts between integer types u8/i32/i64 (ADR 0029); binds looser than unary, tighter than * / %; value-preserving or traps on out-of-range (incl. negative -> u8); non-integer operand/target is E0714"
+      "cast_note": "expr as T converts between integer types u8/i32/i64 (ADR 0029); binds looser than unary, tighter than * / %; value-preserving or traps on out-of-range (incl. negative -> u8); also integer<->f64 (ADR 0195) and bool -> integer as 1/0 (ADR 0236, beta.2); any other operand/target is E0714"
     },
     "semantics": {
       "integer_overflow": "wrapping_twos_complement",
@@ -122,9 +122,9 @@
     }
   },
   "not_implemented": [
-    "for", "automatic_prelude", "error_conversion",
+    "for_step_or_countdown", "automatic_prelude", "error_conversion",
     "f32", "pow_exp_log_trig", "codepoint_iteration", "unicode_normalization", "closures",
-    "traits", "bool_casts", "stdlib", "attributes",
+    "traits", "casts_to_bool", "stdlib", "attributes",
     "glob_imports", "re_exports", "quarry_package_manager"
   ],
   "examples_dir": "docs/ai/examples",

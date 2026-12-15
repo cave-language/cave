@@ -1208,8 +1208,8 @@ impl Codegen<'_> {
         match kind {
             InstrKind::Const { dst, val } => match val {
                 ConstVal::Int(nn) => match f.value_ty(*dst) {
-                    Ty::I32 => format!("INT32_C({nn})"),
-                    Ty::I64 => format!("INT64_C({nn})"),
+                    Ty::I32 => c_int_const(&Ty::I32, *nn),
+                    Ty::I64 => c_int_const(&Ty::I64, *nn),
                     Ty::U8 => format!("(uint8_t){nn}"),
                     _ => unreachable!("integer const with non-integer type"),
                 },
@@ -1233,6 +1233,26 @@ impl Codegen<'_> {
 
     /// Build the C expression for a place, following projections and tracking
     /// the type so field indices resolve to field names.
+    /// The C member path of a sequence element's field (ADR 0219), such as
+    /// `.f_pos.f_x`; empty for the whole element.
+    fn elem_fields_cexpr(&self, f: &Function, seq: &Place, fields: &[u32]) -> String {
+        let mut ty = self
+            .place_ty(f, seq)
+            .seq_elem()
+            .expect("element access on a sequence");
+        let mut out = String::new();
+        for i in fields {
+            let Ty::Struct(name) = &ty else {
+                unreachable!("field path through a non-struct element")
+            };
+            let def = self.structs.get(name).expect("struct");
+            let fd = &def.fields[*i as usize];
+            out.push_str(&format!(".f_{}", fd.name));
+            ty = fd.ty.clone();
+        }
+        out
+    }
+
     fn place_cexpr(&self, f: &Function, place: &Place) -> String {
         let (mut expr, mut ty) = match &place.root {
             PlaceRoot::Slot(s) => (format!("s{}", s.0), f.slot(*s).ty.clone()),
@@ -1310,8 +1330,8 @@ impl Codegen<'_> {
             InstrKind::Const { dst, val } => {
                 let rhs = match val {
                     ConstVal::Int(n) => match f.value_ty(*dst) {
-                        Ty::I32 => format!("INT32_C({n})"),
-                        Ty::I64 => format!("INT64_C({n})"),
+                        Ty::I32 => c_int_const(&Ty::I32, *n),
+                        Ty::I64 => c_int_const(&Ty::I64, *n),
                         Ty::U8 => format!("(uint8_t){n}"),
                         _ => unreachable!("integer const with non-integer type"),
                     },
@@ -1623,11 +1643,17 @@ impl Codegen<'_> {
                 )
             }
             InstrKind::SeqLen { dst, seq } => checked_len_c(dst.0, &self.place_cexpr(f, seq)),
-            InstrKind::SeqGet { dst, seq, index } => {
+            InstrKind::SeqGet {
+                dst,
+                seq,
+                index,
+                fields,
+            } => {
                 let p = self.place_cexpr(f, seq);
                 let ix = vr(*index);
+                let path = self.elem_fields_cexpr(f, seq, cave_sema::tast::field_slice(fields));
                 format!(
-                    "cave_bounds_check((int64_t){ix}, ({p}).len); v{} = ({p}).data[{ix}];",
+                    "cave_bounds_check((int64_t){ix}, ({p}).len); v{} = ({p}).data[{ix}]{path};",
                     dst.0
                 )
             }
@@ -1652,7 +1678,26 @@ impl Codegen<'_> {
                     some = some_variant,
                 )
             }
-            InstrKind::SeqSet { seq, index, value } => {
+            InstrKind::SeqSet {
+                seq,
+                index,
+                fields,
+                value,
+            } if fields.is_some() => {
+                // One copyable field of the element (ADR 0219): the bounds
+                // check, then a plain store. A copyable field has no
+                // destructor, so nothing is dropped.
+                let p = self.place_cexpr(f, seq);
+                let ix = vr(*index);
+                let path = self.elem_fields_cexpr(f, seq, cave_sema::tast::field_slice(fields));
+                format!(
+                    "cave_bounds_check((int64_t){ix}, ({p}).len); ({p}).data[{ix}]{path} = {};",
+                    vr(*value)
+                )
+            }
+            InstrKind::SeqSet {
+                seq, index, value, ..
+            } => {
                 let p = self.place_cexpr(f, seq);
                 let ix = vr(*index);
                 // Replacing an **owning** element (ADR 0042) drops the old element
@@ -2242,6 +2287,19 @@ fn int_suffix(ty: &Ty) -> &'static str {
         Ty::I64 => "i64",
         Ty::U8 => "u8",
         _ => unreachable!("integer helper requested for non-integer type"),
+    }
+}
+
+/// A C constant for an `i32` or `i64` value. The type's minimum is written
+/// `(MIN + 1) - 1`: in C, `-2147483648` and `-9223372036854775808` negate a
+/// literal that does not fit the signed type (ADR 0229).
+fn c_int_const(ty: &Ty, n: i128) -> String {
+    match ty {
+        Ty::I32 if n == i128::from(i32::MIN) => "(INT32_C(-2147483647) - 1)".to_string(),
+        Ty::I32 => format!("INT32_C({n})"),
+        Ty::I64 if n == i128::from(i64::MIN) => "(INT64_C(-9223372036854775807) - 1)".to_string(),
+        Ty::I64 => format!("INT64_C({n})"),
+        other => unreachable!("c_int_const is for i32 and i64 constants, not `{other:?}`"),
     }
 }
 

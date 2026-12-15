@@ -39,6 +39,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 extern char **environ;
 
@@ -169,4 +170,42 @@ CAVE_PROC_SHIM int32_t cave_proc_wait_any(void) {
         return (int32_t)-errno;
     }
     return (int32_t)w;
+}
+
+/* Environment variables (ADR 0240). `name` is a NUL-terminated copy made by
+ * the Cave wrapper, which has already rejected an empty name, '=' and an
+ * interior NUL. The value is read with getenv; Cave exposes no setenv, so the
+ * environment does not change between the two calls of one `env_get`. */
+
+/* The length in bytes of the variable's value, or -1 if it is not set (or the
+ * name buffer is not NUL-terminated). */
+CAVE_PROC_SHIM int64_t cave_proc_env_len(const uint8_t *name, size_t name_len) {
+    if (name_len == 0 || name[name_len - 1] != 0) {
+        return -1;
+    }
+    const char *v = getenv((const char *)name);
+    if (v == NULL) {
+        return -1;
+    }
+    return (int64_t)strlen(v);
+}
+
+/* Copy the value into `buf`, at most `len` bytes. Returns the value's full
+ * length (not the number copied), or -1 if the variable is not set, so the
+ * wrapper's length check catches a value that changed in either direction. */
+CAVE_PROC_SHIM int64_t cave_proc_env_copy(const uint8_t *name, size_t name_len,
+                                          uint8_t *buf, size_t len) {
+    if (name_len == 0 || name[name_len - 1] != 0) {
+        return -1;
+    }
+    const char *v = getenv((const char *)name);
+    if (v == NULL) {
+        return -1;
+    }
+    size_t full = strlen(v);
+    size_t n = full < len ? full : len;
+    if (n > 0) {
+        memcpy(buf, v, n);
+    }
+    return (int64_t)full;
 }

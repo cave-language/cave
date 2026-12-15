@@ -121,7 +121,8 @@ impl<'a> Lexer<'a> {
             });
         }
 
-        // Integer literals (decimal, with optional `_` separators).
+        // Integer literals: decimal, or `0x`/`0b`/`0o` (ADR 0235), with
+        // optional `_` separators.
         if b.is_ascii_digit() {
             return Some(self.lex_number(start));
         }
@@ -473,12 +474,22 @@ impl<'a> Lexer<'a> {
             _ => false,
         };
         let note = match (int, tail.as_bytes()[0]) {
-            (Some(0), b'x' | b'X') if number == "0" => digits(&tail[1..], 16)
-                .map(|v| format!("Cave has no hexadecimal literals: write `{v}`")),
-            (Some(0), b'b' | b'B') if number == "0" => digits(&tail[1..], 2)
-                .map(|v| format!("Cave has no binary literals: write `{v}`")),
-            (Some(0), b'o' | b'O') if number == "0" => digits(&tail[1..], 8)
-                .map(|v| format!("Cave has no octal literals: write `{v}`")),
+            // ADR 0235: the prefix is lowercase; an uppercase one is reported
+            // with the lowercase spelling when its digits are valid.
+            (Some(0), b'X' | b'B' | b'O') if number == "0" => {
+                let radix = match tail.as_bytes()[0] {
+                    b'X' => 16,
+                    b'B' => 2,
+                    _ => 8,
+                };
+                digits(&tail[1..], radix).map(|_| {
+                    format!(
+                        "a number's base prefix is lowercase: write `0{}{}`",
+                        tail[..1].to_ascii_lowercase(),
+                        &tail[1..]
+                    )
+                })
+            }
             (Some(_), _) if exp_tail.is_some() => Some(format!(
                 "an exponent needs a decimal point: `{number}.0{tail}` is an `f64`"
             )),
@@ -507,7 +518,185 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// `0x1F`, `0b1010`, `0o17` (ADR 0235): an integer in base 16, 2 or 8,
+    /// with optional `_` separators. Taken only when a digit of the base
+    /// follows the lowercase prefix; anything else (`0x`, `0X1`, `0xg`) keeps
+    /// the E0010 path. Out of line: the token loop is hot.
+    #[inline(never)]
+    fn lex_radix_number(&mut self, start: usize) -> Option<Token> {
+        if self.peek() != Some(b'0') {
+            return None;
+        }
+        let (radix, name) = match self.peek2()? {
+            b'x' => (16u32, "a hexadecimal"),
+            b'b' => (2, "a binary"),
+            b'o' => (8, "an octal"),
+            _ => return None,
+        };
+        let first = *self.src.get(self.pos + 2)?;
+        if !(first as char).is_digit(radix) {
+            return None;
+        }
+        self.bump();
+        self.bump();
+        let mut value: i128 = 0;
+        let mut overflow = false;
+        while let Some(b) = self.peek() {
+            if b == b'_' {
+                self.bump();
+                continue;
+            }
+            let Some(d) = (b as char).to_digit(radix) else {
+                break;
+            };
+            self.bump();
+            if !overflow {
+                match value
+                    .checked_mul(i128::from(radix))
+                    .and_then(|v| v.checked_add(i128::from(d)))
+                {
+                    Some(v) if v <= i64::MAX as i128 + 1 => value = v,
+                    _ => overflow = true,
+                }
+            }
+        }
+        // `0x1.5`: no radix fractions. One E0010 over the whole literal.
+        if self.peek() == Some(b'.') && self.peek2().is_some_and(|b| b.is_ascii_digit()) {
+            self.bump();
+            while self
+                .peek()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                self.bump();
+            }
+            let span = self.span(start);
+            let whole = String::from_utf8_lossy(&self.src[start..self.pos]).into_owned();
+            self.diags.push(Diagnostic::error(
+                codes::NUMBER_FOLLOWED_BY_LETTER,
+                span,
+                format!(
+                    "`{whole}` is not a number: {name} literal is an integer, with no fraction"
+                ),
+            ));
+            return Some(Token {
+                kind: TokenKind::Int(0),
+                span,
+            });
+        }
+        // `0b102`, `0xFFg`, `0x10u8`, `0o9`: the whole run is one E0010.
+        if self
+            .peek()
+            .is_some_and(|b| b.is_ascii_alphanumeric() && !(b == b'a' && self.glued_as()))
+        {
+            while self
+                .peek()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                self.bump();
+            }
+            let span = self.span(start);
+            let whole = String::from_utf8_lossy(&self.src[start..self.pos]).into_owned();
+            // `0x10as i64`: hand `as` back, so the cast still parses and this
+            // is the only error; the literal recovers as `0x10`. Only when
+            // the rest is valid digits and a type follows on the line.
+            let ty_word = {
+                let mut i = self.pos;
+                while matches!(self.src.get(i), Some(b' ' | b'\t')) {
+                    i += 1;
+                }
+                let j = (i..self.src.len())
+                    .find(|&k| !(self.src[k].is_ascii_alphanumeric() || self.src[k] == b'_'))
+                    .unwrap_or(self.src.len());
+                let word = String::from_utf8_lossy(&self.src[i..j]).into_owned();
+                let starts_type = self
+                    .src
+                    .get(i)
+                    .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'[' | b'&'));
+                (i > self.pos && starts_type).then_some(word)
+            };
+            let hand_back = whole.len() > 4 && whole.ends_with("as") && ty_word.is_some();
+            // The note only when the digits before `as` are all valid.
+            let cast = hand_back
+                && radix == 16
+                && whole[2..whole.len() - 2]
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b'_');
+            let recovered = if hand_back {
+                self.pos -= 2;
+                let text: String = whole[2..whole.len() - 2]
+                    .chars()
+                    .filter(|&c| c != '_')
+                    .collect();
+                i128::from_str_radix(&text, radix)
+                    .ok()
+                    .filter(|v| *v <= i64::MAX as i128)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let digits = match radix {
+                16 => "`0`-`9` and `a`-`f` (or `A`-`F`)",
+                8 => "`0`-`7`",
+                _ => "`0` and `1`",
+            };
+            // A suffix note only for a type suffix (`0x10u8`, `0xFF_i64`).
+            let tail = &whole[2..];
+            let suffix = [
+                "u8", "i32", "i64", "f64", "u16", "u32", "u64", "i8", "i16", "f32", "usize",
+                "isize",
+            ]
+            .iter()
+            .any(|t| {
+                tail.strip_suffix(t).is_some_and(|head| {
+                    !head.is_empty() && head.chars().all(|c| c.is_digit(radix) || c == '_')
+                })
+            });
+            let mut d = Diagnostic::error(
+                codes::NUMBER_FOLLOWED_BY_LETTER,
+                span,
+                format!("`{whole}` is not a number: {name} literal has only the digits {digits}"),
+            );
+            if cast {
+                // `a` is a hexadecimal digit, so `0x10as` cannot be a cast.
+                d = d.with_note(format!(
+                    "`a` is a hexadecimal digit: put a space before `as`, as in `{} as {}`",
+                    &whole[..whole.len() - 2],
+                    ty_word.unwrap_or_default()
+                ));
+            } else if suffix {
+                d = d.with_note(
+                    "Cave has no literal suffixes: the type comes from context, or from `as`",
+                );
+            }
+            self.diags.push(d);
+            // The token stops before a handed-back `as`.
+            return Some(Token {
+                kind: TokenKind::Int(recovered),
+                span: self.span(start),
+            });
+        }
+        let span = self.span(start);
+        if overflow {
+            self.diags.push(Diagnostic::error(
+                codes::INT_LITERAL_TOO_LARGE,
+                span,
+                "integer literal is too large for the widest integer type `i64`",
+            ));
+            return Some(Token {
+                kind: TokenKind::Int(0),
+                span,
+            });
+        }
+        Some(Token {
+            kind: TokenKind::Int(value),
+            span,
+        })
+    }
+
     fn lex_number(&mut self, start: usize) -> Token {
+        if let Some(tok) = self.lex_radix_number(start) {
+            return tok;
+        }
         let mut value: i128 = 0;
         let mut overflow = false;
         while let Some(b) = self.peek() {
@@ -552,7 +741,9 @@ impl<'a> Lexer<'a> {
         let span = self.span(start);
         // The widest Cave integer is i64; reject literals that cannot fit it
         // even before type-directed narrowing to i32.
-        if overflow || value > i64::MAX as i128 {
+        // `9223372036854775808` is let through for `-9223372036854775808`
+        // (ADR 0229); the parser rejects it anywhere else.
+        if overflow || value > i64::MAX as i128 + 1 {
             self.diags.push(Diagnostic::error(
                 codes::INT_LITERAL_TOO_LARGE,
                 span,

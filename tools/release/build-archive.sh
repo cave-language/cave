@@ -27,7 +27,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 # Paths shipped from the source tree (besides the built binaries).
-shipped=(docs/release/ARCHIVE-README.md 'LICENSE*' docs/ai/language-reference.md docs/ai/INTERFACE.md docs/spec
+shipped=(docs/release/ARCHIVE-README.md LICENSE docs/ai/language-reference.md docs/ai/quick-reference.md docs/ai/INTERFACE.md docs/spec
   docs/quarry-workflow.md docs/adr/0169-beta-0-1-release-contract.md docs/release/INSTALL.md
   docs/release/pinning.md docs/release/known-limitations.md docs/release/getting-started-cli.md
   docs/release/RELEASE-NOTES.md
@@ -75,8 +75,8 @@ chmod 0755 "$stage/bin/cave" "$stage/bin/quarry"
 cp "$src/docs/release/INSTALL.md" "$stage/INSTALL.md"
 cp "$src/docs/release/RELEASE-NOTES.md" "$stage/RELEASE-NOTES.md"
 cp "$src/docs/release/ARCHIVE-README.md" "$stage/README.md"
-for f in "$src"/LICENSE*; do [ -f "$f" ] && cp "$f" "$stage/"; done
-cp "$src/docs/ai/language-reference.md" "$src/docs/ai/INTERFACE.md" "$stage/docs/ai/"
+cp "$src/LICENSE" "$stage/LICENSE"
+cp "$src/docs/ai/language-reference.md" "$src/docs/ai/quick-reference.md" "$src/docs/ai/INTERFACE.md" "$stage/docs/ai/"
 cp "$src"/docs/spec/*.md "$stage/docs/spec/"
 cp "$src/docs/quarry-workflow.md" "$stage/docs/"
 cp "$src/docs/adr/0169-beta-0-1-release-contract.md" "$stage/docs/release/"
@@ -132,11 +132,7 @@ chmod 0755 "$stage/check-install.sh"
   if [ -z "${CAVE:-}" ]; then echo "rustc: $(rustc --version 2>/dev/null || echo unknown)"; fi
   echo "target: $arch-linux"
   if [ -r /etc/os-release ]; then echo "build host: $(. /etc/os-release && echo "${PRETTY_NAME:-unknown}")"; fi
-  if ls "$stage"/LICENSE* >/dev/null 2>&1; then
-    echo "licence files: $(cd "$stage" && ls LICENSE* | tr '\n' ' ')"
-  else
-    echo 'licence files: none (ADR 0169 release gate 5 is not met)'
-  fi
+  echo "licence: Apache-2.0 (LICENSE)"
 } >"$stage/BUILD-INFO"
 (cd "$stage" && find . -type f ! -name MANIFEST.sha256 -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum >MANIFEST.sha256)
 

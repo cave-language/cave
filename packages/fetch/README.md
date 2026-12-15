@@ -3,7 +3,7 @@
 A small **synchronous HTTP/HTTPS client**, and Cave's first standalone Quarry
 package. The whole package is ordinary Cave; the one native dependency — libcurl —
 is bound by the built-in `http` transport in `std`, not by this package (see
-[ADR 0044](../../docs/adr/0044-cave-fetch-http-client.md)).
+ADR 0044 in Cave's source repository).
 
 ## Prerequisite: libcurl
 

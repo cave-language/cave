@@ -1,10 +1,11 @@
 # ADR 0217 — Borrowing a call's result as an argument (`g(&f())`)
 
-**Status:** Proposed (2026-12-11), for owner review. Nothing is implemented.
+**Status:** Option 2 chosen by the owner on 2026-12-12 and implemented on
+the development branch after `v0.1.0-beta.1`.
 
 ## Context
 
-`&` applies only to places (variables, fields, elements, dereferences).
+In beta.1, `&` applies only to places (variables, fields, elements, dereferences).
 `g(&f())` is E0315: "a function call's result is a temporary value, not a
 place … bind it first". The note is accurate, and every model followed
 it, but the error is now the most frequent one in the beta journeys:
@@ -40,13 +41,13 @@ also needs ADR 0191's whole-buffer-to-slice conversion. Each costs a compile rou
    hidden owner is exactly the kind of implicit rule §4.1 asks to avoid,
    and it interacts with ADR 0007's lexical references.
 
-## Recommendation
+## Decision
 
 Option 2, shared (`&`) only. `&mut f()` stays an error: mutating a value
 no one can read afterwards is almost always a mistake, and rejecting it
 keeps the rule small.
 
-## Safety argument (to be checked in review before implementation)
+## Lifetime and cleanup
 
 - References do not escape (ADR 0007): a callee cannot return or store a
   reference it was given, so a temporary that outlives the call covers
@@ -54,41 +55,40 @@ keeps the rule small.
 - The hidden slot is initialized before the call and dead after it; the
   borrow checker sees an ordinary shared loan on it for the call's
   duration, so no new loan rules are needed.
-- Drop: the temporary is dropped after the call returns, on every path,
-  including an early return via `?` inside a later argument. The
-  call-scratch lowering ends scratch slots (`StorageDead`) only on the
-  fall-through path after the call; on an early return it is drop
-  elaboration that drops every still-owned slot before the `Return`
-  (review AV observed `drop` before the early return for ADR 0189's
-  literal temporary with a later `h(x)?` argument). The new slot must be
-  an owning slot visible to drop elaboration in the same way.
+- On a normal return, lowering ends each carrier and its owner with
+  `StorageDead`. Drop elaboration frees owning values there. If a later
+  argument propagates an error or `None`, the enclosing function returns
+  early. Drop elaboration frees the owners initialized on that path
+  before the `Return`.
 - Two temporaries in one call are ended in reverse order of creation,
   as call-scratch slots are today.
-- A call result cannot hold a reference: returning one is E0412, and a
-  reference inside a struct, array, `Option` or generic is E0407. The
-  argument relies on those rules; relaxing either reopens it.
+- The temporary uses the same reference-escape rules as a named local.
+  A reference return type is E0412. A generic identity function cannot
+  infer `T` as the temporary's reference type (E0407). Borrowed slices
+  remain subject to the holder analysis of ADR 0187.
 - Evaluation order is unchanged: arguments still evaluate left to right;
   the temporary is created at its argument's position.
 
 ## Costs and visibility
 
 No hidden copy or allocation: the value already exists (the call made
-it); only its binding is implicit. `cave analyze --memory` should report
+it); only its binding is implicit. `cave analyze --memory` reports
 the hidden slot like any other.
 
 ## Migration
 
-Additive: every program accepted today keeps its meaning. E0315 stays for
-`&mut f()`, for `&f()` outside argument position, and for non-call
-non-places such as literals passed to `to_bytes`.
+A beta.1 program can spell the same operation as `let v = f()` followed
+by `g(&v)`. A local binding is still required to keep the result for
+later use or to mutate it. `let r = &f()` and `g(&mut f())` are E0315.
+A borrow directly in a return operand is E0409.
 
-## Tests required if adopted
+## Verification
 
-Accept and run `g(&f())` with `f` returning `bytes`, a struct with
-owning fields, and an integer; a `bytes` temporary for a `&[u8]`
-parameter (ADR 0191); temporaries in two arguments, with their drop
-order; a temporary with a later `?` argument that returns early (no leak
-under ASan, drop runs once); a later argument containing `&&` or `||`
-(the deferred-carrier path); `g(&f()?)`; nested `g(&h(&f()))`. Reject
-`&mut f()`, `let r = &f()`, `return &f()`, `&(a + b)`. The interpreter
-and native output agree.
+`shared_call_result_arguments` runs the same program in the interpreter
+and native backend. It covers a struct that owns bytes, an integer passed
+to a nested generic call, a byte buffer passed as a slice, and a later
+argument containing `&&`. Both `?` arguments can return early. The test
+checks evaluation order, checks reverse drop order in the IR, and runs
+with sanitizers under heap and data-stack-all placement.
+`call_result_borrows_require_a_shared_whole_argument` checks the rejected
+forms, including a generic attempt to return the temporary's reference.

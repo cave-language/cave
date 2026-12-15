@@ -407,6 +407,45 @@ impl FnVerifier<'_> {
     }
 
     /// Resolve the type at a place, reporting malformed projections.
+    /// The type of a sequence element's field path (ADR 0219): `elem` itself
+    /// for an empty path. Each step must be a field of a struct, and a
+    /// non-empty path must end at a copyable type, since `SeqGet` copies it
+    /// out and `SeqSet` overwrites it without a drop.
+    fn elem_field_type(&mut self, ctx: &str, what: &str, elem: Ty, fields: &[u32]) -> Ty {
+        let mut ty = elem;
+        for i in fields {
+            let next = match &ty {
+                Ty::Struct(name) => match self.structs.get(name) {
+                    Some(def) => match def.fields.get(*i as usize) {
+                        Some(fd) => fd.ty.clone(),
+                        None => {
+                            self.err(
+                                ctx,
+                                format!("{what} field index {i} out of range for `{name}`"),
+                            );
+                            return Ty::Error;
+                        }
+                    },
+                    None => {
+                        self.err(ctx, format!("{what} through unknown struct `{name}`"));
+                        return Ty::Error;
+                    }
+                },
+                Ty::Error => return Ty::Error,
+                other => {
+                    self.err(ctx, format!("{what} field of non-struct `{other}`"));
+                    return Ty::Error;
+                }
+            };
+            ty = next;
+        }
+        if !fields.is_empty() && ty != Ty::Error && self.enums.is_move_only(&ty) {
+            self.err(ctx, format!("{what} field `{ty}` is not copyable"));
+            return Ty::Error;
+        }
+        ty
+    }
+
     fn place_type(&mut self, ctx: &str, place: &Place) -> Ty {
         let mut ty = match &place.root {
             PlaceRoot::Slot(s) => {
@@ -452,7 +491,10 @@ impl FnVerifier<'_> {
                     }
                 },
                 Proj::Index { index, len } => {
-                    if self.vty(*index) != Ty::I32 && self.vty(*index) != Ty::I64 {
+                    // Any integer type, as for `BoundsCheck`: the checker
+                    // accepts a `u8` index (always non-negative), and C
+                    // subscripts take it as it is.
+                    if !self.vty(*index).is_int() {
                         self.err(ctx, "array index projection value is not an integer");
                     }
                     match &ty {
@@ -727,14 +769,25 @@ impl FnVerifier<'_> {
                     self.err(ctx, "SeqLen result must be i32");
                 }
             }
-            InstrKind::SeqGet { dst, seq, index } => {
+            InstrKind::SeqGet {
+                dst,
+                seq,
+                index,
+                fields,
+            } => {
                 if !self.vty(*index).is_int() {
                     self.err(ctx, "SeqGet index is not an integer");
                 }
                 let t = self.place_type(ctx, seq);
                 match t.seq_elem() {
                     Some(elem) => {
-                        if self.vty(*dst) != elem {
+                        let elem = self.elem_field_type(
+                            ctx,
+                            "SeqGet",
+                            elem,
+                            cave_sema::tast::field_slice(fields),
+                        );
+                        if elem != Ty::Error && self.vty(*dst) != elem {
                             self.err(
                                 ctx,
                                 format!("SeqGet result `{}` != element `{elem}`", self.vty(*dst)),
@@ -784,13 +837,24 @@ impl FnVerifier<'_> {
                     None => self.err(ctx, format!("SeqPop on non-sequence `{t}`")),
                 }
             }
-            InstrKind::SeqSet { seq, index, value } => {
+            InstrKind::SeqSet {
+                seq,
+                index,
+                fields,
+                value,
+            } => {
                 if !self.vty(*index).is_int() {
                     self.err(ctx, "SeqSet index is not an integer");
                 }
                 match self.place_type(ctx, seq) {
                     Ty::Seq(elem) => {
-                        if self.vty(*value) != *elem {
+                        let elem = self.elem_field_type(
+                            ctx,
+                            "SeqSet",
+                            (*elem).clone(),
+                            cave_sema::tast::field_slice(fields),
+                        );
+                        if elem != Ty::Error && self.vty(*value) != elem {
                             self.err(
                                 ctx,
                                 format!("SeqSet of `{}` into `[{elem}]`", self.vty(*value)),
@@ -1358,7 +1422,9 @@ pub(crate) fn instr_uses(kind: &InstrKind) -> Vec<ValueId> {
             v.push(*index);
         }
         InstrKind::SeqPop { seq, .. } => place_uses(seq, &mut v),
-        InstrKind::SeqSet { seq, index, value } => {
+        InstrKind::SeqSet {
+            seq, index, value, ..
+        } => {
             place_uses(seq, &mut v);
             v.push(*index);
             v.push(*value);

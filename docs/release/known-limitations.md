@@ -23,12 +23,13 @@ ships only ADR 0169.
 
 Not in 0.1 (each is a compile error, not a silent difference):
 
-- `for` counts over an integer range (`for i in 0..n`, ADR 0178) or visits
-  a sequence's elements (`for x in xs`, `&xs`, `&mut xs`, ADR 0186): no
-  `..=`, no step, no other iterables, no loop labels. A file that uses `in`
+- Integer ranges count up by one, with an exclusive (`..`) or inclusive
+  (`..=`) endpoint. Sequence iteration also supports shared and exclusive
+  borrows. Steps, other iterables and loop labels are unsupported. A file that uses `in`
   as a name has only range loops.
-- Rotate operators and bit-count functions. (Bitwise and shift operators
-  exist; a shift count outside the type's width stops the program.)
+- Rotate operators. (Bitwise and shift operators exist; a shift count
+  outside the type's width stops the program. Rotation and bit counts
+  have been available as `std` functions since beta.2 (ADR 0228).)
 - Floats other than `f64` (ADR 0195, for owner review): no `f32`, no
   `pow`, `exp`, `log` or trigonometry in `std` (it has `sqrt`, `fabs`,
   `trunc`, `floor`, `ceil`, `round`, `fmin`, `fmax`, `sort_f64`; libm's
@@ -40,13 +41,20 @@ Not in 0.1 (each is a compile error, not a silent difference):
 - Closures, function values, traits or interfaces, trait bounds on type
   parameters (generic structs exist, ADR 0182, but a generic body can only
   move, copy and store its `T`).
+- **A generic function, struct or enum that nothing instantiates is not
+  checked at all** (ADRs 0019 and 0182). A misspelled type or an
+  undefined call inside one is reported only once checked code uses it;
+  until then `cave check` passes. Use it from `main` or a test to have it
+  checked.
 - A set, or a map with keys other than byte strings. `std::Map<V>` maps
   `bytes` keys to any value type (ADR 0184), and `std::ByteMap` to `i64`
   (ADR 0175). Their hash is not seeded, so they are not safe against keys
   chosen by an attacker. `std::map_remove` removes from a `Map`; `ByteMap`
   has no removal.
-- `match` as an expression; nested patterns, literal patterns and guards.
-  A final `_ =>` arm covers the remaining variants.
+- `match` as an expression; nested patterns, range and string patterns,
+  and guards. A final `_ =>` arm covers the remaining
+  variants. Integers, `u8` and `bool` support literal patterns. Alternatives
+  without bindings (`1 | 2 =>`, `A | B(_) =>`) are supported.
 - Owning enums inside structs.
 - **Struct fields are not private.** Any module that can name a public
   struct can read and assign its fields and build one with a literal
@@ -57,7 +65,7 @@ Not in 0.1 (each is a compile error, not a silent difference):
   default on Linux), the program is killed by `SIGSEGV` with no message:
   exit status 139 when the built program is run from a shell. `cave run`
   reports any death by a signal as 134, the same status as a runtime
-  trap, and `cave test` as "killed by a signal". The stack's guard page stops it before
+  trap. Both commands name SIGSEGV (ADR 0231). The stack's guard page stops it before
   it can write elsewhere (ADR 0224). A large fixed array is a local
   value and lives on the stack. Without `--release`, the generated code
   needs about twice its size there, because it keeps a temporary copy of
@@ -75,9 +83,8 @@ Not in 0.1 (each is a compile error, not a silent difference):
 - Type arguments on an enum variant (`Option::Some::<i64>(1)` or
   `Option::<i64>::Some(1)`): annotate the binding instead,
   `let o: Option<i64> = Option::Some(1)`.
-- Casts other than between numeric types (integers and `f64` convert
-  with `as`; `bool` to integer does not), and `From`/`Into` conversions.
-- Integer `MIN` literals: write `-2147483647 - 1`.
+- Conversions to `bool` and implicit numeric conversions. Use an explicit
+  numeric cast, `b as i32` for a boolean, or `n != 0` for a truth test.
 - A unit type `()`; an automatic prelude (`use std::Option` explicitly).
 - Glob imports (`use m::*`) and re-exports (`pub use`).
 - Attributes or annotations of any kind.
@@ -89,8 +96,9 @@ features (see the language reference for each):
 
 - References cannot escape a function, be stored in structs, or refer to
   other references.
-- A sequence element cannot be projected in place: write `let r = &s[i]`
-  and use `r.f`, or replace the whole element with `s[i] = v`.
+- A copyable field of a sequence element can be read and assigned in place.
+  To access an owning field or borrow a field, borrow the element first
+  (`let r = &s[i]` or `let r = &mut s[i]`) and then use `r.f`.
 - Integer overflow of `+`, `-`, `*` and unary `-` wraps (two's
   complement), and `MIN / -1` wraps to `MIN`, as `docs/spec/semantics.md`
   defines; none of them traps. There is no checked
@@ -106,10 +114,11 @@ features (see the language reference for each):
   no API promise: Granite, Magma, TUI, Records, Dashboard, SMTP and IMAP.
 - **Quarry** builds local projects from a `quarry.manifest`. It has no
   versions, lockfile, registry or download; see `pinning.md`.
-- **No formatter or language server** ships in 0.1. `cave test` runs a
+- **No language server.** `cave fmt` formats whitespace and `cave fmt --check`
+  checks formatting. `cave test` runs a
   file's `test_` functions (ADR 0179); it has no fixtures, no parallelism
   and no test discovery across files. `cave --help` lists the commands
-  that exist (`check`, `build`, `run`, `test`, `ir`, `analyze`, `explain`,
+  that exist (`check`, `build`, `run`, `test`, `fmt`, `ir`, `analyze`, `explain`,
   `capabilities`, `search`, `repair-preview`, `api-diff` and `verify`).
   `cave check --json`, `cave analyze` and `quarry analyze` are the
   machine interfaces (`docs/ai/INTERFACE.md`).

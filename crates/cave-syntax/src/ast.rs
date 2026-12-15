@@ -34,6 +34,9 @@ pub enum TypeExprKind {
     },
     /// A fixed-size array `[elem; len]`.
     Array(Box<TypeExpr>, u64),
+    /// A fixed-size array whose length names a constant, `[elem; N]`
+    /// (ADR 0241): the name and its span, resolved by the linker.
+    ArrayNamed(Box<TypeExpr>, String, Span),
     /// An owning dynamic sequence `[elem]`.
     Seq(Box<TypeExpr>),
     /// A reference type `&T` (shared) or `&mut T` (exclusive).
@@ -207,6 +210,8 @@ pub enum ExprKind {
         value: Box<Expr>,
         len: u64,
         len_span: Span,
+        /// `[v; N]` with a constant `N` (ADR 0241); `len` is then 0.
+        len_name: Option<String>,
     },
     /// `&place` or `&mut place`
     Ref {
@@ -331,6 +336,8 @@ pub enum StmtKind {
         end: Option<Box<Expr>>,
         body: Block,
         each: bool,
+        /// `start..=end` (ADR 0233): `end` is the last value, not one past it.
+        inclusive: bool,
     },
     /// `match subject { Variant(binders) => <block> ... }` (ADR 0018).
     Match {
@@ -353,6 +360,43 @@ pub struct MatchArm {
     /// body, so the checker must not report what the empty body implies,
     /// such as a missing return (E0306).
     pub recovered: bool,
+    /// A literal pattern (ADR 0227): `0`, `-1`, `'a'`, `true`. `variant`
+    /// then holds the literal as written, for diagnostics.
+    pub literal: Option<PatLiteral>,
+    /// The pattern went on with `..`, a guard or a `|` with no pattern
+    /// after it (reported by the parser): coverage is not reported for
+    /// this `match`, since the arm was meant to cover more than it names.
+    pub unsupported_tail: bool,
+    /// The patterns after the first in `p | q | ... =>` (ADR 0232); empty
+    /// for an arm with one pattern. The first is in `variant`, `binders`
+    /// and `literal`. An arm with alternatives binds no names (the parser
+    /// reports one), so every binder here is `_`.
+    pub alternatives: Vec<PatAlt>,
+    /// The first pattern itself was already reported (a literal too large
+    /// for `i64`, a nested pattern); `recovered` covers the whole arm.
+    pub first_recovered: bool,
+}
+
+/// One pattern of an arm with alternatives (ADR 0232), shaped like the
+/// first pattern's fields of [`MatchArm`].
+#[derive(Clone, Debug)]
+pub struct PatAlt {
+    pub variant: String,
+    pub variant_span: Span,
+    pub binders: Vec<(String, Span)>,
+    pub literal: Option<PatLiteral>,
+    /// Already reported by the lexer or parser (a literal too large for
+    /// `i64`, a nested pattern).
+    pub recovered: bool,
+    /// A nested pattern was skipped: the arm's body is emptied.
+    pub nested: bool,
+}
+
+/// The value of a literal `match` pattern (ADR 0227).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatLiteral {
+    Int(i128),
+    Bool(bool),
 }
 
 #[derive(Clone, Debug)]
@@ -428,6 +472,8 @@ pub struct Module {
     pub enums: Vec<EnumDecl>,
     pub functions: Vec<Function>,
     pub externs: Vec<ExternFn>,
+    /// `const NAME: T = value` items (ADR 0234).
+    pub consts: Vec<ConstDecl>,
     /// `fn`/`struct`/`enum`/`extern` items whose declaration failed to parse
     /// after the name. The parse error is already reported, so their uses are
     /// not reported again as undefined (a cascade); visibility and import
@@ -437,6 +483,10 @@ pub struct Module {
     /// scope there: the name's span and the function's linked name. Set by
     /// the linker, which knows the scope; a local of that name still wins.
     pub bare_fn_values: Vec<(Span, String)>,
+    /// Names in value position that name a constant in scope there (ADR
+    /// 0234): the name's span and the constant's linked name. Set by the
+    /// linker; a local of that name still wins.
+    pub const_refs: Vec<(Span, String)>,
 }
 
 /// An item whose declaration failed to parse (see `Module::failed_items`).
@@ -459,6 +509,21 @@ pub enum FailedKind {
     Func,
     Struct,
     Enum,
+    /// A `const` (ADR 0234).
+    Const,
+}
+
+/// `[pub] const NAME: T = value` at the top level (ADR 0234). `T` is an
+/// integer type, `bool` or `f64`; `value` is computed when the program is
+/// checked, and each use of `NAME` is that value.
+#[derive(Clone, Debug)]
+pub struct ConstDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub is_pub: bool,
+    pub ty: TypeExpr,
+    pub value: Expr,
+    pub span: Span,
 }
 
 /// A generic type parameter declaration (`T` in `enum Option<T>`), ADR 0019.

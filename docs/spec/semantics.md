@@ -37,8 +37,19 @@ An integer literal has no intrinsic width. It acquires its type from context:
 
 A literal that exceeds the range of its inferred type is `E0302`. Because
 literals are non-negative, the valid literal range is `0 ..= TYPE::MAX`.
-Consequently the most-negative value is not writable as a single negated
-literal; use `-2147483647 - 1` (or the `i64` equivalent).
+
+**Integer minimums (ADR 0229).** Unary `-` applied directly to an integer
+literal whose value is exactly one past the maximum of the expected type
+(`i32` when nothing else decides, or `i64`) is one literal with the
+negative value: `-2147483648` is the `i32` minimum and
+`-9223372036854775808` the `i64` minimum. Parentheses, spaces and line
+breaks after the `-` do not matter (`-(2147483648)`). No other negated
+literal is folded, so `-5` is still `-` applied to `5`.
+`9223372036854775808` anywhere else (`x - 9223372036854775808`) is
+`E0003`, as it does not fit `i64` (as an array length, checked code also
+gets `E0312`); the `i64` minimum where an `i32` is
+inferred (`let b = -9223372036854775808`) is `E0302` for `i32`. A match
+pattern may name either minimum (ADR 0227).
 
 **No implicit numeric conversion.** `i32`, `i64`, and `u8` never convert
 implicitly. Two differently typed non-literal operands (`a: i32` + `b: i64`) are
@@ -68,7 +79,11 @@ time with `E0302`: the operand defaults to `i32` and is out of range.
 
 The reference interpreter and the C backend perform the identical range checks,
 so a cast behaves the same under both. Precedence and associativity are in
-`grammar.md`. `bool`↔integer casts and `From`/`Into` conversions are future work.
+`grammar.md`.
+
+A `bool` converts to `u8`, `i32` or `i64` (ADR 0236, adopted 2026-12-14):
+`false` is `0` and `true` is `1`; it never traps. There is no conversion to
+`bool` (write `n != 0`). `From`/`Into` conversions are future work.
 
 ## Operators
 
@@ -126,6 +141,11 @@ implicitly; `as` converts:
   `{ var c = a; let e = b; while c < e { let i = c; c = c + 1; block } }`
   with `c` and `e` inaccessible, so `continue` proceeds to the next value
   and the increment cannot overflow.
+- `for i in a..=b block` (ADR 0233, adopted 2026-12-14): as `..`, but `i`
+  takes `a`, `a + 1`, …, `b`, and none if `a > b`. Whether another
+  iteration follows is decided before the counter steps, so a loop ending
+  at the type's maximum runs that value once and stops; the counter's
+  wrap on the last pass is never observed.
 - `return [expr]`: the value's type must match the function's return type
   (`E0305`). A value-returning function must return on every path, checked by a
   conservative definite-return analysis (`E0306`); `while` is assumed possibly
@@ -188,6 +208,16 @@ references arrive in M2.3.)
 - **Array indexing is bounds-checked at runtime.** An out-of-range index traps:
   `cave: runtime error: array index out of bounds`, exit status `134`. (Indices
   are checked as signed, so negative indices also trap.)
+- **A sequence element is not a place**, but a copyable field of a struct
+  element is read and assigned through it (ADR 0219): `s[i].f`, `s[i].a.b`
+  and `s[i].f = e`, where the projected type is copyable. A read evaluates
+  `i`, checks `0 <= i < len(s)` (trap 134 otherwise) and copies the field;
+  it is a shared use of `s`. `s[i].f = e` evaluates `i`, then `e`, then
+  checks the bounds against the length at that point, then stores; it is
+  a write to `s`. Neither runs a destructor. Owning fields, borrows of a
+  field (`&s[i].f`), indexing inside an element (`s[i][j]`, `s[i].a[j]`)
+  and `len` of an owning element remain `E0315`; `s[i].f op= e` is
+  `E0303`.
 
 ### Evaluation order and layout
 
@@ -208,7 +238,15 @@ non-escaping**; it rejects unsafe programs rather than ever accepting one. See
 ### Creating, dereferencing, using
 
 - `&p` / `&mut p` borrow a **place** `p` (`&mut v`, `&a[i]`, `&mut p.x`).
-  Borrowing a non-place (`&(a + b)`, `&f()`, a literal) is rejected (`E0315`).
+  As a whole argument to a function accepting a shared borrow, `&f()`
+  borrows the result of the call (ADR 0217, after beta.1). `&f()?`
+  borrows its success value after error propagation. The caller evaluates
+  arguments left to right, materializes each result once and ends the
+  borrows when the call returns. Owning temporaries are dropped in reverse
+  order. A `?` that returns early drops every temporary initialized so far.
+  A temporary `bytes` also supports the whole-buffer conversion to `&[u8]`
+  (ADR 0191). `let r = &f()`, `&mut f()`, `&(a + b)` and explicit borrows
+  of literals remain E0315.
 - `*r` dereferences: as an rvalue (`*r`), and for `&mut`, as an assignable place
   (`*r = v`). Writing through a shared `&T` is rejected (`E0404`).
 - `.` and `[]` **auto-dereference** a reference once: `r.x` means `(*r).x`.
@@ -220,7 +258,9 @@ non-escaping**; it rejects unsafe programs rather than ever accepting one. See
 - Shared references are copyable (`let s = r`, `f(r)` with `r: &T`).
 - Exclusive references are **not** copyable or movable as values (`E0405`): an
   `&mut` may only be created and dereferenced. To pass one to a function, borrow
-  freshly at the call site (`f(&mut p)`).
+  freshly at the call site (`f(&mut p)`), or pass a `&mut` binding `r` where
+  the parameter is written `&mut T` or `&T`, generic or not. That is an
+  implicit reborrow, checked as `&mut *r` or `&*r` (ADRs 0180 and 0182).
 
 ### What the borrow checker rejects
 
@@ -286,6 +326,29 @@ See `docs/adr/0011`.
   a move) destroys nothing. So an owning value is neither leaked nor
   double-freed across reassignment.
 
+## Constants (ADR 0234, adopted 2026-12-14)
+
+A top-level `[pub] const NAME: T = value` has a type `T` of `i32`, `i64`,
+`u8`, `bool` or `f64` (otherwise `E0328`). The value is computed once when the
+program is checked, with the run-time rules of this document (`+ - *` wrap,
+`MIN / -1` is `MIN`, shifts and short-circuit as at run time); a division by
+zero, an out-of-range shift count, or a call, cast, index, field or `f64`
+arithmetic is `E0326`, and a cycle is `E0327`. In an expression the name is
+that value, of type `T`, with no implicit conversion; it is not a place. A
+local binding of the same name hides it. `pub` constants are visible to other
+modules as `m::NAME` or through `use`.
+
+A constant may also be used where a literal is fixed at compile time:
+
+- as a pattern on a literal `match` (ADR 0238): the constant's type must
+  equal the subject's (`E0300` otherwise), and coverage, reachability and
+  duplicates use its value;
+- as a fixed-array length, `[T; N]` and `[v; N]` (ADR 0241): `N` is an
+  integer constant (another type is `E0300`) with a value from 1 to
+  4294967295 (`E0312` otherwise), and the type is exactly `[T; value]`.
+
+Uses become literals before IR, so IR and backends are unchanged.
+
 ## Programs and `main`
 
 A runnable program must define `fn main() -> i32` (`E0310` if absent for
@@ -297,10 +360,16 @@ status is `main`'s return value (`cave run` forwards it).
 Every rejection carries a stable code (`E0001`..). Run `cave explain E0302` for
 a one-line description. Codes are append-only and never renumbered.
 
+Warnings never fail a check. E0208 (ADR 0243, adopted 2026-12-14) warns
+about an operation that traps if execution reaches it: an integer-literal
+index outside a fixed array's bounds, or an integer `/` or `%` by a literal
+`0`. The program is valid (the code may never run, and the trap is
+defined), so the warning alone leaves `cave check` successful.
+
 ## Open semantic questions
 
-- Wider conversions (`bool`↔integer, `From`/`Into`); integer `as` is done
-  (ADR 0029).
+- Wider conversions (integer→`bool`, `From`/`Into`); integer `as` is done
+  (ADR 0029), and `bool`→integer (ADR 0236).
 - Checked vs. wrapping arithmetic modes and how they interact with cost
   contracts (`@no_panic`).
 - Boolean short-circuit interaction with future side-effecting expressions.

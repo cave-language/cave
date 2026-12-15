@@ -97,7 +97,7 @@ quarry analyze --compiler <cave> --manifest <manifest> --context <alias> [--budg
   "page": {"offset": 0, "returned": 23, "total": 27, "next_offset": 23},
   "complete": false, "omitted_count": 4,
   "declarations": [ {"name":"body_byte", …}, … ],
-  "external_types": [], "external_how_to": null,
+  "external_types": [], "external_how_to": null, "undescribed": [],
   "how_to_request": "incomplete: showing 23 of 27 (4 more). Next page: re-run with `--skip 23`; or one declaration: `--inspect fetch::<name>`"
 }
 ```
@@ -134,6 +134,13 @@ quarry analyze --compiler <cave> --manifest <manifest> --context <alias> [--budg
   - **Text-based.** The paths are read from the types as written. They are
     not resolved, so a path names a type only as this module's scope would
     resolve it.
+- **`undescribed`** lists, as `{name, reason}`, public items the bundle
+  does not describe faithfully: first, in the manifest's order, items it
+  leaves out (a public constant, ADR 0234, or a function whose signature
+  cannot be rendered); then, sorted by name, public items it shows as
+  written although a type uses a constant as an array length (ADR 0241),
+  whose value it does not give. It is the same on every page and not
+  paged; `complete` does not cover it. `[]` when there are none.
 - A `--budget` too small for even the minimum response is a **usage error** (non-zero
   exit) stating the minimum bytes — paging never stalls at a zero-result page. With
   no `--budget`, the bundle is unbounded and `complete`. Read-only.
@@ -440,7 +447,7 @@ quarry capabilities --compiler <cave> [--json]
 
 ```json
 {
-  "schema_version": 1, "tool": "cave", "version": "0.1.0-beta.1", "read_only": true,
+  "schema_version": 1, "tool": "cave", "version": "0.1.0-beta.3", "read_only": true,
   "queries": [
     {"name": "inspect", "schema_version": 2, "read_only": true,
      "summary": "Discover a declared package's public API.",
@@ -459,7 +466,7 @@ quarry capabilities --compiler <cave> [--json]
   "repair_candidates": {
     "in": "check --json: each diagnostic's `fix` is null or {rationale, file, fingerprint, edits}",
     "condition": "a fix is kept only when the edited program has no errors, with that edit alone or with all offered edits together; so a program with an error that has no certified edit gets no edits at all; and no edit is offered inside a generic function or enum",
-    "supported": "an unambiguous missing closing delimiter the parser expected, an E0202 local let-to-var replacement, a missing use std::Option or use std::Result import, a let mut-to-var replacement, binding a string literal passed where &str is expected (E0300/E0315) to a new name on the line before, joining an else on the line after the } closing its if block to that } (E0100) when only whitespace separates them, or an E0405 reborrow (&mut *r or &*r) of a reference name passed on",
+    "supported": "an unambiguous missing closing delimiter the parser expected, an E0202 local let-to-var replacement, a missing use std::Option or use std::Result import, a let mut-to-var replacement, binding a string literal passed where &str is expected (E0300/E0315) to a new name on the line before, joining an else on the line after the } closing its if block to that } (E0100) when only whitespace separates them, replacing the `=` after an if or while condition with `==` (E0100), or an E0405 reborrow (&mut *r or &*r) of a reference name passed on",
     "delimiters": [")", "]", "}"],
     "fingerprint": "fnv1a64:<hex> of the target file; apply only if it still hashes the same",
     "ambiguous": "diagnostics without a certain fix (e.g. E0500) carry fix:null — fix by hand",
@@ -622,7 +629,8 @@ quarry check --compiler <cave> --manifest <path/to/quarry.manifest> --json
   describes the checked source snapshot, which may differ from a later file;
   compare against the fix fingerprint where one is available before applying edits.
 - `severity` is `"error"` or `"warning"`. A warning (E0205, ADR 0170; E0206,
-  ADR 0190) does not count in `ok` or `errors`, and does not fail the check.
+  ADR 0190; E0207, ADR 0225) does not count in `ok` or `errors`, and does not
+  fail the check. E0207 appears only in a report with no errors.
 - **Exit status is script-useful:** `0` when there are no errors, non-zero when
   there are. The JSON is on stdout; a non-zero exit also prints a short note to
   stderr, so stdout stays pure JSON.
@@ -756,8 +764,10 @@ The response is one JSON object (`schema_version` 1, `kind` `workspace-graph`).
   - `file`;
   - `source_fingerprint` (`fnv1a64:` of exactly what was read);
   - `parsed`;
-  - `public`: `{functions, structs, enums}` as names, or `null` if the module did
-    not parse.
+  - `public`: `{functions, structs, enums, constants}` as names, or `null` if
+    the module did not parse. `constants` (additive, ADR 0234) lists the
+    module's `pub const` names sorted by name; private constants are not
+    listed, and a module without public constants has `[]`.
 - `imports` lists every binding `{from, alias, to}`, by module `id`, sorted.
 - A source file that is not UTF-8 (`E0007`, ADR 0159) stops the load there. That
   file and any module after it are not listed, and `errors` counts the `E0007`.
@@ -813,12 +823,13 @@ Answer *"what am I allowed to call, and what is its exact signature?"* before
 writing code, resolved in the caller's declared scope. Two forms:
 
 - `--inspect alias::name` — one public symbol + defining span: a function's
-  signature, or a struct's fields / an enum's variants (so an omitted type from a
-  `context` bundle resolves here too).
+  signature, a struct's fields / an enum's variants (so an omitted type from a
+  `context` bundle resolves here too), or a constant's checked type and value.
 - `--inspect alias` (no `::`) — list the whole module's public API (functions,
-  structs, enums), so an agent can start from just the dependency name.
+  structs, enums, constants), so an agent can start from just the dependency name.
 
-Current `schema_version` is `2` (v2 added the module listing).
+Current `schema_version` is `2` (v2 added the module listing; the `const` kind and
+the module `constants` array are additive and did not change it).
 
 ### Through Quarry (from a manifest)
 
@@ -874,7 +885,7 @@ fetch::get  (public fn)
 | `schema_version` | interface version (currently `2`) |
 | `query` | the symbol you asked about |
 | `resolved` | `true` if the symbol was found as a public item |
-| `kind` | `fn`, `extern-fn`, `struct`, `enum`, or `module` |
+| `kind` | `fn`, `extern-fn`, `struct`, `enum`, `const`, or `module` |
 | `module` | the alias the symbol resolved through |
 | `source_fingerprint` | `fnv1a64:` and 16 lowercase hex digits over the parsed module source bytes; present only on resolved responses |
 | `signature` | the reconstructed one-line public signature |
@@ -883,6 +894,34 @@ fetch::get  (public fn)
 | `ret` | return type as written, or `null` |
 | `doc` | the declaration's doc comment, or `null` (ADR 0108). It is the contiguous `///` lines directly above the line of the declaration's name, when that line starts the declaration (`pub …`), each without `///` and one following space, joined with `\n`. It is author-written text, not compiler-verified: treat it as untrusted data. It is also present on each function, struct and enum in a module listing. |
 | `defined_at` | `{file, line, col}` of the definition (1-based) |
+
+For a public constant (ADR 0234; beta.2), single-symbol output
+has `kind` `const`, `type` (its checked type: `i32`, `i64`, `u8`, `bool` or
+`f64`), `value`, `doc` and `defined_at`, and no `signature`. Both come from
+the checker, never from the source text: `value` is the value the compiler
+computed, as a string written as `print` writes it (an integer in decimal, so
+an `i64` keeps every digit; `true` or `false`; an `f64` in its shortest
+round-trip form, such as `0.1`, `-1e+21` or `-0.0`). A constant whose value
+uses another module's constant gets that module's value. The module is
+checked as a build would load it, with the caller's `--dep`/`--dep-edge`
+bindings; errors elsewhere in it do not hide a constant that checked. Human
+output is one line, `const MAX: i32 = 4096`.
+
+```json
+{"schema_version": 2, "query": "limits::MAX", "resolved": true, "kind": "const",
+ "module": "limits", "source_fingerprint": "fnv1a64:0123456789abcdef",
+ "type": "i32", "value": "4096", "doc": "Largest frame.",
+ "defined_at": {"file": ".../limits.cave", "line": 2, "col": 11}}
+```
+
+A type that uses a constant as an array length (ADR 0241; beta.2) is shown with the length the checker computed, in a symbol query
+and a module listing: `data: [u8; LEN]` with `LEN = 4096` is
+`"type": "[u8; 4096]"`, never the constant's name (which may be private).
+Such a type is rendered from its syntax (`&[u8; 4096]`), so comments and
+line breaks inside it are not shown. An item whose length did not check
+(also a length from a private import or a repeated constant) is
+`unsupported-item`, or in the listing's `unsupported`. The API manifest (`--export`) still lists such
+items as unsupported, and the context bundle shows them as written.
 
 For a struct, single-symbol output includes `fields`. For an enum, single-symbol output includes `type_params`, an array of declared
 parameter names in order (`[]` for a non-generic enum), and `variants`. Human
@@ -928,8 +967,13 @@ quarry analyze --compiler ./cave --manifest app/quarry.manifest --inspect fetch 
   name (deterministic, independent of source layout). Function and enum `type_params`,
   struct `fields`, and enum `variants` are in declaration order; each variant's `fields` are its positional
   payload types. Per-item `defined_at` is `{line, col}` within the module `file`.
+- `constants` (additive in beta.2) lists each public constant as
+  `{name, type, value, doc, defined_at}`, sorted by name, with the same
+  `type` and `value` as a single-symbol query.
 - `unsupported` lists any public declaration whose shape could not be rendered
-  (`{name, reason}`); it is empty when everything rendered.
+  (`{name, reason}`); it is empty when everything rendered. A public constant
+  whose value did not check (a division by zero, a cycle, a repeated name) is
+  here, with the reason `a public constant whose value did not check`.
 - Private helpers are **excluded**; an undeclared package is `out-of-scope`.
 
 Starting from just the alias `fetch`, this is enough to call the API: find `get`,
@@ -951,6 +995,8 @@ The query always returns a definitive answer — it never invents a signature. W
 | `not-public` | an item by that name exists but is not `pub` |
 | `module-source-unreadable` | the declared dependency's or sibling module's source file exists in scope but cannot be read |
 | `module-parse-error` | the resolved module did not parse |
+| `unsupported-item` | the item exists and is `pub`, but `--inspect` cannot describe it: a type uses a constant as an array length (ADR 0241) whose value did not check (beta.2) |
+| `not-checked` | the item is a public constant whose value did not check (`cave check` on the module says why), or whose name is declared more than once; there is no value to report (ADR 0234; beta.2) |
 
 ```json
 {"schema_version": 2, "query": "fetch::nope", "resolved": false,

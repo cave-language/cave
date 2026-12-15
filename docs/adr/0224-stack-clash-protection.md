@@ -1,7 +1,7 @@
 # ADR 0224: Native builds ask for stack-clash protection
 
-- **Status:** Accepted, for owner review. Implemented in its own commit,
-  which can be reverted on its own.
+- **Status:** Adopted by the owner on 2026-12-12 as reviewed.
+  Implemented, and in 0.1.0-beta.1 (tag `v0.1.0-beta.1` at `3349f16`).
 - **Date:** 2026-12-12
 
 ## Context

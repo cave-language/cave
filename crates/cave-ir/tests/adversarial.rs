@@ -1044,6 +1044,7 @@ fn rejects_seq_get_result_type_mismatch() {
             dst: ValueId(2),
             seq: Place::slot(SlotId(0)),
             index: ValueId(1),
+            fields: None,
         })],
         vec![Ty::Seq(Box::new(Ty::I32)), Ty::I32, Ty::I64], // v2 (result) is i64
     );
@@ -1580,4 +1581,145 @@ fn accepts_a_well_formed_slice_sub() {
     let f = slice_sub_fn(Ty::ByteSlice, Ty::I32, Ty::ByteSlice);
     let errs = verify_program(&program(f));
     assert!(errs.is_empty(), "{errs:?}");
+}
+
+// ----- sequence element fields in place (ADR 0219) -------------------------
+
+/// `struct P { x: i32, name: str }`, for element field paths.
+fn elem_structs() -> StructTable {
+    let mut structs = StructTable::new();
+    structs.insert(StructDef {
+        name: "P".into(),
+        fields: vec![
+            FieldDef {
+                name: "x".into(),
+                ty: Ty::I32,
+            },
+            FieldDef {
+                name: "name".into(),
+                ty: Ty::Str,
+            },
+        ],
+    });
+    structs
+}
+
+/// `fn g(s0: [elem]) -> i32`: `v0 = 0`, then `instr` (which may use `v0` as
+/// its index and defines or reads `v1`), then `return v2`.
+fn elem_access_fn(elem: Ty, v1: Ty, instr: InstrKind, v1_const: bool) -> Function {
+    let mut instrs = vec![ins(InstrKind::Const {
+        dst: ValueId(0),
+        val: ConstVal::Int(0),
+    })];
+    if v1_const {
+        instrs.push(ins(InstrKind::Const {
+            dst: ValueId(1),
+            val: ConstVal::Int(5),
+        }));
+    }
+    instrs.push(ins(instr));
+    instrs.push(ins(InstrKind::Const {
+        dst: ValueId(2),
+        val: ConstVal::Int(0),
+    }));
+    Function {
+        name: "g".into(),
+        is_main: false,
+        params: vec![SlotId(0)],
+        ret: Ty::I32,
+        slots: vec![slot(Ty::Seq(Box::new(elem)), true)],
+        value_types: vec![Ty::I32, v1, Ty::I32],
+        blocks: vec![BasicBlock {
+            instrs,
+            term: term(TermKind::Return(Some(ValueId(2)))),
+        }],
+        entry: BlockId(0),
+    }
+}
+
+fn seq_get(fields: Vec<u32>) -> InstrKind {
+    InstrKind::SeqGet {
+        dst: ValueId(1),
+        seq: Place::slot(SlotId(0)),
+        index: ValueId(0),
+        fields: cave_sema::tast::field_path(fields),
+    }
+}
+
+fn verify_elem(f: Function) -> Vec<String> {
+    verify_program(&program_with(elem_structs(), vec![f]))
+        .into_iter()
+        .map(|d| d.to_string())
+        .collect()
+}
+
+#[test]
+fn elem_field_read_baseline_is_valid() {
+    let p = Ty::Struct("P".into());
+    let errs = verify_elem(elem_access_fn(p, Ty::I32, seq_get(vec![0]), false));
+    assert!(errs.is_empty(), "{errs:?}");
+    let errs = verify_elem(elem_access_fn(
+        Ty::Struct("P".into()),
+        Ty::I32,
+        InstrKind::SeqSet {
+            seq: Place::slot(SlotId(0)),
+            index: ValueId(0),
+            fields: cave_sema::tast::field_path(vec![0]),
+            value: ValueId(1),
+        },
+        true,
+    ));
+    assert!(errs.is_empty(), "{errs:?}");
+}
+
+#[test]
+fn rejects_elem_field_index_out_of_range() {
+    let p = Ty::Struct("P".into());
+    let errs = verify_elem(elem_access_fn(p, Ty::I32, seq_get(vec![5]), false));
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("field index 5 out of range")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn rejects_elem_field_result_of_wrong_type() {
+    let p = Ty::Struct("P".into());
+    let errs = verify_elem(elem_access_fn(p, Ty::Bool, seq_get(vec![0]), false));
+    assert!(errs.iter().any(|e| e.contains("SeqGet result")), "{errs:?}");
+}
+
+#[test]
+fn rejects_an_owning_elem_field_in_place() {
+    // `s[0].name` would copy a `str` out of the element: a double free.
+    let p = Ty::Struct("P".into());
+    let errs = verify_elem(elem_access_fn(p, Ty::Str, seq_get(vec![1]), false));
+    assert!(errs.iter().any(|e| e.contains("not copyable")), "{errs:?}");
+}
+
+#[test]
+fn rejects_elem_field_of_non_struct_element() {
+    let errs = verify_elem(elem_access_fn(Ty::I32, Ty::I32, seq_get(vec![0]), false));
+    assert!(
+        errs.iter().any(|e| e.contains("field of non-struct")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn rejects_elem_field_store_of_wrong_type() {
+    // `s[0].x = v1` with `v1: i64` into an `i32` field.
+    let errs = verify_elem(elem_access_fn(
+        Ty::Struct("P".into()),
+        Ty::I64,
+        InstrKind::SeqSet {
+            seq: Place::slot(SlotId(0)),
+            index: ValueId(0),
+            fields: cave_sema::tast::field_path(vec![0]),
+            value: ValueId(1),
+        },
+        true,
+    ));
+    assert!(errs.iter().any(|e| e.contains("SeqSet of")), "{errs:?}");
 }

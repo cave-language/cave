@@ -52,12 +52,14 @@ fn expr_creates_blocks(e: &TExpr) -> bool {
         TExprKind::Binary { op, lhs, rhs } => {
             op.is_logical() || expr_creates_blocks(lhs) || expr_creates_blocks(rhs)
         }
+        // `b as T` on a `bool` lowers to a branch (ADR 0236).
+        TExprKind::Cast { expr } if expr.ty == Ty::Bool => true,
         TExprKind::Unary { expr, .. }
         | TExprKind::Cast { expr }
         | TExprKind::ArrayRepeat { value: expr, .. }
         | TExprKind::SliceLen { slice: expr }
         | TExprKind::FileAdopt(expr)
-        | TExprKind::LitRef(expr)
+        | TExprKind::TempRef(expr)
         | TExprKind::WholeSlice(expr) => expr_creates_blocks(expr),
         TExprKind::Call { args, .. }
         | TExprKind::ArrayLit(args)
@@ -72,15 +74,15 @@ fn expr_creates_blocks(e: &TExpr) -> bool {
         | TExprKind::ToStr { value: p }
         | TExprKind::ToBytes { value: p }
         | TExprKind::FileRelease(p) => place_creates_blocks(p),
-        TExprKind::SeqGet { seq, index } | TExprKind::SeqElemRef { seq, index, .. } => {
+        TExprKind::SeqGet { seq, index, .. } | TExprKind::SeqElemRef { seq, index, .. } => {
             place_creates_blocks(seq) || expr_creates_blocks(index)
         }
         TExprKind::SeqPush { seq, value } => {
             place_creates_blocks(seq) || expr_creates_blocks(value)
         }
-        TExprKind::SeqSet { seq, index, value } => {
-            place_creates_blocks(seq) || expr_creates_blocks(index) || expr_creates_blocks(value)
-        }
+        TExprKind::SeqSet {
+            seq, index, value, ..
+        } => place_creates_blocks(seq) || expr_creates_blocks(index) || expr_creates_blocks(value),
         TExprKind::SeqSwap { seq, a, b } => {
             place_creates_blocks(seq) || expr_creates_blocks(a) || expr_creates_blocks(b)
         }
@@ -417,11 +419,16 @@ impl<'a> FnBuilder<'a> {
 
         // Chain of tag tests; exhaustiveness guarantees one matches, so the
         // final fall-through is Unreachable.
-        for (k, arm) in arms.iter().enumerate() {
-            if arm.wildcard {
-                // ADR 0172: the last arm, reached when no tag test matched.
-                continue;
-            }
+        let tests = arms.iter().enumerate().flat_map(|(k, arm)| {
+            // ADR 0172: `_` is the last arm, reached when no tag test
+            // matched. ADR 0232: `A | B` tests each of its variants.
+            let variants = if arm.wildcard { &[][..] } else { &arm.also[..] };
+            (!arm.wildcard)
+                .then_some((k, arm.variant))
+                .into_iter()
+                .chain(variants.iter().map(move |&v| (k, v)))
+        });
+        for (k, variant) in tests.collect::<Vec<_>>() {
             let t = self.new_value(Ty::I32);
             self.push(
                 InstrKind::Load {
@@ -434,7 +441,7 @@ impl<'a> FnBuilder<'a> {
             self.push(
                 InstrKind::Const {
                     dst: kv,
-                    val: ConstVal::Int(arm.variant as i128),
+                    val: ConstVal::Int(variant as i128),
                 },
                 subject.span,
             );
@@ -471,8 +478,9 @@ impl<'a> FnBuilder<'a> {
         let move_only = self.enums.is_move_only(&subject.ty);
         for (k, arm) in arms.iter().enumerate() {
             self.current = bodies[k];
-            if arm.wildcard {
-                // ADR 0172: `_` binds nothing. A move-only subject is consumed
+            if arm.wildcard || arm.binds_nothing {
+                // ADR 0172: `_` binds nothing, nor does an arm with
+                // alternatives (ADR 0232). A move-only subject is consumed
                 // here too, by dropping it (its active payload) on entry, so
                 // every arm leaves `subj_slot` unowned, as drop elaboration
                 // requires at the join. A copyable one needs nothing.
@@ -884,13 +892,12 @@ impl<'a> FnBuilder<'a> {
                 scratch.push(slot);
                 Some(slot)
             }
-            // ADR 0189: a string literal for `&str` is stored in a temporary
-            // `str` slot scoped to the call (dropped at its `StorageDead`), and
-            // the argument is a shared borrow of it in a carrier slot.
-            TExprKind::LitRef(lit) => {
-                let tmp = self.new_slot(Ty::Str, None, false);
+            // The owner is recorded before its carrier so that the borrow
+            // ends first. Drop elaboration also sees the owner on early returns.
+            TExprKind::TempRef(value) => {
+                let tmp = self.new_slot(value.ty.clone(), None, false);
                 self.push(InstrKind::StorageLive(tmp), arg.span);
-                let v = self.lower_expr(lit);
+                let v = self.lower_expr(value);
                 self.push(
                     InstrKind::Store {
                         place: Place::slot(tmp),
@@ -1127,7 +1134,14 @@ impl<'a> FnBuilder<'a> {
                 );
                 self.end_call_scratch(scratch, e.span);
             }
-            TExprKind::SeqSet { seq, index, value } => {
+            TExprKind::SeqSet {
+                seq,
+                index,
+                fields,
+                value,
+            } => {
+                // Evaluation order (ADR 0042, ADR 0219): the index, then the
+                // value; the instruction then checks bounds and stores.
                 let mut scratch = Vec::new();
                 let (place, values) = self.lower_place_operands(seq, &[index, value], &mut scratch);
                 let (i, v) = (values[0], values[1]);
@@ -1135,6 +1149,7 @@ impl<'a> FnBuilder<'a> {
                     InstrKind::SeqSet {
                         seq: place,
                         index: i,
+                        fields: fields.clone(),
                         value: v,
                     },
                     e.span,
@@ -1213,8 +1228,8 @@ impl<'a> FnBuilder<'a> {
             }
             TExprKind::Binary { .. } => self.lower_binary_expr(e),
             TExprKind::Call { .. } => self.lower_call_expr(e),
-            TExprKind::LitRef(_) | TExprKind::WholeSlice(_) => {
-                unreachable!("only a call argument (ADR 0189, ADR 0191)")
+            TExprKind::TempRef(_) | TExprKind::WholeSlice(_) => {
+                unreachable!("only a call argument")
             }
             TExprKind::Ref { mutable, place } => {
                 // A borrow in `let`-initializer position; call-argument borrows
@@ -1326,6 +1341,9 @@ impl<'a> FnBuilder<'a> {
         };
         let from = expr.ty.clone();
         let src = self.lower_expr(expr);
+        if from == Ty::Bool {
+            return self.lower_bool_to_int(src, &e.ty, e.span);
+        }
         let dst = self.new_value(e.ty.clone());
         self.push(
             InstrKind::Cast {
@@ -1455,7 +1473,7 @@ impl<'a> FnBuilder<'a> {
     }
     #[inline(never)]
     fn lower_seq_get_expr(&mut self, e: &TExpr) -> ValueId {
-        let TExprKind::SeqGet { seq, index } = &e.kind else {
+        let TExprKind::SeqGet { seq, index, fields } = &e.kind else {
             unreachable!("lower_seq_get_expr called on another expression")
         };
         let mut scratch = Vec::new();
@@ -1467,6 +1485,7 @@ impl<'a> FnBuilder<'a> {
                 dst,
                 seq: place,
                 index: i,
+                fields: fields.clone(),
             },
             e.span,
         );
@@ -1837,6 +1856,55 @@ impl<'a> FnBuilder<'a> {
             }
         };
         self.push(kind, span);
+        dst
+    }
+
+    /// `b as T` for a `bool` (ADR 0236): `1` when true, `0` when false, as
+    /// a branch that stores into a slot, like `&&`. The IR `Cast` stays
+    /// numeric-only.
+    #[inline(never)]
+    fn lower_bool_to_int(&mut self, cond: ValueId, to: &Ty, span: Span) -> ValueId {
+        let result = self.new_slot(to.clone(), None, false);
+        self.push(InstrKind::StorageLive(result), span);
+        let one_bb = self.new_block();
+        let zero_bb = self.new_block();
+        let join = self.new_block();
+        self.set_term(
+            TermKind::Branch {
+                cond,
+                then_blk: one_bb,
+                else_blk: zero_bb,
+            },
+            span,
+        );
+        for (bb, v) in [(one_bb, 1), (zero_bb, 0)] {
+            self.current = bb;
+            let c = self.new_value(to.clone());
+            self.push(
+                InstrKind::Const {
+                    dst: c,
+                    val: ConstVal::Int(v),
+                },
+                span,
+            );
+            self.push(
+                InstrKind::Store {
+                    place: Place::slot(result),
+                    src: c,
+                },
+                span,
+            );
+            self.set_term(TermKind::Jump(join), span);
+        }
+        self.current = join;
+        let dst = self.new_value(to.clone());
+        self.push(
+            InstrKind::Load {
+                dst,
+                place: Place::slot(result),
+            },
+            span,
+        );
         dst
     }
 

@@ -145,6 +145,10 @@ fn references(m: &Module) -> Refs {
             collect_type_modules(r, &mut found);
         }
     }
+    for c in &m.consts {
+        collect_type_modules(&c.ty, &mut found);
+        collect_expr_modules(&c.value, &mut found);
+    }
     found
 }
 
@@ -311,7 +315,9 @@ fn collect_type_modules(t: &TypeExpr, found: &mut Refs) {
                 collect_type_modules(a, found);
             }
         }
-        TypeExprKind::Array(e, _) | TypeExprKind::Seq(e) => collect_type_modules(e, found),
+        TypeExprKind::Array(e, _) | TypeExprKind::ArrayNamed(e, ..) | TypeExprKind::Seq(e) => {
+            collect_type_modules(e, found)
+        }
         TypeExprKind::Ref { inner, .. } => collect_type_modules(inner, found),
         TypeExprKind::Name(n) => {
             if n == "File" {
@@ -336,6 +342,8 @@ enum Kind {
     Func,
     Struct,
     Enum,
+    /// A `const` (ADR 0234).
+    Const,
 }
 
 struct Decl {
@@ -412,6 +420,18 @@ pub fn link_reporting(
                 },
             );
         }
+        // A constant does not replace a function, struct or enum of the same
+        // name here; the checker reports a constant that repeats a
+        // function's name (ADR 0234).
+        for c in &m.consts {
+            table
+                .entry((m.name.clone(), c.name.clone()))
+                .or_insert(Decl {
+                    is_pub: c.is_pub,
+                    kind: Kind::Const,
+                    variants: Vec::new(),
+                });
+        }
     }
     // An item whose declaration failed to parse is declared all the same (a
     // valid item of the same name wins): its parse error is already reported,
@@ -427,6 +447,7 @@ pub fn link_reporting(
                         FailedKind::Func => Kind::Func,
                         FailedKind::Struct => Kind::Struct,
                         FailedKind::Enum => Kind::Enum,
+                        FailedKind::Const => Kind::Const,
                     },
                     variants: Vec::new(),
                 });
@@ -449,6 +470,7 @@ pub fn link_reporting(
             diags,
             self_bound: std::cell::Cell::new(false),
             fn_values: Vec::new(),
+            const_refs: Vec::new(),
             type_params: Vec::new(),
         };
         lk.build_imports(&m.uses, m);
@@ -483,6 +505,11 @@ pub fn link_reporting(
             }
             lk.type_params.clear();
         }
+        for c in &mut m2.consts {
+            c.name = qualify(&m.name, &c.name);
+            lk.rewrite_type(&mut c.ty);
+            lk.rewrite_expr(&mut c.value);
+        }
         for e in &mut m2.externs {
             // Qualify the Cave-visible name; `symbol` (the C link name) stays.
             e.name = qualify(&m.name, &e.name);
@@ -497,6 +524,8 @@ pub fn link_reporting(
             self_bound.push(m.name.clone());
         }
         out.bare_fn_values.append(&mut lk.fn_values);
+        out.const_refs.append(&mut lk.const_refs);
+        out.consts.extend(m2.consts);
         out.functions.extend(m2.functions);
         out.structs.extend(m2.structs);
         out.enums.extend(m2.enums);
@@ -589,6 +618,8 @@ struct Linker<'a> {
     self_bound: std::cell::Cell<bool>,
     /// See `Module::bare_fn_values`.
     fn_values: Vec<(Span, String)>,
+    /// See `Module::const_refs`.
+    const_refs: Vec<(Span, String)>,
     /// The type parameters of the generic function or enum being rewritten.
     /// Inside it a bare name that matches one means the parameter, even when
     /// a struct or enum of that name is in scope (ADR 0170).
@@ -596,6 +627,38 @@ struct Linker<'a> {
 }
 
 impl Linker<'_> {
+    /// For E0602 on an item that does not exist: the one public item of
+    /// module `tq` within two edits of `name` (ADR 0221), as a note. With
+    /// `position`, only items that fit it count: `Func` for a call,
+    /// `Struct` for a struct literal (a struct only), `Enum` for a type
+    /// (a struct or an enum); a `use` passes `None` and takes any kind.
+    fn nearest_item_note(
+        &self,
+        tq: &str,
+        module: &str,
+        name: &str,
+        position: Option<Kind>,
+    ) -> Option<String> {
+        let fits = |k: Kind| match position {
+            None => true,
+            Some(Kind::Func) => k == Kind::Func,
+            Some(Kind::Struct) => k == Kind::Struct,
+            Some(Kind::Enum) => matches!(k, Kind::Struct | Kind::Enum),
+            Some(Kind::Const) => k == Kind::Const,
+        };
+        let visible = self
+            .table
+            .iter()
+            .filter(|((m, _), d)| m == tq && d.is_pub && fits(d.kind))
+            .map(|((_, n), _)| n.as_str());
+        cave_diagnostics::nearest_name(name, visible).map(|(d, near)| {
+            format!(
+                "module `{module}` has a public item `{near}`, {} from `{name}`",
+                cave_diagnostics::edits_phrase(d)
+            )
+        })
+    }
+
     /// The qualifier the importer's `alias` resolves to, if the loader bound it.
     fn target_qual(&self, alias: &str, item: &str) -> Option<String> {
         // An entry file named like an embedded module (`args.cave`) gets a
@@ -633,7 +696,8 @@ impl Linker<'_> {
                     let local = m.functions.iter().any(|f| f.name == u.item)
                         || m.structs.iter().any(|s| s.name == u.item)
                         || m.enums.iter().any(|e| e.name == u.item)
-                        || m.externs.iter().any(|e| e.name == u.item);
+                        || m.externs.iter().any(|e| e.name == u.item)
+                        || m.consts.iter().any(|c| c.name == u.item);
                     if local || self.imports.contains_key(&u.item) {
                         let prior = self.imports.get(&u.item).map(|(_, _, sp)| *sp);
                         let mut d = Diagnostic::error(
@@ -683,17 +747,27 @@ impl Linker<'_> {
                              remove this `use`",
                             u.item
                         ));
+                    } else if let Some(note) = (tq != self.module)
+                        .then(|| self.nearest_item_note(&tq, &u.module, &u.item, None))
+                        .flatten()
+                    {
+                        d = d.with_note(note);
                     }
-                    // Error recovery for a function: it exists, and the rejection
+                    // Error recovery for a function or a constant: it exists, and the rejection
                     // is already reported, so bind the name anyway. Its calls then
                     // resolve and check normally instead of each adding an E0200.
                     // The program stays invalid (E0602). Types and enums are not
                     // bound: binding them would change how `X::Y` paths resolve.
-                    if let Some(kind) = found.map(|d| d.kind).filter(|k| matches!(k, Kind::Func)) {
+                    // A constant (ADR 0234) likewise: its uses read its value.
+                    if let Some(kind) = found
+                        .map(|d| d.kind)
+                        .filter(|k| matches!(k, Kind::Func | Kind::Const))
+                    {
                         let local = m.functions.iter().any(|f| f.name == u.item)
                             || m.structs.iter().any(|s| s.name == u.item)
                             || m.enums.iter().any(|e| e.name == u.item)
-                            || m.externs.iter().any(|e| e.name == u.item);
+                            || m.externs.iter().any(|e| e.name == u.item)
+                            || m.consts.iter().any(|c| c.name == u.item);
                         // Another `use` of the same name (before or after)
                         // wins: recovery must not make it a collision.
                         let other_use =
@@ -737,13 +811,24 @@ impl Linker<'_> {
         }
     }
 
-    fn resolve_struct(&mut self, module: &Option<String>, name: &str, span: Span) -> String {
+    /// `position` is `Kind::Struct` for a struct literal and `Kind::Enum`
+    /// for a type, which may be a struct or an enum (ADR 0221's note).
+    fn resolve_struct(
+        &mut self,
+        module: &Option<String>,
+        name: &str,
+        span: Span,
+        position: Kind,
+    ) -> String {
         match module {
             Some(x) => {
-                self.check_qualified(x, name, Kind::Struct, span);
+                self.check_qualified(x, name, position, span);
                 match self.target_qual(x, name) {
                     Some(tq) => qualify(&tq, name),
-                    None => name.to_string(),
+                    // The module did not resolve (reported): keep the path
+                    // written, so later checks do not treat it as a bare,
+                    // possibly built-in or `std`, name (review BO).
+                    None => format!("{x}::{name}"),
                 }
             }
             // Only a type item names a type: a function `fn i64()` in the
@@ -753,10 +838,10 @@ impl Linker<'_> {
             None if self.type_params.iter().any(|p| p == name) => name.to_string(),
             None => {
                 let local = self.table.get(&(self.module.clone(), name.to_string()));
-                if local.is_some_and(|d| !matches!(d.kind, Kind::Func)) {
+                if local.is_some_and(|d| matches!(d.kind, Kind::Struct | Kind::Enum)) {
                     qualify(&self.module, name)
                 } else if let Some((target, kind, _)) = self.imports.get(name) {
-                    if matches!(kind, Kind::Func) {
+                    if matches!(kind, Kind::Func | Kind::Const) {
                         name.to_string()
                     } else {
                         target.clone()
@@ -774,7 +859,7 @@ impl Linker<'_> {
         let word = |k: &Kind| match k {
             Kind::Struct => Some("struct"),
             Kind::Enum => Some("enum"),
-            Kind::Func => None,
+            Kind::Func | Kind::Const => None,
         };
         if let Some(d) = self.table.get(&(self.module.clone(), name.to_string())) {
             if let Some(w) = word(&d.kind) {
@@ -807,11 +892,38 @@ impl Linker<'_> {
         }
     }
 
-    fn check_qualified(&mut self, module: &str, name: &str, _kind: Kind, span: Span) {
+    fn check_qualified(&mut self, module: &str, name: &str, kind: Kind, span: Span) {
         let Some(tq) = self.target_qual(module, name) else {
             // The alias did not resolve for this package (undeclared dependency,
             // or an unknown module). A `use` of it is reported by the loader; a
             // bare qualified reference is reported here.
+            // `P::new(1)` with `P` a struct or enum of this module (Rust's
+            // associated functions): say what `P` is instead of looking for a
+            // module file.
+            // Only for a call (a type path `P::Inner` is not one), and not
+            // when `P` is a type parameter here (review of 401f006).
+            let type_item = (matches!(kind, Kind::Func)
+                && !self.type_params.iter().any(|p| p == module))
+            .then(|| self.type_item(module))
+            .flatten();
+            if let Some((_, word)) = type_item {
+                self.diags.push(
+                    Diagnostic::error(
+                        codes::UNKNOWN_MODULE,
+                        span,
+                        format!(
+                            "`{module}` is a {word}, not a module: Cave has no associated \
+                             functions, so `{module}::{name}` names nothing"
+                        ),
+                    )
+                    .with_note(format!(
+                        "declare a top-level function and call it by its own name, e.g. \
+                         `fn {}(...) -> {module}`",
+                        snake(&format!("{module}_{name}"))
+                    )),
+                );
+                return;
+            }
             self.diags.push(Diagnostic::error(
                 codes::UNKNOWN_MODULE,
                 span,
@@ -838,6 +950,8 @@ impl Linker<'_> {
                     d = d.with_note(format!(
                         "`{name}` is a built-in type, not an item of `{module}`: write `{name}` alone"
                     ));
+                } else if let Some(note) = self.nearest_item_note(&tq, module, name, Some(kind)) {
+                    d = d.with_note(note);
                 }
                 self.diags.push(d);
             }
@@ -850,6 +964,26 @@ impl Linker<'_> {
         for s in &mut b.stmts {
             self.rewrite_stmt(s);
         }
+    }
+
+    /// Record each bare pattern name of `a` that names a constant here (ADR
+    /// 0238); the checker uses it only on a literal `match`. Out of line:
+    /// `rewrite_stmt` is on the recursive path for nested statements.
+    #[inline(never)]
+    fn record_pattern_consts(&mut self, a: &cave_syntax::ast::MatchArm) {
+        let first =
+            (a.literal.is_none() && a.binders.is_empty()).then_some((&a.variant, a.variant_span));
+        let alts = a
+            .alternatives
+            .iter()
+            .filter(|p| p.literal.is_none() && p.binders.is_empty())
+            .map(|p| (&p.variant, p.variant_span));
+        let found: Vec<(Span, String)> = first
+            .into_iter()
+            .chain(alts)
+            .filter_map(|(n, sp)| self.bare_const(n).map(|q| (sp, q)))
+            .collect();
+        self.const_refs.extend(found);
     }
 
     fn rewrite_stmt(&mut self, s: &mut Stmt) {
@@ -897,6 +1031,7 @@ impl Linker<'_> {
             StmtKind::Match { subject, arms, .. } => {
                 self.rewrite_expr(subject);
                 for a in arms {
+                    self.record_pattern_consts(a);
                     self.rewrite_block(&mut a.body);
                 }
             }
@@ -977,6 +1112,99 @@ impl Linker<'_> {
         }
     }
 
+    /// The constant a bare name would name here (ADR 0234).
+    fn bare_const(&self, n: &str) -> Option<String> {
+        if self
+            .table
+            .get(&(self.module.clone(), n.to_string()))
+            .is_some_and(|d| matches!(d.kind, Kind::Const))
+        {
+            return Some(qualify(&self.module, n));
+        }
+        match self.imports.get(n) {
+            Some((target, Kind::Const, _)) => Some(target.clone()),
+            _ => None,
+        }
+    }
+
+    /// `m::N` naming a constant of module `m` (ADR 0234): its linked name,
+    /// after the visibility check. `None` when `m` is not a module bound
+    /// here or has no constant `N`.
+    fn qualified_const(&mut self, module: &str, name: &str, span: Span) -> Option<String> {
+        let tq = self.target_qual(module, name)?;
+        let d = self.table.get(&(tq.clone(), name.to_string()))?;
+        if !matches!(d.kind, Kind::Const) {
+            return None;
+        }
+        self.check_qualified(module, name, Kind::Const, span);
+        Some(qualify(&tq, name))
+    }
+
+    /// Bare `qualifier::name` (`rewrite_expr`'s `Path` arm), out of line:
+    /// `rewrite_expr` is on the recursive path of nested expressions.
+    #[inline(never)]
+    fn rewrite_path(&mut self, e: &mut Expr) {
+        let span = e.span;
+        if let ExprKind::Path {
+            qualifier,
+            name,
+            name_span,
+        } = &mut e.kind
+        {
+            // Bare `qualifier::name`: a no-payload enum variant, else an
+            // error (a bare module reference is not a value).
+            if self.hidden_enum_variant(&qualifier.clone(), &name.clone(), *name_span) {
+                e.kind = ExprKind::Error;
+            } else if let Some(enum_name) = self.enum_qualifier(qualifier) {
+                e.kind = ExprKind::VariantNew {
+                    enum_name,
+                    variant: name.clone(),
+                    variant_span: *name_span,
+                    args: Vec::new(),
+                };
+            } else if let Some(q) = self.qualified_const(qualifier, name, *name_span) {
+                // `m::N` (ADR 0234): the linked name cannot be a local.
+                self.const_refs.push((span, q.clone()));
+                e.kind = ExprKind::Name(q);
+            } else if let Some(tq) = self
+                .target_qual(qualifier, name)
+                .filter(|tq| !self.table.contains_key(&(tq.clone(), name.clone())))
+            {
+                // `m::NOPE` where `m` is a module: say so, as for a call
+                // (E0602 with the nearest public item), not "unknown enum".
+                let _ = tq;
+                self.check_qualified(&qualifier.clone(), &name.clone(), Kind::Const, *name_span);
+                e.kind = ExprKind::Error;
+            } else {
+                self.diags.push(Diagnostic::error(
+                    codes::UNKNOWN_MODULE,
+                    *name_span,
+                    format!("`{qualifier}::{name}` is not a value (unknown enum `{qualifier}`)"),
+                ));
+            }
+        }
+    }
+
+    /// A bare name (not rewritten: it may be a local). Record a function it
+    /// would name, for the checker's E0315 when no local has that name, or
+    /// the constant it names (ADR 0234).
+    #[inline(never)]
+    fn record_bare_name(&mut self, n: &str, span: Span) {
+        if let Some(q) = self.bare_fn(n) {
+            self.fn_values.push((span, q));
+        } else if let Some(q) = self.bare_const(n) {
+            self.const_refs.push((span, q));
+        }
+    }
+
+    /// `[v; N]` with a constant length (ADR 0241).
+    #[inline(never)]
+    fn record_len_const(&mut self, len_name: Option<&str>, len_span: Span) {
+        if let Some(q) = len_name.and_then(|n| self.bare_const(n)) {
+            self.const_refs.push((len_span, q));
+        }
+    }
+
     fn rewrite_expr(&mut self, e: &mut Expr) {
         let span = e.span;
         match &mut e.kind {
@@ -987,11 +1215,7 @@ impl Linker<'_> {
             | ExprKind::Str(_) => {}
             // Not rewritten: it may be a local. Record a function it would
             // name, for the checker's E0315 when no local has that name.
-            ExprKind::Name(n) => {
-                if let Some(q) = self.bare_fn(n) {
-                    self.fn_values.push((span, q));
-                }
-            }
+            ExprKind::Name(n) => self.record_bare_name(n, span),
             ExprKind::Unary { expr, .. } => self.rewrite_expr(expr),
             ExprKind::Binary { lhs, rhs, .. } => {
                 self.rewrite_expr(lhs);
@@ -1061,7 +1285,7 @@ impl Linker<'_> {
                 name_span,
                 fields,
             } => {
-                *name = self.resolve_struct(module, name, *name_span);
+                *name = self.resolve_struct(module, name, *name_span, Kind::Struct);
                 *module = None;
                 for f in fields {
                     self.rewrite_expr(&mut f.value);
@@ -1082,7 +1306,17 @@ impl Linker<'_> {
                     self.rewrite_expr(el);
                 }
             }
-            ExprKind::ArrayRepeat { value, .. } => self.rewrite_expr(value),
+            ExprKind::ArrayRepeat {
+                value,
+                len_name,
+                len_span,
+                ..
+            } => {
+                if len_name.is_some() {
+                    self.record_len_const(len_name.as_deref(), *len_span);
+                }
+                self.rewrite_expr(value)
+            }
             ExprKind::Ref { place, .. } => self.rewrite_expr(place),
             ExprKind::Deref(inner) => self.rewrite_expr(inner),
             ExprKind::Cast { expr, ty } => {
@@ -1090,32 +1324,7 @@ impl Linker<'_> {
                 self.rewrite_type(ty);
             }
             ExprKind::Try { expr, .. } => self.rewrite_expr(expr),
-            ExprKind::Path {
-                qualifier,
-                name,
-                name_span,
-            } => {
-                // Bare `qualifier::name`: a no-payload enum variant, else an
-                // error (a bare module reference is not a value).
-                if self.hidden_enum_variant(&qualifier.clone(), &name.clone(), *name_span) {
-                    e.kind = ExprKind::Error;
-                } else if let Some(enum_name) = self.enum_qualifier(qualifier) {
-                    e.kind = ExprKind::VariantNew {
-                        enum_name,
-                        variant: name.clone(),
-                        variant_span: *name_span,
-                        args: Vec::new(),
-                    };
-                } else {
-                    self.diags.push(Diagnostic::error(
-                        codes::UNKNOWN_MODULE,
-                        *name_span,
-                        format!(
-                            "`{qualifier}::{name}` is not a value (unknown enum `{qualifier}`)"
-                        ),
-                    ));
-                }
-            }
+            ExprKind::Path { .. } => self.rewrite_path(e),
             ExprKind::VariantNew { args, .. } => {
                 for a in args {
                     self.rewrite_expr(a);
@@ -1162,11 +1371,11 @@ impl Linker<'_> {
     fn rewrite_type(&mut self, t: &mut TypeExpr) {
         match &mut t.kind {
             TypeExprKind::Name(n) => {
-                let resolved = self.resolve_struct(&None, n, t.span);
+                let resolved = self.resolve_struct(&None, n, t.span, Kind::Enum);
                 *n = resolved;
             }
             TypeExprKind::Qualified { module, name } => {
-                let resolved = self.resolve_struct(&Some(module.clone()), name, t.span);
+                let resolved = self.resolve_struct(&Some(module.clone()), name, t.span, Kind::Enum);
                 t.kind = TypeExprKind::Name(resolved);
             }
             TypeExprKind::App { base, args } => {
@@ -1176,6 +1385,13 @@ impl Linker<'_> {
                 }
             }
             TypeExprKind::Array(elem, _) | TypeExprKind::Seq(elem) => self.rewrite_type(elem),
+            // ADR 0241: the length names a constant, recorded by its span.
+            TypeExprKind::ArrayNamed(elem, name, name_span) => {
+                if let Some(q) = self.bare_const(name) {
+                    self.const_refs.push((*name_span, q));
+                }
+                self.rewrite_type(elem);
+            }
             TypeExprKind::Ref { inner, .. } => self.rewrite_type(inner),
         }
     }
@@ -1202,4 +1418,23 @@ fn is_builtin_type_name(name: &str) -> bool {
         name,
         "i32" | "i64" | "u8" | "bool" | "bytes" | "str" | "File"
     )
+}
+
+/// `HttpClient_new` -> `http_client_new`, for a suggested function name.
+fn snake(s: &str) -> String {
+    let mut out = String::new();
+    let mut prev_lower = false;
+    for c in s.chars() {
+        if c.is_ascii_uppercase() {
+            if prev_lower {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+            prev_lower = false;
+        } else {
+            prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+            out.push(c);
+        }
+    }
+    out
 }

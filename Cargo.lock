@@ -4,7 +4,7 @@ version = 3
 
 [[package]]
 name = "cave-cli"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.3"
 dependencies = [
  "cave-codegen-c",
  "cave-diagnostics",
@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "cave-codegen-c"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.3"
 dependencies = [
  "cave-diagnostics",
  "cave-ir",
@@ -25,11 +25,11 @@ dependencies = [
 
 [[package]]
 name = "cave-diagnostics"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.3"
 
 [[package]]
 name = "cave-ir"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.3"
 dependencies = [
  "cave-diagnostics",
  "cave-sema",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "cave-sema"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.3"
 dependencies = [
  "cave-diagnostics",
  "cave-syntax",
@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "cave-syntax"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.3"
 dependencies = [
  "cave-diagnostics",
 ]

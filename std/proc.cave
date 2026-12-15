@@ -36,6 +36,8 @@ pub enum ProcResult {
 // every payload is < 1000): tag 0 exited, 1 signaled, 2 spawn error, 3 wait
 // error. See `classify`.
 extern "C" fn cave_proc_spawn_wait(path: &bytes, argv: &bytes) -> i64
+extern "C" fn cave_proc_env_len(name: &bytes) -> i64
+extern "C" fn cave_proc_env_copy(name: &bytes, buf: &mut bytes) -> i64
 
 /// Fork the current process (ADR 0050). Returns the child pid in the parent, `0`
 /// in the child, or a negative errno. For prefork concurrency: the program is
@@ -74,7 +76,7 @@ pub extern "C" fn wait_any() -> i32 = "cave_proc_wait_any"
 /// contains an interior NUL (which would split one argument into two). An empty
 /// `arg` is valid and preserved (it appends just the NUL). Reserve the first
 /// `arg_append` for argv[0].
-pub fn arg_append(buf: &mut bytes, arg: &bytes) -> bool {
+pub fn arg_append(buf: &mut bytes, arg: &[u8]) -> bool {
     var i = 0
     while i < len(arg) {
         if arg[i] == 0 {
@@ -133,4 +135,50 @@ pub fn spawn_wait(path: &str, argv: &bytes) -> ProcResult {
     push(cpath, 0)
     let r = cave_proc_spawn_wait(&cpath, argv)
     return classify(r)
+}
+
+/// Append the value of environment variable `name` to `out` (ADR 0240).
+/// Returns false, leaving `out` unchanged, when the variable is not set, when
+/// `name` is empty or holds `=` or a NUL byte, or when the result would not
+/// fit `i32::MAX` bytes. A variable set to the empty string returns true and
+/// appends nothing. The value is raw bytes, not necessarily UTF-8; validate
+/// with `is_utf8` before `to_str`.
+pub fn env_get(name: &str, out: &mut bytes) -> bool {
+    if len(name) == 0 {
+        return false
+    }
+    // A NUL-terminated copy of the name to borrow for the calls.
+    var cname: bytes = seq_new()
+    var i = 0
+    while i < len(name) {
+        let c = name[i]
+        if c == 0 || c == 61 {
+            return false
+        }
+        push(cname, c)
+        i = i + 1
+    }
+    push(cname, 0)
+    let n = cave_proc_env_len(&cname)
+    if n < 0 {
+        return false
+    }
+    if n > 2147483647 - (len(out) as i64) {
+        return false
+    }
+    var value: bytes = seq_new()
+    var k: i64 = 0
+    while k < n {
+        push(value, 0)
+        k = k + 1
+    }
+    if cave_proc_env_copy(&cname, &mut value) != n {
+        return false
+    }
+    var j = 0
+    while j < len(value) {
+        push(out, value[j])
+        j = j + 1
+    }
+    return true
 }

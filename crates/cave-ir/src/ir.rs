@@ -205,11 +205,14 @@ pub enum InstrKind {
         dst: ValueId,
         seq: Place,
     },
-    /// `dst = seq[index]` — bounds-checked element read (copy).
+    /// `dst = seq[index]` — bounds-checked element read (copy). A non-empty
+    /// `fields` reads a copyable field of a struct element instead,
+    /// `seq[index].a.b` (ADR 0219): field indices from the element inward.
     SeqGet {
         dst: ValueId,
         seq: Place,
         index: ValueId,
+        fields: cave_sema::tast::FieldPath,
     },
     /// `dst = pop(seq)` (ADR 0040) — remove and move out the LAST element,
     /// producing `Some(elem)`, or `None` when empty. On a non-empty pop this
@@ -223,10 +226,13 @@ pub enum InstrKind {
         some_variant: u32,
         none_variant: u32,
     },
-    /// `seq[index] = value` — bounds-checked element write.
+    /// `seq[index] = value` — bounds-checked element write. A non-empty
+    /// `fields` writes one copyable field, `seq[index].a.b = value` (ADR
+    /// 0219): no drop runs, since a copyable field has no destructor.
     SeqSet {
         seq: Place,
         index: ValueId,
+        fields: cave_sema::tast::FieldPath,
         value: ValueId,
     },
     /// `swap(seq, a, b)` (ADR 0176) — exchange elements `a` and `b`; both are

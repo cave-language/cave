@@ -845,6 +845,27 @@ fn receiver_start(file: &File, dot: usize) -> Option<usize> {
     }
 }
 
+/// Whether the file declares a function `name` (`fn name`).
+fn defines_fn(file: &File, name: &str) -> bool {
+    (1..file.tokens.len())
+        .any(|i| matches!(file.kind(i - 1), Some(K::Fn)) && file.ident(i) == Some(name))
+}
+
+/// Whether the parentheses `open..close` hold a `,` outside any nested
+/// bracket (more than one argument).
+fn has_top_level_comma(file: &File, open: usize, close: usize) -> bool {
+    let mut depth = 0i32;
+    for i in open + 1..close {
+        match file.kind(i) {
+            Some(K::LParen | K::LBracket | K::LBrace) => depth += 1,
+            Some(K::RParen | K::RBracket | K::RBrace) => depth -= 1,
+            Some(K::Comma) if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// `recv.f(` where the field token `f` is at `field`.
 fn method_refinement(file: &File, field: usize) -> Option<Refined> {
     let name = file.ident(field)?;
@@ -868,6 +889,25 @@ fn method_refinement(file: &File, field: usize) -> Option<Refined> {
         ),
         "iter_mut" if close == open + 1 => format!(
             "Cave has no iterators; to change each element, write `for x in &mut {receiver}` and assign `*x = ...`"
+        ),
+        // Other languages' names for a built-in: name the built-in, not a
+        // function `append` that does not exist.
+        // The receiver's type is not known here, so the advice is
+        // conditional; and a program with its own function of that name
+        // gets the general advice (review of 06cf971).
+        "append" | "push_back" | "add"
+            if close > open + 1
+                && !has_top_level_comma(file, open, close)
+                && file.same_line(file.tokens[open].span, file.tokens[close].span)
+                && !defines_fn(file, name) =>
+        {
+            let arg = file.text(file.tokens[open + 1].span.to(file.tokens[close - 1].span));
+            format!(
+                "Cave has no method calls; if `{receiver}` is a sequence or `bytes`, append with the built-in `push`: `push({receiver}, {arg})`"
+            )
+        }
+        "length" | "size" | "count" if close == open + 1 && !defines_fn(file, name) => format!(
+            "Cave has no method calls; if `{receiver}` is a sequence, `bytes` or `str`, its length is the built-in `len`: `len({receiver})`"
         ),
         _ => format!(
             "Cave has no method calls; call `{name}` as a function and pass `{receiver}` as an argument"

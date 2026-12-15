@@ -7,6 +7,7 @@
 //! cave build <file.cave> [options]    Compile to a native executable.
 //! cave run   <file.cave> [options]    Compile and run; forwards the exit code.
 //! cave explain <CODE> [--json]        Explain a diagnostic code (e.g. E0001).
+//! cave fmt [--check] <file.cave>...  Canonical indentation (ADR 0230).
 //! cave --version | --help
 //! ```
 //!
@@ -196,6 +197,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         "ir" => cmd_ir(&args[1..]),
         "analyze" => cmd_analyze(&args[1..]),
         "explain" => cmd_explain(&args[1..]),
+        "fmt" => cmd_fmt(&args[1..]),
         "capabilities" => cmd_capabilities(&args[1..]),
         "search" => cmd_search_dispatch(&args[1..]),
         other => Err(format!(
@@ -263,6 +265,8 @@ fn help_text() -> String {
          resolve the alias in the scope of the\n                                   \
          module with this --workspace id\n    \
          explain <CODE> [--json]        Explain a diagnostic code (e.g. E0001)\n    \
+         fmt [--check] <file.cave>...   Re-indent and trim whitespace (never moves\n                                   \
+         a token; --check lists files and exits 1)\n    \
          capabilities [--json]          List the agent-facing queries, their\n                                   \
          schema versions, and repair limits\n    \
          search [--symbol n] [--package n] <manifest.json>...\n                                   \
@@ -345,6 +349,11 @@ struct Frontend {
     /// Spans of generic functions and enums in user sources: their bodies are
     /// checked only when instantiated, so no edit inside one is certified.
     generic_spans: Vec<cave_diagnostics::Span>,
+    /// A missing `use std::Option`/`Result` reported once: the diagnostic
+    /// carrying its import fix, and the file's other symptoms of it. They
+    /// are dropped only when re-checking with the import adds no error (see
+    /// `validate_fixes`).
+    import_symptoms: Vec<(SymptomKey, Vec<SymptomKey>)>,
     diags: Diagnostics,
     sm: SourceMap,
     /// C source for built-in modules' foreign shims (ADR 0026), appended to the
@@ -368,6 +377,14 @@ struct Frontend {
     /// Every module this load reached, in load order, and every import binding
     /// (ADR 0096): the facts `analyze --workspace` reports.
     workspace: Workspace,
+    /// Every constant whose own check succeeded, by qualified name (ADR
+    /// 0234): what `analyze --inspect m::NAME` reports.
+    consts: Vec<cave_sema::CheckedConst>,
+    /// The linker's resolution of each constant use, by span (ADR 0234):
+    /// a named array length (ADR 0241) included.
+    const_refs: Vec<(cave_diagnostics::Span, String)>,
+    /// Every constant declaration after linking: qualified name and `pub`.
+    const_decls: Vec<(String, bool)>,
 }
 
 /// The modules one load of a program reached and how each alias was bound.
@@ -678,13 +695,21 @@ fn literal_edit_is_token_exact(
     inserted && got == expected
 }
 
+/// A diagnostic's identity across passes: code, primary span, message.
+type SymptomKey = (String, cave_diagnostics::Span, String);
+
+fn symptom_key(d: &cave_diagnostics::Diagnostic) -> SymptomKey {
+    (d.id.0.to_string(), d.primary, d.message.clone())
+}
+
 fn add_missing_std_import_repairs(
     diags: &mut cave_diagnostics::Diagnostics,
     sm: &SourceMap,
     scopes: &[(u32, [bool; 2])],
-) {
+) -> Vec<(SymptomKey, Vec<SymptomKey>)> {
     use cave_diagnostics::{codes, Edit, Fix, Span};
     let mut items = std::mem::take(diags).into_vec();
+    let mut groups = Vec::new();
     for &(base, allowed) in scopes {
         for (index, name) in ["Option", "Result"].iter().enumerate() {
             if !allowed[index] {
@@ -750,8 +775,24 @@ fn add_missing_std_import_repairs(
                         });
                     generic || unknown_type || unknown_enum || path || missing_module
                 })
-                .min_by_key(|(_, d)| (d.primary.start, d.primary.end))
-                .map(|(i, _)| i);
+                .map(|(i, d)| (i, (d.primary.start, d.primary.end)))
+                .collect::<Vec<_>>();
+            // The first carries the note and fix; the others are recorded as
+            // the same mistake (a Sonnet evaluation, 2026-12-14: one
+            // `use std::Option` missing from a module gave E0311 and five
+            // E0601), to be dropped if the import alone removes them.
+            let first = candidate.iter().min_by_key(|(_, at)| *at).map(|&(i, _)| i);
+            if let Some(f) = first {
+                let others: Vec<SymptomKey> = candidate
+                    .iter()
+                    .filter(|&&(i, _)| i != f)
+                    .map(|&(i, _)| symptom_key(&items[i]))
+                    .collect();
+                if !others.is_empty() {
+                    groups.push((f, others));
+                }
+            }
+            let candidate = first;
             if let Some(i) = candidate {
                 items[i]
                     .notes
@@ -766,9 +807,15 @@ fn add_missing_std_import_repairs(
             }
         }
     }
+    // Keys after the fixes are attached (the fix is not part of the key).
+    let groups = groups
+        .into_iter()
+        .map(|(f, others)| (symptom_key(&items[f]), others))
+        .collect();
     for item in items {
         diags.push(item);
     }
+    groups
 }
 
 /// Run the front end. A program that trips a foreign-syntax rule (`elif`,
@@ -864,6 +911,36 @@ fn validate_fixes(
             _ => None,
         };
         verdicts.push(verdict);
+    }
+    // A missing std import's other symptoms in the file: dropped when the
+    // import's re-check added no error (verdict `Some`: every error after
+    // it was already reported), so the import explains them all and no
+    // real error waits behind it (review of da7334e).
+    let mut drop: Vec<SymptomKey> = Vec::new();
+    for (fixed, others) in &fe.import_symptoms {
+        let explained = items
+            .iter()
+            .zip(&verdicts)
+            .any(|(d, v)| v.is_some() && symptom_key(d) == *fixed);
+        if explained {
+            // Never the carrier itself (an identical duplicate of it would
+            // otherwise remove the one with the note and fix).
+            drop.extend(others.iter().filter(|k| *k != fixed).cloned());
+        }
+    }
+    if !drop.is_empty() {
+        let mut kept_items = Vec::with_capacity(items.len());
+        let mut kept_verdicts = Vec::with_capacity(items.len());
+        for (d, v) in items.into_iter().zip(verdicts) {
+            if let Some(i) = drop.iter().position(|k| *k == symptom_key(&d)) {
+                drop.remove(i);
+            } else {
+                kept_items.push(d);
+                kept_verdicts.push(v);
+            }
+        }
+        items = kept_items;
+        verdicts = kept_verdicts;
     }
     // The edits of the chosen fixes in report order, identical edits once.
     let union_of = |chosen: &[usize]| {
@@ -1299,6 +1376,7 @@ fn frontend_with(
                 return Ok(Frontend {
                     program: None,
                     generic_spans: Vec::new(),
+                    import_symptoms: Vec::new(),
                     diags,
                     sm: SourceMap::new(path.display().to_string(), prefix),
                     support_c: String::new(),
@@ -1307,6 +1385,9 @@ fn frontend_with(
                     requires_tls: false,
                     requires_libcrypto: false,
                     workspace: Workspace::default(),
+                    consts: Vec::new(),
+                    const_refs: Vec::new(),
+                    const_decls: Vec::new(),
                 });
             }
         };
@@ -1699,6 +1780,7 @@ fn frontend_with(
                 return Ok(Frontend {
                     program: None,
                     generic_spans: Vec::new(),
+                    import_symptoms: Vec::new(),
                     diags,
                     sm,
                     support_c,
@@ -1707,6 +1789,9 @@ fn frontend_with(
                     requires_tls,
                     requires_libcrypto,
                     workspace,
+                    consts: Vec::new(),
+                    const_refs: Vec::new(),
+                    const_decls: Vec::new(),
                 });
             }
         };
@@ -1883,8 +1968,14 @@ fn frontend_with(
     }
 
     workspace.imports.sort();
-    let module = cave_sema::check_module(&combined, &mut diags);
-    add_missing_std_import_repairs(&mut diags, &sm, &repair_scopes);
+    let (module, consts) = cave_sema::check_module_with_consts(&combined, &mut diags);
+    let const_refs = combined.const_refs.clone();
+    let const_decls: Vec<(String, bool)> = combined
+        .consts
+        .iter()
+        .map(|c| (c.name.clone(), c.is_pub))
+        .collect();
+    let import_symptoms = add_missing_std_import_repairs(&mut diags, &sm, &repair_scopes);
     add_string_literal_binding_repairs(&mut diags, &sm);
     add_else_join_repairs(&mut diags, &sm);
     withhold_var_edits_for_references(&mut diags, &sm);
@@ -1968,6 +2059,7 @@ fn frontend_with(
     Ok(Frontend {
         program,
         generic_spans,
+        import_symptoms,
         diags,
         sm,
         support_c,
@@ -1976,6 +2068,9 @@ fn frontend_with(
         requires_tls,
         requires_libcrypto,
         workspace,
+        consts,
+        const_refs,
+        const_decls,
     })
 }
 
@@ -2434,20 +2529,6 @@ const BUILD_OPTIONS: &[&str] = &[
     "--release",
 ];
 
-fn edit_distance(a: &str, b: &str) -> usize {
-    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.iter().enumerate() {
-        let mut cur = vec![i + 1];
-        for (j, cb) in b.iter().enumerate() {
-            let sub = prev[j] + usize::from(ca != cb);
-            cur.push(sub.min(prev[j + 1] + 1).min(cur[j] + 1));
-        }
-        prev = cur;
-    }
-    prev[b.len()]
-}
-
 /// For "unknown option `X`": the one accepted option at the smallest edit
 /// distance, when that distance is 1 or 2, at most a third of `X`'s length,
 /// and no other option ties. A fact
@@ -2457,21 +2538,8 @@ fn nearest_option_note(err: &str, extra: &[&str]) -> Option<String> {
     if bad.contains('=') {
         return None;
     }
-    let mut best: Vec<(usize, &str)> = BUILD_OPTIONS
-        .iter()
-        .chain(extra)
-        .map(|o| (edit_distance(bad, o), *o))
-        // Close relative to its length, so `-v` is not "near" `-o`.
-        .filter(|(d, _)| *d <= 2 && 3 * d <= bad.chars().count())
-        .collect();
-    best.sort();
-    match best.as_slice() {
-        [(d, o)] => Some((*d, *o)),
-        [(d, o), (d2, _), ..] if d < d2 => Some((*d, *o)),
-        _ => None,
-    }
-    .map(|(d, o)| {
-        let edits = if d == 1 { "one edit" } else { "two edits" };
+    cave_diagnostics::nearest_name(bad, BUILD_OPTIONS.iter().chain(extra).copied()).map(|(d, o)| {
+        let edits = cave_diagnostics::edits_phrase(d);
         format!("note: the nearest compiler option is `{o}`, {edits} away")
     })
 }
@@ -2555,9 +2623,59 @@ fn cmd_run(args: &[String], program_args: &[OsString]) -> Result<ExitCode, Strin
         .args(program_args)
         .status()
         .map_err(|e| format!("failed to run `{}`: {e}", exe_path.display()))?;
-    // Forward the program's exit code (TempDir cleans up on drop).
+    // Forward the program's exit code (TempDir cleans up on drop). A death
+    // by a signal is still 134, and is now named (ADR 0231).
+    // `SIGPIPE` (its output was closed, as in `cave run x.cave | head -1`)
+    // stays silent, as before.
+    if let Some(why) = signal_death(&status).filter(|w| !w.contains("(SIGPIPE)")) {
+        eprintln!("cave: the program was {why}");
+    }
     let code = status.code().unwrap_or(134);
     Ok(ExitCode::from(code.clamp(0, 255) as u8))
+}
+
+/// For a program that a signal killed: which one and, for `SIGSEGV`, what
+/// causes it (ADR 0231).
+fn signal_death(status: &std::process::ExitStatus) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal().map(describe_signal)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
+}
+
+fn describe_signal(sig: i32) -> String {
+    let name = match sig {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        4 => "SIGILL",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        15 => "SIGTERM",
+        _ => "",
+    };
+    let mut s = if name.is_empty() {
+        format!("killed by signal {sig}")
+    } else {
+        format!("killed by signal {sig} ({name})")
+    };
+    if sig == 11 {
+        s.push_str(
+            ": a stack overflow causes this (recursion too deep, or a local fixed array \
+             too large for the stack; ADR 0224), and so can a fault in C code \
+             (`extern \"C\"` or a C library std uses)",
+        );
+    }
+    s
 }
 
 /// `cave test <file.cave> [--filter TEXT] [--timeout SECS] [build options]`
@@ -2723,7 +2841,10 @@ fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
             Some(1) if *returns_bool => "FAILED (returned false)".to_string(),
             Some(134) => "FAILED (stopped: runtime error)".to_string(),
             Some(c) => format!("FAILED (exit {c})"),
-            None => "FAILED (killed by a signal)".to_string(),
+            None => match &outcome.signal {
+                Some(why) => format!("FAILED ({why})"),
+                None => "FAILED (killed by a signal)".to_string(),
+            },
         };
         println!("test {name} ... {verdict}");
         if verdict != "ok" {
@@ -2761,6 +2882,8 @@ fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
 
 struct TestOutcome {
     code: Option<i32>,
+    /// A description of the signal that killed the test, if one did.
+    signal: Option<String>,
     timed_out: bool,
     stdout: Captured,
     stderr: Captured,
@@ -2879,6 +3002,7 @@ fn run_one_test(exe: &Path, k: usize, timeout: std::time::Duration) -> Result<Te
     }
     Ok(TestOutcome {
         code: status.code(),
+        signal: signal_death(&status),
         timed_out,
         stdout,
         stderr,
@@ -3474,12 +3598,14 @@ fn inspect_symbol(
     dep_edges: &[(PathBuf, String, PathBuf)],
     json: bool,
 ) -> Result<ExitCode, String> {
-    let (src, file_display) = match resolve_module(entry, alias, deps, dep_edges) {
-        ModResolve::Found { src, binding } => (src, binding.canonical.display().to_string()),
+    let (src, binding) = match resolve_module(entry, alias, deps, dep_edges) {
+        ModResolve::Found { src, binding } => (src, binding),
         ModResolve::Unresolved { reason, detail } => {
             return emit_inspect_unresolved(symbol, reason, &detail, json);
         }
     };
+    let file_display = binding.canonical.display().to_string();
+    let load_path = module_load_path(alias, &binding);
     let mut diags = Diagnostics::new();
     let module = cave_syntax::parse(&src, &mut diags);
     if diags
@@ -3496,6 +3622,38 @@ fn inspect_symbol(
 
     let fingerprint = format!("fnv1a64:{}", fnv1a64_hex(src.as_bytes()));
 
+    // ADR 0241: as in the manifest, a public item whose type names a
+    // constant as an array length is not described yet.
+    let is_pub_item = module.functions.iter().any(|f| f.name == name && f.is_pub)
+        || module.externs.iter().any(|e| e.name == name && e.is_pub)
+        || module.structs.iter().any(|d| d.name == name && d.is_pub)
+        || module.enums.iter().any(|d| d.name == name && d.is_pub);
+    // ADR 0246: such an item is described with each length's checked
+    // value (`[u8; 4096]`), never the name; one whose length did not check
+    // is not described.
+    let named = is_pub_item && item_has_named_len(&module, name);
+    let lens = if named {
+        checked_module_consts(load_path.as_deref(), &src, deps, dep_edges).1
+    } else {
+        std::collections::HashMap::new()
+    };
+    let mode = LenMode::Checked(&lens);
+    if named {
+        let (_, _, _, unsupported) = collect_public_api_mode(&src, &module, &mode);
+        if unsupported.iter().any(|(n, _)| n == name) {
+            return emit_inspect_unresolved(
+                symbol,
+                "unsupported-item",
+                &format!(
+                    "`{name}` in module `{alias}` has a type that uses a constant as an array length (ADR 0241) whose value did not check; `cave check` on that module reports why"
+                ),
+                json,
+            );
+        }
+    }
+    // Every type renders here: an item whose length did not check returned.
+    let rt = |t: &cave_syntax::ast::TypeExpr| render_type(&src, t, &mode).unwrap_or_default();
+
     if let Some(f) = module.functions.iter().find(|f| f.name == name) {
         if !f.is_pub {
             return emit_inspect_unresolved(
@@ -3509,9 +3667,9 @@ fn inspect_symbol(
         let params: Vec<(String, String)> = f
             .params
             .iter()
-            .map(|p| (p.name.clone(), span_src(&src, p.ty.span)))
+            .map(|p| (p.name.clone(), rt(&p.ty)))
             .collect();
-        let ret = f.ret.as_ref().map(|r| span_src(&src, r.span));
+        let ret = f.ret.as_ref().map(rt);
         let sig = render_signature("fn", name, &generics, &params, ret.as_deref(), None);
         return emit_inspect_fn(
             symbol,
@@ -3540,9 +3698,9 @@ fn inspect_symbol(
         let params: Vec<(String, String)> = e
             .params
             .iter()
-            .map(|p| (p.name.clone(), span_src(&src, p.ty.span)))
+            .map(|p| (p.name.clone(), rt(&p.ty)))
             .collect();
-        let ret = e.ret.as_ref().map(|r| span_src(&src, r.span));
+        let ret = e.ret.as_ref().map(rt);
         let sig = render_signature("fn", name, &[], &params, ret.as_deref(), Some(&e.abi));
         return emit_inspect_fn(
             symbol,
@@ -3573,7 +3731,7 @@ fn inspect_symbol(
         let fields: Vec<(String, String)> = s
             .fields
             .iter()
-            .map(|fd| (fd.name.clone(), span_src(&src, fd.ty.span)))
+            .map(|fd| (fd.name.clone(), rt(&fd.ty)))
             .collect();
         // A generic struct (ADR 0182) lists its type parameters, as an enum
         // does; a non-generic struct's result is unchanged.
@@ -3615,12 +3773,7 @@ fn inspect_symbol(
         let variants: Vec<(String, Vec<String>)> = e
             .variants
             .iter()
-            .map(|v| {
-                (
-                    v.name.clone(),
-                    v.fields.iter().map(|t| span_src(&src, t.span)).collect(),
-                )
-            })
+            .map(|v| (v.name.clone(), v.fields.iter().map(rt).collect()))
             .collect();
         let type_params: Vec<String> = e.type_params.iter().map(|p| p.name.clone()).collect();
         return emit_inspect_type(
@@ -3641,6 +3794,53 @@ fn inspect_symbol(
         );
     }
 
+    // A public constant (ADR 0234) is described by the checker's type and
+    // computed value, never by its source text; one whose value did not
+    // check has no value to report.
+    if let Some(c) = module.consts.iter().find(|c| c.name == name) {
+        return if c.is_pub {
+            let (checked, _) = checked_module_consts(load_path.as_deref(), &src, deps, dep_edges);
+            let repeated = module.consts.iter().filter(|k| k.name == name).count() > 1;
+            match checked.iter().find(|k| k.name == name && !repeated) {
+                Some(k) => {
+                    let (line, col) = offset_line_col(&src, c.name_span.start);
+                    let value = const_value_text(&k.value);
+                    if json {
+                        println!(
+                            "{{\"schema_version\":{INSPECT_SCHEMA_VERSION},\"query\":\"{}\",\"resolved\":true,\"kind\":\"const\",\"module\":\"{}\",\"source_fingerprint\":\"{fingerprint}\",\"type\":\"{}\",\"value\":\"{}\",{},\"defined_at\":{{\"file\":\"{}\",\"line\":{line},\"col\":{col}}}}}",
+                            json_escape(symbol),
+                            json_escape(alias),
+                            json_escape(&k.ty),
+                            json_escape(&value),
+                            doc_json(&src, line, col),
+                            json_escape(&file_display),
+                        );
+                    } else {
+                        println!("{symbol}  (public const)");
+                        println!("  const {name}: {} = {value}", k.ty);
+                        print_doc_human(&src, line, col);
+                        println!("  defined at  {file_display}:{line}:{col}");
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                None => emit_inspect_unresolved(
+                    symbol,
+                    "not-checked",
+                    &format!(
+                        "`{name}` in module `{alias}` is a public constant whose value did not check; `cave check` on that module reports why"
+                    ),
+                    json,
+                ),
+            }
+        } else {
+            emit_inspect_unresolved(
+                symbol,
+                "not-public",
+                &format!("`{name}` in module `{alias}` is defined but not `pub`"),
+                json,
+            )
+        };
+    }
     emit_inspect_unresolved(
         symbol,
         "not-found",
@@ -4060,6 +4260,126 @@ fn emit_inspect_fn(
     Ok(ExitCode::SUCCESS)
 }
 
+/// The `--export` reason for a public constant (ADR 0234). `--inspect` of a
+/// module replaces it with the checked constant.
+const CONST_NOT_IN_MANIFEST: &str =
+    "a public constant (ADR 0234) is not yet described by the API manifest";
+
+/// A public constant as the checker computed it (ADR 0234): its bare name,
+/// checked type (as Cave writes it) and value.
+struct InspectConst {
+    name: String,
+    ty: String,
+    value: cave_sema::ConstValue,
+}
+
+/// The path a build loads module `alias` from: its selected package root
+/// and entry, not the canonical (symlink-resolved) file, so a symlinked
+/// module keeps the importer-side directory and name its imports resolve
+/// from. `None` for a built-in module, which has no file.
+fn module_load_path(alias: &str, binding: &ModBinding) -> Option<PathBuf> {
+    if builtin_module_source(alias).is_some() {
+        return None;
+    }
+    Some(binding.root.join(&binding.entry))
+}
+
+/// The constants of the module loaded from `module_file` whose own check
+/// succeeded, by bare name. The module is loaded as an entry with the
+/// caller's bindings, so its imports resolve as a build resolves them (the
+/// scoped `--dep-edge` keys are the importer's directory) and a constant
+/// that uses another module's constant gets that constant's value. Errors
+/// elsewhere in the module do not hide a constant that checked. A built-in
+/// module (`None`) has none.
+///
+/// Also the checked value of each constant the module uses as an array
+/// length (ADR 0241), by the start of the name's span in the module's
+/// source: a constant of an integer type whose value is a valid length,
+/// declared once, and the module's own or `pub` (a private import is
+/// E0602, so its length is not described).
+///
+/// `expected_src` is the source the caller parsed: if the file changed
+/// before it was loaded again, nothing is reported, so spans and values
+/// always describe one snapshot.
+fn checked_module_consts(
+    module_file: Option<&Path>,
+    expected_src: &str,
+    deps: &[(String, PathBuf)],
+    dep_edges: &[(PathBuf, String, PathBuf)],
+) -> (Vec<InspectConst>, std::collections::HashMap<u32, u64>) {
+    let mut lens = std::collections::HashMap::new();
+    let Some(module_file) = module_file else {
+        return (Vec::new(), lens);
+    };
+    let Ok(fe) = frontend_with(module_file, deps, dep_edges, None) else {
+        return (Vec::new(), lens);
+    };
+    let Some(entry) = fe
+        .workspace
+        .modules
+        .iter()
+        .find(|m| m.resolved_by == "entry")
+    else {
+        return (Vec::new(), lens);
+    };
+    if entry.src != expected_src {
+        return (Vec::new(), lens);
+    }
+    let own = format!("{}::", entry.qual);
+    // The entry's spans start at 0; another module's start past its end.
+    for (span, q) in &fe.const_refs {
+        if span.end as usize > entry.src.len() {
+            continue;
+        }
+        let mut decls = fe.const_decls.iter().filter(|(n, _)| n == q);
+        let usable = match (decls.next(), decls.next()) {
+            (Some((_, is_pub)), None) => *is_pub || q.starts_with(&own),
+            _ => false,
+        };
+        if !usable {
+            continue;
+        }
+        let value = fe
+            .consts
+            .iter()
+            .find(|c| c.name == *q)
+            .and_then(|c| match c.value {
+                cave_sema::ConstValue::Int(n) if (1..=4_294_967_295).contains(&n) => Some(n as u64),
+                _ => None,
+            });
+        if let Some(n) = value {
+            lens.insert(span.start, n);
+        }
+    }
+    let prefix = format!("{}::", entry.qual);
+    let consts = fe
+        .consts
+        .iter()
+        .filter_map(|c| {
+            let name = c.name.strip_prefix(&prefix)?;
+            if name.contains("::") {
+                return None;
+            }
+            Some(InspectConst {
+                name: name.to_string(),
+                ty: c.ty.to_string(),
+                value: c.value,
+            })
+        })
+        .collect();
+    (consts, lens)
+}
+
+/// A constant's value as `print` writes it: an integer in decimal, `true`
+/// or `false`, an `f64` in its shortest round-trip form (ADR 0195).
+fn const_value_text(v: &cave_sema::ConstValue) -> String {
+    match *v {
+        cave_sema::ConstValue::Int(n) => n.to_string(),
+        cave_sema::ConstValue::Bool(b) => b.to_string(),
+        cave_sema::ConstValue::Float(bits) => cave_ir::interp::fmt_f64(f64::from_bits(bits)),
+    }
+}
+
 fn emit_inspect_unresolved(
     symbol: &str,
     reason: &str,
@@ -4120,12 +4440,14 @@ fn inspect_module(
     dep_edges: &[(PathBuf, String, PathBuf)],
     json: bool,
 ) -> Result<ExitCode, String> {
-    let (src, file_display) = match resolve_module(entry, alias, deps, dep_edges) {
-        ModResolve::Found { src, binding } => (src, binding.canonical.display().to_string()),
+    let (src, binding) = match resolve_module(entry, alias, deps, dep_edges) {
+        ModResolve::Found { src, binding } => (src, binding),
         ModResolve::Unresolved { reason, detail } => {
             return emit_inspect_unresolved(alias, reason, &detail, json);
         }
     };
+    let file_display = binding.canonical.display().to_string();
+    let load_path = module_load_path(alias, &binding);
     let mut diags = Diagnostics::new();
     let module = cave_syntax::parse(&src, &mut diags);
     if diags
@@ -4141,7 +4463,55 @@ fn inspect_module(
     }
 
     let fingerprint = format!("fnv1a64:{}", fnv1a64_hex(src.as_bytes()));
-    let (funcs, structs, enums, unsupported) = collect_public_api(&src, &module);
+    // The module is checked only when it has a public constant or a public
+    // item with a named array length (ADR 0246).
+    let named = module
+        .functions
+        .iter()
+        .filter(|f| f.is_pub)
+        .map(|f| &f.name)
+        .chain(module.externs.iter().filter(|e| e.is_pub).map(|e| &e.name))
+        .chain(module.structs.iter().filter(|d| d.is_pub).map(|d| &d.name))
+        .chain(module.enums.iter().filter(|d| d.is_pub).map(|d| &d.name))
+        .any(|n| item_has_named_len(&module, n));
+    let has_consts = module.consts.iter().any(|c| c.is_pub);
+    let (checked, lens) = if named || has_consts {
+        checked_module_consts(load_path.as_deref(), &src, deps, dep_edges)
+    } else {
+        (Vec::new(), std::collections::HashMap::new())
+    };
+    let (funcs, structs, enums, mut unsupported) =
+        collect_public_api_mode(&src, &module, &LenMode::Checked(&lens));
+    // Public constants (ADR 0234), by the checker's type and value; one
+    // whose value did not check stays unsupported, with that reason.
+    let mut consts: Vec<(InspectConst, u32, u32)> = Vec::new();
+    if has_consts {
+        unsupported.retain(|(_, r)| r != CONST_NOT_IN_MANIFEST);
+        for c in module.consts.iter().filter(|c| c.is_pub) {
+            // A repeated name is E0201: neither declaration is described.
+            let repeated = module.consts.iter().filter(|k| k.name == c.name).count() > 1;
+            match checked.iter().find(|k| k.name == c.name && !repeated) {
+                Some(k) => {
+                    let (line, col) = offset_line_col(&src, c.name_span.start);
+                    consts.push((
+                        InspectConst {
+                            name: k.name.clone(),
+                            ty: k.ty.clone(),
+                            value: k.value,
+                        },
+                        line,
+                        col,
+                    ));
+                }
+                None => unsupported.push((
+                    c.name.clone(),
+                    "a public constant whose value did not check".into(),
+                )),
+            }
+        }
+        consts.sort_by(|a, b| a.0.name.cmp(&b.0.name).then(a.1.cmp(&b.1)));
+        unsupported.sort();
+    }
     emit_inspect_module(
         alias,
         &file_display,
@@ -4150,6 +4520,7 @@ fn inspect_module(
         &funcs,
         &structs,
         &enums,
+        &consts,
         &unsupported,
         json,
     );
@@ -4165,10 +4536,130 @@ type PublicApi = (
     Vec<(String, String)>,
 );
 
+/// Whether a type names a constant as an array length (ADR 0241). Such a
+/// type is rendered from source as `[u8; LEN]`, which hides the length (and
+/// may name a private constant), so the item is not described yet.
+fn named_len(t: &cave_syntax::ast::TypeExpr) -> bool {
+    use cave_syntax::ast::TypeExprKind;
+    match &t.kind {
+        TypeExprKind::ArrayNamed(..) => true,
+        TypeExprKind::Array(e, _) | TypeExprKind::Seq(e) => named_len(e),
+        TypeExprKind::Ref { inner, .. } => named_len(inner),
+        TypeExprKind::App { base, args } => named_len(base) || args.iter().any(named_len),
+        TypeExprKind::Name(_) | TypeExprKind::Qualified { .. } => false,
+    }
+}
+
+/// Whether public item `name` of `module` has a type with a named array
+/// length (ADR 0241).
+fn item_has_named_len(module: &cave_syntax::ast::Module, name: &str) -> bool {
+    let sig = |params: &[cave_syntax::ast::Param], ret: &Option<cave_syntax::ast::TypeExpr>| {
+        params.iter().any(|p| named_len(&p.ty)) || ret.as_ref().is_some_and(named_len)
+    };
+    module
+        .functions
+        .iter()
+        .any(|f| f.name == name && sig(&f.params, &f.ret))
+        || module
+            .externs
+            .iter()
+            .any(|e| e.name == name && sig(&e.params, &e.ret))
+        || module
+            .structs
+            .iter()
+            .any(|d| d.name == name && d.fields.iter().any(|fd| named_len(&fd.ty)))
+        || module
+            .enums
+            .iter()
+            .any(|d| d.name == name && d.variants.iter().any(|v| v.fields.iter().any(named_len)))
+}
+
 /// Collect a module's public functions, structs, and enums from its parsed AST,
 /// in deterministic order (each category sorted by name; fields/variants in
 /// declaration order). Shared by `inspect alias` and the exported API manifest.
 fn collect_public_api(src: &str, module: &cave_syntax::ast::Module) -> PublicApi {
+    collect_public_api_mode(src, module, &LenMode::Unsupported)
+}
+
+/// How the API collector renders a type that names a constant as an array
+/// length (ADR 0241).
+enum LenMode<'a> {
+    /// The item is listed as unsupported, so `api-diff` refuses instead of
+    /// missing a changed length (the manifest).
+    Unsupported,
+    /// As written (`[u8; LEN]`): for reading (the context bundle, the
+    /// workspace graph), never for a manifest that `api-diff` compares.
+    AsWritten,
+    /// With each length replaced by its checked value (`[u8; 4096]`), from
+    /// the length's span start (`checked_lengths`); an item with a length
+    /// not in the map is listed as unsupported (`--inspect`, ADR 0246).
+    Checked(&'a std::collections::HashMap<u32, u64>),
+}
+
+/// A type, under `mode` for a named array length (ADR 0241): `None` when
+/// the item cannot be described (see `LenMode`). A type with no named
+/// length is as written; one with a named length is rendered from its
+/// syntax with each length's checked value (`[u8; 4096]`), so no comment
+/// or name from the source survives.
+fn render_type(src: &str, t: &cave_syntax::ast::TypeExpr, mode: &LenMode) -> Option<String> {
+    if !named_len(t) {
+        return Some(span_src(src, t.span));
+    }
+    match mode {
+        LenMode::Unsupported => None,
+        LenMode::AsWritten => Some(span_src(src, t.span)),
+        LenMode::Checked(lens) => checked_type_text(t, lens),
+    }
+}
+
+/// `t` in canonical form, each named array length replaced by its checked
+/// value from `lens` (by the name's span start); `None` if one is missing.
+fn checked_type_text(
+    t: &cave_syntax::ast::TypeExpr,
+    lens: &std::collections::HashMap<u32, u64>,
+) -> Option<String> {
+    use cave_syntax::ast::TypeExprKind;
+    Some(match &t.kind {
+        TypeExprKind::Name(n) => n.clone(),
+        TypeExprKind::Qualified { module, name } => format!("{module}::{name}"),
+        TypeExprKind::App { base, args } => {
+            let args: Option<Vec<String>> =
+                args.iter().map(|a| checked_type_text(a, lens)).collect();
+            format!("{}<{}>", checked_type_text(base, lens)?, args?.join(", "))
+        }
+        TypeExprKind::Array(e, n) => format!("[{}; {n}]", checked_type_text(e, lens)?),
+        TypeExprKind::ArrayNamed(e, _, span) => {
+            format!(
+                "[{}; {}]",
+                checked_type_text(e, lens)?,
+                lens.get(&span.start)?
+            )
+        }
+        TypeExprKind::Seq(e) => format!("[{}]", checked_type_text(e, lens)?),
+        TypeExprKind::Ref { mutable, inner } => format!(
+            "&{}{}",
+            if *mutable { "mut " } else { "" },
+            checked_type_text(inner, lens)?
+        ),
+    })
+}
+
+/// `collect_public_api` with an explicit `LenMode` for types that name a
+/// constant as an array length (ADR 0241).
+fn collect_public_api_mode(
+    src: &str,
+    module: &cave_syntax::ast::Module,
+    mode: &LenMode,
+) -> PublicApi {
+    let named_len_reason = match mode {
+        LenMode::Checked(_) => {
+            "a type uses a constant as an array length (ADR 0241) whose value did not check"
+        }
+        _ => {
+            "a type uses a constant as an array length (ADR 0241), not yet described by the API manifest"
+        }
+    };
+    let ty = |t: &cave_syntax::ast::TypeExpr| render_type(src, t, mode);
     let ix = LineIndex::new(src);
     let mut funcs: Vec<ApiFn> = Vec::new();
     let mut structs: Vec<ApiStruct> = Vec::new();
@@ -4176,12 +4667,17 @@ fn collect_public_api(src: &str, module: &cave_syntax::ast::Module) -> PublicApi
     let mut unsupported: Vec<(String, String)> = Vec::new();
 
     for f in module.functions.iter().filter(|f| f.is_pub) {
-        let params: Vec<(String, String)> = f
+        let params: Option<Vec<(String, String)>> = f
             .params
             .iter()
-            .map(|p| (p.name.clone(), span_src(src, p.ty.span)))
+            .map(|p| Some((p.name.clone(), ty(&p.ty)?)))
             .collect();
-        let ret = f.ret.as_ref().map(|r| span_src(src, r.span));
+        let ret = f.ret.as_ref().map(ty);
+        let (Some(params), None | Some(Some(_))) = (params, &ret) else {
+            unsupported.push((f.name.clone(), named_len_reason.into()));
+            continue;
+        };
+        let ret = ret.flatten();
         if params.iter().any(|(_, t)| t.is_empty()) || ret.as_deref() == Some("") {
             unsupported.push((
                 f.name.clone(),
@@ -4204,12 +4700,17 @@ fn collect_public_api(src: &str, module: &cave_syntax::ast::Module) -> PublicApi
         });
     }
     for e in module.externs.iter().filter(|e| e.is_pub) {
-        let params: Vec<(String, String)> = e
+        let params: Option<Vec<(String, String)>> = e
             .params
             .iter()
-            .map(|p| (p.name.clone(), span_src(src, p.ty.span)))
+            .map(|p| Some((p.name.clone(), ty(&p.ty)?)))
             .collect();
-        let ret = e.ret.as_ref().map(|r| span_src(src, r.span));
+        let ret = e.ret.as_ref().map(ty);
+        let (Some(params), None | Some(Some(_))) = (params, &ret) else {
+            unsupported.push((e.name.clone(), named_len_reason.into()));
+            continue;
+        };
+        let ret = ret.flatten();
         let sig = render_signature("fn", &e.name, &[], &params, ret.as_deref(), Some(&e.abi));
         let (line, col) = ix.line_col(e.name_span.start);
         funcs.push(ApiFn {
@@ -4224,11 +4725,15 @@ fn collect_public_api(src: &str, module: &cave_syntax::ast::Module) -> PublicApi
         });
     }
     for s in module.structs.iter().filter(|s| s.is_pub) {
-        let fields: Vec<(String, String)> = s
+        let fields: Option<Vec<(String, String)>> = s
             .fields
             .iter()
-            .map(|fd| (fd.name.clone(), span_src(src, fd.ty.span)))
+            .map(|fd| Some((fd.name.clone(), ty(&fd.ty)?)))
             .collect();
+        let Some(fields) = fields else {
+            unsupported.push((s.name.clone(), named_len_reason.into()));
+            continue;
+        };
         let (line, col) = ix.line_col(s.name_span.start);
         structs.push(ApiStruct {
             name: s.name.clone(),
@@ -4239,16 +4744,20 @@ fn collect_public_api(src: &str, module: &cave_syntax::ast::Module) -> PublicApi
         });
     }
     for en in module.enums.iter().filter(|e| e.is_pub) {
-        let variants: Vec<(String, Vec<String>)> = en
+        let variants: Option<Vec<(String, Vec<String>)>> = en
             .variants
             .iter()
             .map(|v| {
-                (
+                Some((
                     v.name.clone(),
-                    v.fields.iter().map(|t| span_src(src, t.span)).collect(),
-                )
+                    v.fields.iter().map(ty).collect::<Option<_>>()?,
+                ))
             })
             .collect();
+        let Some(variants) = variants else {
+            unsupported.push((en.name.clone(), named_len_reason.into()));
+            continue;
+        };
         let (line, col) = ix.line_col(en.name_span.start);
         enums.push(ApiEnum {
             name: en.name.clone(),
@@ -4257,6 +4766,12 @@ fn collect_public_api(src: &str, module: &cave_syntax::ast::Module) -> PublicApi
             line,
             col,
         });
+    }
+    // ADR 0234: public constants are not in the manifest schema yet. List
+    // each as unsupported, so `--export` says so and `api-diff` (which needs
+    // an empty `unsupported` array) refuses instead of missing a change.
+    for c in module.consts.iter().filter(|c| c.is_pub) {
+        unsupported.push((c.name.clone(), CONST_NOT_IN_MANIFEST.into()));
     }
     funcs.sort_by(|a, b| a.name.cmp(&b.name));
     structs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -4513,18 +5028,39 @@ fn run_workspace(
         if parsed {
             // Every `pub fn` name, including one whose signature cannot be
             // rendered (`--export` lists it as unsupported): this is a name list.
-            let (funcs, structs, enums, unsupported) = collect_public_api(&m.src, &ast);
+            // A named array length (ADR 0241) is rendered from source here; a
+            // public constant (ADR 0234), also unsupported, is not a function:
+            // it is listed under `constants`.
+            let (funcs, structs, enums, unsupported) =
+                collect_public_api_mode(&m.src, &ast, &LenMode::AsWritten);
             let mut fn_names: Vec<String> = funcs
                 .iter()
                 .map(|f| f.name.clone())
-                .chain(unsupported.into_iter().map(|(n, _)| n))
+                .chain(
+                    unsupported
+                        .into_iter()
+                        .map(|(n, _)| n)
+                        .filter(|n| !ast.consts.iter().any(|c| c.name == *n)),
+                )
                 .collect();
             fn_names.sort();
+            // Public constants (ADR 0234), by name; a private one is not
+            // listed (owner ruling at adoption, 2026-12-14).
+            let mut const_names: Vec<String> = ast
+                .consts
+                .iter()
+                .filter(|c| c.is_pub)
+                .map(|c| c.name.clone())
+                .collect();
+            // Sorted, and (as the other lists) not de-duplicated: a repeated
+            // name is E0201.
+            const_names.sort();
             o.push_str(&format!(
-                "\"public\":{{\"functions\":{},\"structs\":{},\"enums\":{}}}}}",
+                "\"public\":{{\"functions\":{},\"structs\":{},\"enums\":{},\"constants\":{}}}}}",
                 names(&mut fn_names.into_iter()),
                 names(&mut structs.iter().map(|s| s.name.clone())),
                 names(&mut enums.iter().map(|e| e.name.clone())),
+                names(&mut const_names.into_iter()),
             ));
         } else {
             o.push_str("\"public\":null}");
@@ -4563,6 +5099,10 @@ struct ContextShape<'a> {
     /// Qualified type paths (`module::Type`) the module's public API uses,
     /// sorted. The same on every page, so page planning counts it exactly.
     external: &'a [String],
+    /// Public items the bundle does not describe yet (a public constant,
+    /// ADR 0234; a signature that cannot be rendered), with the reason, in
+    /// the manifest's order. The same on every page; never paged.
+    undescribed: &'a [(String, String)],
 }
 
 /// The qualified type paths (`a::B`, `a::b::C`) written in the given type
@@ -4647,6 +5187,18 @@ impl ContextShape<'_> {
         } else {
             o.push_str(",\"external_how_to\":\"types defined in other modules, as written in this module; `complete` does not cover them. Resolve one in this module's scope: `--from <this module's --workspace id> --inspect <type>`\"");
         }
+        o.push_str(",\"undescribed\":[");
+        for (i, (n, r)) in self.undescribed.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            o.push_str(&format!(
+                "{{\"name\":\"{}\",\"reason\":\"{}\"}}",
+                json_escape(n),
+                json_escape(r)
+            ));
+        }
+        o.push(']');
         if complete {
             o.push_str(",\"how_to_request\":null");
         } else {
@@ -4777,7 +5329,67 @@ fn run_context(
             render_untrusted(&binding.canonical.display().to_string())
         ));
     }
-    let (funcs, structs, enums, _unsupported) = collect_public_api(&src, &module);
+    // For reading: a named array length (ADR 0241) is shown as written, and
+    // the item is also listed as undescribed, since the length's value is not
+    // given (owner ruling at adoption, 2026-12-14: the tooling limit stays
+    // explicit wherever an item is not described faithfully).
+    let (funcs, structs, enums, mut undescribed) =
+        collect_public_api_mode(&src, &module, &LenMode::AsWritten);
+    {
+        // Per item and kind: a struct and a function may share a name
+        // (review of e72ba1f), and only public items are shown.
+        let sig = |params: &[cave_syntax::ast::Param], ret: &Option<cave_syntax::ast::TypeExpr>| {
+            params.iter().any(|p| named_len(&p.ty)) || ret.as_ref().is_some_and(named_len)
+        };
+        let fn_named = |n: &str| {
+            module
+                .functions
+                .iter()
+                .any(|f| f.is_pub && f.name == n && sig(&f.params, &f.ret))
+                || module
+                    .externs
+                    .iter()
+                    .any(|e| e.is_pub && e.name == n && sig(&e.params, &e.ret))
+        };
+        let struct_named = |n: &str| {
+            module
+                .structs
+                .iter()
+                .any(|d| d.is_pub && d.name == n && d.fields.iter().any(|fd| named_len(&fd.ty)))
+        };
+        let enum_named = |n: &str| {
+            module.enums.iter().any(|d| {
+                d.is_pub && d.name == n && d.variants.iter().any(|v| v.fields.iter().any(named_len))
+            })
+        };
+        let mut shown: Vec<String> = funcs
+            .iter()
+            .map(|f| f.name.clone())
+            .filter(|n| fn_named(n))
+            .chain(
+                structs
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .filter(|n| struct_named(n)),
+            )
+            .chain(
+                enums
+                    .iter()
+                    .map(|e| e.name.clone())
+                    .filter(|n| enum_named(n)),
+            )
+            .collect();
+        shown.sort();
+        shown.dedup();
+        for n in shown {
+            undescribed.push((
+                n,
+                "shown as written: a type uses a constant as an array length (ADR 0241), \
+                 whose value is not described"
+                    .into(),
+            ));
+        }
+    }
     let (root, base) = context_binding_display(&binding);
     let fp = fnv1a64_hex(src.as_bytes());
 
@@ -4836,6 +5448,7 @@ fn run_context(
         total,
         offset,
         external: &external,
+        undescribed: &undescribed,
     };
     // `--budget` bounds the exact serialized response. Page selection and the
     // minimum-budget diagnostic share `plan`, so a reported minimum always succeeds.
@@ -4861,6 +5474,7 @@ fn emit_inspect_module(
     funcs: &[ApiFn],
     structs: &[ApiStruct],
     enums: &[ApiEnum],
+    consts: &[(InspectConst, u32, u32)],
     unsupported: &[(String, String)],
     json: bool,
 ) {
@@ -4964,6 +5578,19 @@ fn emit_inspect_module(
                 e.col
             ));
         }
+        o.push_str("],\"constants\":[");
+        for (i, (c, line, col)) in consts.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            o.push_str(&format!(
+                "{{\"name\":\"{}\",\"type\":\"{}\",\"value\":\"{}\",{},\"defined_at\":{{\"line\":{line},\"col\":{col}}}}}",
+                json_escape(&c.name),
+                json_escape(&c.ty),
+                json_escape(&const_value_text(&c.value)),
+                doc_json_in(&ix, *line, *col),
+            ));
+        }
         o.push_str("],\"unsupported\":[");
         for (i, (n, r)) in unsupported.iter().enumerate() {
             if i > 0 {
@@ -5026,6 +5653,17 @@ fn emit_inspect_module(
                     vs,
                     e.line,
                     e.col
+                );
+            }
+        }
+        if !consts.is_empty() {
+            println!("  constants:");
+            for (c, line, col) in consts {
+                println!(
+                    "    const {}: {} = {}  [{line}:{col}]",
+                    c.name,
+                    c.ty,
+                    const_value_text(&c.value)
                 );
             }
         }
@@ -5102,7 +5740,7 @@ fn cmd_capabilities(args: &[String]) -> Result<ExitCode, String> {
         o.push_str(&format!(
             "{{\"name\":\"explain\",\"schema_version\":{explain_schema},\"read_only\":true,\"summary\":\"Explain a buffer's memory placement; compare strategies.\",\"invoke\":\"quarry analyze --compiler <cave> --manifest <manifest> --explain FILE:LINE [--compare <strategy>] [--json]\"}}"
         ));
-        o.push_str("],\"repair_candidates\":{\"in\":\"check --json: each diagnostic's `fix` is null or {rationale, file, fingerprint, edits}\",\"condition\":\"a fix is kept only when the edited program has no errors, with that edit alone or with all offered edits together; so a program with an error that has no certified edit gets no edits at all; and no edit is offered inside a generic function or enum\",\"supported\":\"an unambiguous missing closing delimiter the parser expected, an E0202 local let-to-var replacement, a missing use std::Option or use std::Result import, a let mut-to-var replacement, binding a string literal passed where &str is expected (E0300/E0315) to a new name on the line before, joining an else on the line after the } closing its if block to that } (E0100) when only whitespace separates them, or an E0405 reborrow (&mut *r or &*r) of a reference name passed on\",\"delimiters\":[");
+        o.push_str("],\"repair_candidates\":{\"in\":\"check --json: each diagnostic's `fix` is null or {rationale, file, fingerprint, edits}\",\"condition\":\"a fix is kept only when the edited program has no errors, with that edit alone or with all offered edits together; so a program with an error that has no certified edit gets no edits at all; and no edit is offered inside a generic function or enum\",\"supported\":\"an unambiguous missing closing delimiter the parser expected, an E0202 local let-to-var replacement, a missing use std::Option or use std::Result import, a let mut-to-var replacement, binding a string literal passed where &str is expected (E0300/E0315) to a new name on the line before, joining an else on the line after the } closing its if block to that } (E0100) when only whitespace separates them, replacing the `=` after an if or while condition with `==` (E0100), or an E0405 reborrow (&mut *r or &*r) of a reference name passed on\",\"delimiters\":[");
         for (i, d) in delims.iter().enumerate() {
             if i > 0 {
                 o.push(',');
@@ -5406,7 +6044,6 @@ fn cmd_search(args: &[String]) -> Result<ExitCode, String> {
     }
 
     sort_search_hits(&mut hits);
-    unsupported.sort_by(|a, b| a.0.cmp(&b.0));
     println!(
         "{}",
         render_search_response(&want_symbol, &want_package, &hits, &unsupported)
@@ -6887,6 +7524,172 @@ fn cmd_verify(args: &[OsString]) -> Result<ExitCode, String> {
 
 const EXPLAIN_USAGE: &str = "usage: cave explain <CODE> [--json] | --list | --json";
 
+const FMT_USAGE: &str = "usage: cave fmt [--check] [--] <file.cave>...";
+
+/// `cave fmt` (ADR 0230): lay out each file canonically, changing only
+/// whitespace. `--check` changes nothing: it lists each file that would
+/// change on stdout and exits 1 if there is one. A file that cannot be
+/// formatted (it does not parse, cannot be read or written, or is a link
+/// or read-only) is left alone and reported on stderr, and the exit status
+/// is 2, so CI can tell "would change" from "failed".
+fn cmd_fmt(args: &[String]) -> Result<ExitCode, String> {
+    let mut check = false;
+    let mut files: Vec<&String> = Vec::new();
+    let mut options_done = false;
+    for a in args {
+        if !options_done && a == "--" {
+            options_done = true;
+        } else if !options_done && a == "--check" {
+            check = true;
+        } else if !options_done && a.starts_with('-') {
+            return Err(FMT_USAGE.into());
+        } else {
+            files.push(a);
+        }
+    }
+    if files.is_empty() {
+        return Err(FMT_USAGE.into());
+    }
+    let mut failed = false;
+    let mut differs = false;
+    for path in files {
+        let shown = render_untrusted(path);
+        match fmt_one(path, check) {
+            Ok(false) => {}
+            Ok(true) => {
+                differs = true;
+                if check {
+                    println!("{shown}");
+                }
+            }
+            Err(why) => {
+                eprintln!("cave fmt: {shown}: {why}; left unchanged");
+                failed = true;
+            }
+        }
+    }
+    Ok(if failed {
+        ExitCode::from(2)
+    } else if check && differs {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+/// Format one file; `Ok(true)` when it differs from its canonical layout
+/// (and, without `check`, was rewritten).
+fn fmt_one(path: &str, check: bool) -> Result<bool, String> {
+    use cave_syntax::fmt::{format_source, FmtError};
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err("is a symbolic link (name the file it points to)".into());
+    }
+    if !meta.is_file() {
+        return Err("not a regular file".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let src = String::from_utf8(bytes).map_err(|_| "not UTF-8".to_string())?;
+    let out = match format_source(&src) {
+        Ok(out) => out,
+        Err(FmtError::Syntax(n)) => return Err(format!("{n} syntax error(s) (see `cave check`)")),
+        Err(FmtError::CarriageReturn) => {
+            return Err("has carriage returns; Cave source uses `\\n` line ends".into())
+        }
+        Err(FmtError::TokensChanged) => {
+            return Err(
+                "internal error: the layout would change the tokens (please report this file)"
+                    .into(),
+            )
+        }
+    };
+    if out == src {
+        return Ok(false);
+    }
+    if check {
+        return Ok(true);
+    }
+    if meta.permissions().readonly() {
+        return Err("is read-only".into());
+    }
+    // A write bit for someone else is not enough: the rename only needs the
+    // directory, so ask whether this user may write the file itself (the
+    // open neither truncates nor changes it).
+    if std::fs::OpenOptions::new().write(true).open(path).is_err() {
+        return Err("is not writable by you".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err("has other hard links, which a rewrite would separate".into());
+        }
+    }
+    write_replacing(path, out.as_bytes(), &meta)?;
+    Ok(true)
+}
+
+/// Write `bytes` to a new file beside `path`, created exclusively (an
+/// existing file or link of that name is never opened) and readable only by
+/// this user until it is complete, give it the original's mode through the
+/// open file, then rename it over `path`, so an interrupted run never leaves
+/// a half-written source file. A file owned by another user is refused,
+/// since the new file would be this user's.
+fn write_replacing(path: &str, bytes: &[u8], meta: &std::fs::Metadata) -> Result<(), String> {
+    use std::io::Write;
+    let target = std::path::Path::new(path);
+    let dir = match target.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let base = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for attempt in 0..100u32 {
+        let tmp = dir.join(format!(".{base}.cave-fmt-{}-{attempt}", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        let fail = |e: String| {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match file.metadata() {
+                Ok(m) if m.uid() != meta.uid() => {
+                    return fail(
+                        "is owned by another user, and a rewrite would make it yours".into(),
+                    )
+                }
+                Ok(_) => {}
+                Err(e) => return fail(e.to_string()),
+            }
+        }
+        let written = file
+            .write_all(bytes)
+            .and_then(|_| file.set_permissions(meta.permissions()))
+            .and_then(|_| file.sync_all())
+            .and_then(|_| std::fs::rename(&tmp, target));
+        if let Err(e) = written {
+            return fail(e.to_string());
+        }
+        return Ok(());
+    }
+    Err("could not create a temporary file beside it".into())
+}
+
 fn cmd_explain(args: &[String]) -> Result<ExitCode, String> {
     if args.len() == 2 && args.iter().filter(|a| a.as_str() == "--json").count() == 1 {
         let code = args.iter().find(|a| a.as_str() != "--json").unwrap();
@@ -7401,6 +8204,46 @@ fn parse_strategy(v: &str) -> Result<cave_ir::Strategy, String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn fmt_temp_names_never_open_a_planted_link() {
+        // Plant links at the first temporary names this process would use:
+        // the rewrite must skip them (exclusive create), leave their target
+        // alone, keep the mode, and leave the planted links in place.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cave-fmt-unit-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, "keep\n").unwrap();
+        let src = dir.join("p.cave");
+        std::fs::write(&src, "old\n").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let planted: Vec<_> = (0..3)
+            .map(|n| dir.join(format!(".p.cave.cave-fmt-{}-{n}", std::process::id())))
+            .collect();
+        for p in &planted {
+            std::os::unix::fs::symlink(&outside, p).unwrap();
+        }
+        let meta = std::fs::symlink_metadata(&src).unwrap();
+        super::write_replacing(src.to_str().unwrap(), b"new\n", &meta).unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep\n");
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), "new\n");
+        assert_eq!(
+            std::fs::metadata(&src).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        for p in &planted {
+            assert!(std::fs::symlink_metadata(p)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            std::fs::remove_file(p).unwrap();
+        }
+        std::fs::remove_file(&outside).unwrap();
+        std::fs::remove_file(&src).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
     use super::{
         context_binding_display, context_budget_error, is_bidi_control, render_untrusted,
         resolve_module, ContextShape, ModResolve,
@@ -7820,6 +8663,10 @@ mod tests {
             offset,
             // Non-empty, so the budget properties cover the external field.
             external: Box::leak(vec!["m::T".to_string()].into_boxed_slice()),
+            // Likewise the undescribed list.
+            undescribed: Box::leak(
+                vec![("K".to_string(), "a public constant".to_string())].into_boxed_slice(),
+            ),
         }
     }
 

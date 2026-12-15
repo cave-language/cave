@@ -425,22 +425,40 @@ fn exec_instr(
             };
             set(temps, *dst, v);
         }
-        InstrKind::SeqGet { dst, seq, index } => {
+        InstrKind::SeqGet {
+            dst,
+            seq,
+            index,
+            fields,
+        } => {
             let i = as_i128(&temp(temps, *index)?);
+            let path: Vec<Step> = cave_sema::tast::field_slice(fields)
+                .iter()
+                .map(|f| Step::Field(*f as usize))
+                .collect();
             let elem = with_place(seq, slots, temps, |v| match v {
                 Value::Seq(xs) => {
                     if i < 0 || i as usize >= xs.len() {
                         return Err(Trap("sequence index out of bounds".into()));
                     }
-                    Ok(xs[i as usize].clone())
+                    Ok(nav_read(&xs[i as usize], &path))
                 }
                 _ => Err(Trap("index of non-sequence".into())),
             })?;
             set(temps, *dst, elem);
         }
-        InstrKind::SeqSet { seq, index, value } => {
+        InstrKind::SeqSet {
+            seq,
+            index,
+            fields,
+            value,
+        } => {
             let i = as_i128(&temp(temps, *index)?);
             let v = temp(temps, *value)?;
+            let path: Vec<Step> = cave_sema::tast::field_slice(fields)
+                .iter()
+                .map(|f| Step::Field(*f as usize))
+                .collect();
             let (cell, steps) = resolve(seq, slots, temps)?;
             let mut cv = cell.borrow_mut();
             match nav_mut(&mut cv, &steps) {
@@ -448,7 +466,7 @@ fn exec_instr(
                     if i < 0 || i as usize >= xs.len() {
                         return Err(Trap("sequence index out of bounds".into()));
                     }
-                    xs[i as usize] = v;
+                    nav_write(&mut xs[i as usize], &path, v);
                 }
                 _ => return Err(Trap("index-assign of non-sequence".into())),
             }

@@ -20,6 +20,25 @@ use crate::ty::{EnumTable, StructTable, Ty};
 use cave_diagnostics::Span;
 pub use cave_syntax::ast::{BinaryOp, UnaryOp};
 
+/// A constant whose own check succeeded (ADR 0234): its qualified name
+/// (`module::NAME`), checked type, and the value computed when checking.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckedConst {
+    pub name: String,
+    pub ty: Ty,
+    pub value: ConstValue,
+}
+
+/// A constant's computed value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ConstValue {
+    /// An integer (`i32`, `i64` or `u8`, by the constant's type).
+    Int(i128),
+    /// An `f64`'s bits.
+    Float(u64),
+    Bool(bool),
+}
+
 #[derive(Clone, Debug)]
 pub struct TModule {
     pub structs: StructTable,
@@ -132,6 +151,12 @@ pub struct TMatchArm {
     /// Source name of each binder, parallel to `binders`, for diagnostics.
     pub binder_names: Vec<String>,
     pub body: TBlock,
+    /// The other variants of an arm written `A | B =>` (ADR 0232); the
+    /// first is `variant`.
+    pub also: Vec<u32>,
+    /// The arm was written with alternatives, so it binds nothing: the
+    /// subject is consumed whole on entry, as by `_`.
+    pub binds_nothing: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -175,10 +200,9 @@ pub enum TExprKind {
         value: Box<TExpr>,
         len: u32,
     },
-    /// A string literal passed where a call expects `&str` (ADR 0189): the
-    /// literal is stored in a temporary that lives for the call, and the
-    /// argument is a shared reference to it. Only ever a call argument.
-    LitRef(Box<TExpr>),
+    /// A shared borrow of a call-scoped temporary: a string literal for
+    /// `&str` (ADR 0189), or an explicitly borrowed call result (ADR 0217).
+    TempRef(Box<TExpr>),
     /// A reference to a whole `bytes` buffer passed where a call expects a
     /// slice `&[u8]` (ADR 0191): the slice of all of it, made at the call.
     /// Only ever a call argument.
@@ -207,10 +231,13 @@ pub enum TExprKind {
         seq: TPlace,
         value: Box<TExpr>,
     },
-    /// `seq[index]` — bounds-checked element read (copy).
+    /// `seq[index]` — bounds-checked element read (copy). With `fields`, a
+    /// copyable field of a struct element, `seq[index].a.b` (ADR 0219): the
+    /// field indices from the element inward, empty for the whole element.
     SeqGet {
         seq: TPlace,
         index: Box<TExpr>,
+        fields: FieldPath,
     },
     /// `pop(seq)` — remove and move out the LAST element, yielding `Option<T>`
     /// (`Some(last)` or `None` if empty); shrinks the sequence (ADR 0040). The
@@ -220,10 +247,12 @@ pub enum TExprKind {
         some_variant: u32,
         none_variant: u32,
     },
-    /// `seq[index] = value` — bounds-checked element write.
+    /// `seq[index] = value` — bounds-checked element write. With `fields`,
+    /// `seq[index].a.b = value` writes one copyable field (ADR 0219).
     SeqSet {
         seq: TPlace,
         index: Box<TExpr>,
+        fields: FieldPath,
         value: Box<TExpr>,
     },
     /// `swap(seq, a, b)` — exchange two elements in place, both indices
@@ -362,4 +391,24 @@ pub enum CallTarget {
     /// a borrowed `str`/`bytes` (`&s`), a byte slice, or an owning string
     /// literal temporary, which the print consumes and drops.
     PrintText,
+}
+
+/// The field path of a sequence element access (ADR 0219): field indices from
+/// the element inward, `None` for the whole element. Pointer-sized, so it does
+/// not enlarge `TExprKind`, which every recursive checker frame holds several
+/// of (the 8 MiB nesting test).
+pub type FieldPath = Option<Box<Vec<u32>>>;
+
+/// A `FieldPath` from field indices: `None` when there are none.
+pub fn field_path(fields: Vec<u32>) -> FieldPath {
+    if fields.is_empty() {
+        None
+    } else {
+        Some(Box::new(fields))
+    }
+}
+
+/// The field indices of a `FieldPath`, empty for the whole element.
+pub fn field_slice(path: &FieldPath) -> &[u32] {
+    path.as_deref().map_or(&[], |v| v.as_slice())
 }

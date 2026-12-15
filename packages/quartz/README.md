@@ -1,8 +1,8 @@
 # quartz
 
 Quartz is Cave's JSON Quarry — a small JSON **reader** written entirely in Cave
-([ADR 0058](../../docs/adr/0058-quartz-json-reader.md)). This first slice is only the
-reader the [dashboard](../dashboard/README.md) viewer needs: it consumes a whole JSON
+(ADR 0058 in Cave's source repository). This first slice is only the
+reader the dashboard viewer (in Cave's source repository) needs: it consumes a whole JSON
 document, validates it (every string strictly, ADR 0206), and lets a consumer retrieve **top-level object
 fields as nonnegative integers, `f64` numbers (ADR 0202), strings (ADR 0203) and
 boolean/null literals**, and each top-level member's JSON kind, array and object
@@ -353,7 +353,7 @@ lookups and for duplicate detection; one that does not decode is `EscapedKey` (A
 
 ## Verification
 
-Exercised through its first consumer, the [tui](../tui/README.md) counts viewer, in
+Exercised through its first consumer, the tui counts viewer in Cave's source repository, in
 `crates/cave-cli/tests/e2e.rs` (the `parse` diagnostic verb and a PTY test): reordered
 fields map correctly; a counter name only inside a nested object is not a top-level
 field; a duplicate key is `Duplicate`; a counter of 19 or more digits is rejected as not a
@@ -382,7 +382,7 @@ emitted bytes exactly against independently written expectations. The cases cove
 ## Proposed confined templates
 
 The proposed, unimplemented text-only template subset and its executable reference
-fixtures are described in [the A3 template contract](../../docs/ai/TEMPLATE_SUBSET.md).
+fixtures are described in the A3 template contract (`docs/ai/TEMPLATE_SUBSET.md` in Cave's source repository).
 Attribute interpolation is rejected; the existing HTML text escaper does not provide
 an attribute-context guarantee.
 

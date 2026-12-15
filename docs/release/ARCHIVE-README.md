@@ -18,6 +18,8 @@ is not for public-facing web services.
 - `RELEASE-NOTES.md`: what is in this release and what changed.
 - `docs/release/getting-started-cli.md`: a complete command-line tool,
   step by step.
+- `docs/ai/quick-reference.md`: a short tour in tested programs,
+  and the common errors. Read this first.
 - `docs/ai/language-reference.md`: the supported language and library.
   Give this file to a coding assistant. Its "Not yet implemented"
   section lists what to avoid.
@@ -36,5 +38,4 @@ is not for public-facing web services.
 
 ## Licence
 
-Cave is available under either the MIT licence (`LICENSE-MIT`) or the
-Apache License 2.0 (`LICENSE-APACHE`), at your option.
+Cave is licensed under the Apache License, Version 2.0. See `LICENSE`.

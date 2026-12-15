@@ -280,6 +280,9 @@ pub struct Diagnostic {
     pub labels: Vec<Label>,
     pub notes: Vec<String>,
     pub fix: Option<Fix>,
+    /// A hint that is reported only when the set holds no error (ADR 0225):
+    /// beside an error it is usually about the same broken line.
+    pub only_without_errors: bool,
 }
 
 impl Diagnostic {
@@ -301,6 +304,7 @@ impl Diagnostic {
             labels: Vec::new(),
             notes: Vec::new(),
             fix: None,
+            only_without_errors: false,
         }
     }
 
@@ -315,6 +319,12 @@ impl Diagnostic {
             span,
             message: message.into(),
         });
+        self
+    }
+
+    /// Report this hint only when no error is reported with it.
+    pub fn only_without_errors(mut self) -> Diagnostic {
+        self.only_without_errors = true;
         self
     }
 
@@ -452,17 +462,27 @@ impl Diagnostics {
         self.items.is_empty()
     }
 
+    /// The diagnostics to report: all of them, except that a hint marked
+    /// `only_without_errors` is left out when there is an error.
     pub fn iter(&self) -> impl Iterator<Item = &Diagnostic> {
-        self.items.iter()
+        let errors = self.has_errors();
+        self.items
+            .iter()
+            .filter(move |d| !(errors && d.only_without_errors))
     }
 
+    /// As `iter`, by value.
     pub fn into_vec(self) -> Vec<Diagnostic> {
+        let errors = self.has_errors();
         self.items
+            .into_iter()
+            .filter(|d| !(errors && d.only_without_errors))
+            .collect()
     }
 
     /// Render all diagnostics, sorted by source position, into one string.
     pub fn render_all(&self, sm: &SourceMap) -> String {
-        let mut sorted: Vec<&Diagnostic> = self.items.iter().collect();
+        let mut sorted: Vec<&Diagnostic> = self.iter().collect();
         sorted.sort_by_key(|d| (d.primary.start, d.primary.end));
         let mut out = String::new();
         for d in sorted {
@@ -507,7 +527,7 @@ pub mod codes {
         BAD_STRING_ESCAPE = "E0005" => "A string literal contains an unsupported or malformed escape sequence.";
         STRING_INVALID_UTF8 = "E0006" => "A string literal does not decode to valid UTF-8 (check `\\x` escapes).";
         BAD_CHAR_LITERAL  = "E0008" => "A character literal `'c'` must hold exactly one ASCII character or one escape (`\\n \\t \\r \\0 \\\\ \\' \\\" \\xHH`); its value is that byte. For other text, use a string literal.";
-        NUMBER_FOLLOWED_BY_LETTER = "E0010" => "A number is followed directly by a letter, as in `1e3`, `0x10` or `5u8` (ADR 0198). Cave has no exponent-only, hexadecimal, binary, octal or suffixed literals, and before ADR 0198 `1e3` silently read as `1` followed by the name `e3`. Write an `f64` exponent with a decimal point (`1.0e3`), a value in decimal (`16`), and a type with `as` or a typed binding (`let b: u8 = 5`).";
+        NUMBER_FOLLOWED_BY_LETTER = "E0010" => "A number is followed directly by a letter, as in `1e3`, `0X10`, `0b102` or `5u8` (ADR 0198, 0235). Cave has no exponent-only or suffixed literals; hexadecimal, binary and octal literals take a lowercase prefix (`0x1f`, `0b101`, `0o17`) and only their base's digits. Before ADR 0198 `1e3` silently read as `1` followed by the name `e3`. Write an `f64` exponent with a decimal point (`1.0e3`), and a type with `as` or a typed binding (`let b: u8 = 5`).";
         FLOAT_LITERAL_OUT_OF_RANGE = "E0009" => "A floating-point literal is too large for `f64` (ADR 0195): its value rounds to infinity. Write a smaller value; no literal spells infinity or NaN.";
         SOURCE_INVALID_UTF8 = "E0007" => "A source file is not valid UTF-8. Cave source must be UTF-8: the error points at the first byte that does not begin or continue a UTF-8 character. Re-save the file as UTF-8, or write such bytes in a string literal with `\\x` escapes.";
 
@@ -523,6 +543,8 @@ pub mod codes {
         RESERVED_NAME     = "E0203" => "This name is reserved by a Cave builtin and cannot be redefined.";
         NOT_ASSIGNABLE    = "E0204" => "The left-hand side of an assignment must be a mutable variable.";
         RESULT_DISCARDED  = "E0206" => "Warning, not an error: a call's `std::Result` is discarded by an expression statement, so its error is ignored silently (ADR 0190). Handle it with `match` or `?`; to ignore it on purpose, write `let _ = ...`.";
+        VALUE_UNUSED      = "E0207" => "Warning, not an error: an expression statement computes a value and does nothing with it, such as `n` or `x == 1` on its own line (ADR 0225). Cave has no implicit return: a block does not yield its last expression, so write `return n` to return a value, and `x = 1` to assign.";
+        ALWAYS_TRAPS      = "E0208" => "Warning, not an error: an operation whose operands are literals traps whenever it runs (ADR 0243): an index that is out of bounds for a fixed array (`a[5]` on `[i32; 3]`), or an integer division or remainder by a literal `0`. The program is still accepted, because the code may never run; reaching it stops the program with a runtime error. Use an index from 0 to the length minus 1, or test the divisor first.";
         TYPE_PARAM_HIDES_TYPE = "E0205" => "Warning, not an error: a generic function's or enum's type parameter has the same name as a struct or enum in scope. Inside that function or enum the name means the type parameter (ADR 0170), so the struct or enum cannot be named there. Rename the parameter (for example `T` to `U`) to use both.";
 
         // Type checking (E03xx)
@@ -543,7 +565,7 @@ pub mod codes {
         BAD_ARRAY_LEN     = "E0312" => "An array length must be at least 1 and fit in a 32-bit count.";
         RECURSIVE_TYPE    = "E0313" => "A struct or enum contains itself by value, which would require infinite size. Hold the inner values in a sequence (`kids: [Node]`), which has a fixed size.";
         DUP_FIELD         = "E0314" => "A struct declares two fields with the same name.";
-        NOT_A_PLACE       = "E0315" => "This expression cannot be assigned, borrowed, or projected (field or index) here: it is not a place (a variable, field, element, or dereference), or it is a place this version does not allow, such as a sequence element (borrow the element with `&s[i]` first) or a `str` byte. The same code covers reading an owning element out of a sequence by value (borrow it with `&s[i]`), a function name used as a value, and a conversion such as `to_bytes` given something that is not a place, such as a string literal, a call or `&s` (bind a string literal first: `let s = \"...\"`, then `to_bytes(s)`).";
+        NOT_A_PLACE       = "E0315" => "This expression cannot be assigned, borrowed, or projected (field or index) here: it is not a place (a variable, field, element, or dereference), or it is a place this version does not allow, such as a borrow of a field inside a sequence element, an index inside one, or an owning field of one (borrow the element with `&s[i]` first; a copyable field `s[i].f` is read and assigned directly, ADR 0219) or a `str` byte. The same code covers reading an owning element out of a sequence by value (borrow it with `&s[i]`), a function name used as a value, and a conversion such as `to_bytes` given something that is not a place, such as a string literal, a call or `&s` (bind a string literal first: `let s = \"...\"`, then `to_bytes(s)`).";
         NO_SUCH_FIELD     = "E0316" => "The field being accessed does not exist on this struct type.";
         FIELD_ON_NON_STRUCT = "E0317" => "Field access requires a struct value.";
         NOT_INDEXABLE     = "E0318" => "Indexing requires an array value.";
@@ -554,6 +576,9 @@ pub mod codes {
         UNKNOWN_STRUCT    = "E0323" => "A struct literal names a struct that does not exist.";
         LOOP_CONTROL_OUTSIDE_LOOP = "E0324" => "`break` or `continue` appears outside the body of a `while` loop.";
         CALL_MAIN         = "E0325" => "`main` is the program's entry point and cannot be called; move its body into another function and call that.";
+        CONST_NOT_COMPUTABLE = "E0326" => "A constant's value must be computable when the program is checked (ADR 0234): it may use literals, other constants, parentheses and the arithmetic, bitwise, comparison and logical operators, and the computation must not stop the program (division by zero, a shift count out of range). Calls, variables, casts and `f64` arithmetic are not allowed in a constant.";
+        CONST_CYCLE       = "E0327" => "A constant's value depends on itself, directly or through other constants (ADR 0234).";
+        CONST_TYPE        = "E0328" => "A constant's type must be `i32`, `i64`, `u8`, `bool` or `f64` (ADR 0234).";
 
         // References and borrows (E04xx)
         BORROW_NOT_PLACE  = "E0400" => "Only a place (a variable, field, or element) can be borrowed.";
@@ -603,7 +628,56 @@ pub mod codes {
         TRY_OUTSIDE_OPTION = "E0711" => "`?` on a `std::Option` is used in a function whose return type is not `std::Option<_>`.";
         FFI_BAD_ABI       = "E0712" => "An `extern` declaration names an unsupported ABI; only `extern \"C\"` is supported.";
         FFI_UNSUPPORTED_TYPE = "E0713" => "An `extern \"C\"` function uses a type that is not supported across the C FFI boundary; the scalars `i32`, `i64`, `u8` and `f64`, and (as a parameter) a borrowed byte buffer, are allowed.";
-        BAD_CAST          = "E0714" => "An `as` conversion is only supported between the integer types `u8`, `i32` and `i64`, and between those and `f64` (ADR 0195; `f64` to an integer truncates toward zero and traps on NaN or out of range).";
+        BAD_CAST          = "E0714" => "An `as` conversion is only supported between the integer types `u8`, `i32` and `i64`, between those and `f64` (ADR 0195; `f64` to an integer truncates toward zero and traps on NaN or out of range), and from `bool` to an integer type, `1` or `0` (ADR 0236). Nothing converts to `bool`: compare instead (`n != 0`).";
+    }
+}
+
+/// Levenshtein distance between `a` and `b`, counted in characters.
+pub fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let sub = prev[j] + usize::from(ca != cb);
+            cur.push(sub.min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// The one candidate nearest to `bad`, with its distance, when that
+/// distance is 1 or 2, at most a third of `bad`'s length, and no other
+/// candidate ties it. This states a fact about the candidate list (ADR
+/// 0221); it is not a guess at what the author meant, so a tie or a
+/// distant match gives `None`.
+pub fn nearest_name<'a>(
+    bad: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<(usize, &'a str)> {
+    let mut best: Vec<(usize, &'a str)> = candidates
+        .into_iter()
+        .filter(|c| *c != bad)
+        .map(|c| (edit_distance(bad, c), c))
+        // Close relative to its length, so `-v` is not "near" `-o`.
+        .filter(|(d, _)| *d <= 2 && 3 * d <= bad.chars().count())
+        .collect();
+    best.sort_unstable();
+    best.dedup();
+    match best.as_slice() {
+        [only] => Some(*only),
+        [first, second, ..] if first.0 < second.0 => Some(*first),
+        _ => None,
+    }
+}
+
+/// "one edit" or "two edits", for a distance from [`nearest_name`].
+pub fn edits_phrase(d: usize) -> &'static str {
+    if d == 1 {
+        "one edit"
+    } else {
+        "two edits"
     }
 }
 
@@ -645,5 +719,23 @@ mod tests {
         assert!(r.contains("E0200"));
         assert!(r.contains("t.cave:1:4"));
         assert!(r.contains("^"));
+    }
+
+    #[test]
+    fn nearest_name_is_unique_and_close() {
+        let c = ["append_str", "append_bytes", "parse_i64_decimal"];
+        assert_eq!(nearest_name("apend_str", c), Some((1, "append_str")));
+        assert_eq!(
+            nearest_name("parse_i64_decmal", c),
+            Some((1, "parse_i64_decimal"))
+        );
+        // Too far, and too short for its distance.
+        assert_eq!(nearest_name("push", c), None);
+        assert_eq!(nearest_name("ab", ["ac"]), None);
+        // A tie names nothing.
+        assert_eq!(nearest_name("mapx", ["mapa", "mapb"]), None);
+        // The name itself is not "near" itself.
+        assert_eq!(nearest_name("len", ["len"]), None);
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
     }
 }

@@ -1,11 +1,12 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/cave-logo-white.png">
-    <img src="assets/cave-logo.png" alt="Cave" width="200">
+    <source media="(prefers-color-scheme: dark)" srcset="https://cavelang.org/assets/brand/cave-logo-dark.svg?v=282">
+    <img src="https://cavelang.org/assets/brand/cave-logo.svg?v=282" alt="Cave" width="282" height="120">
   </picture>
 </p>
 
-<p align="center"><strong>Cave</strong> — <em>built from bedrock, engineered for speed.</em></p>
+<p align="center"><strong>Cave</strong><br>
+<em>Built from bedrock, engineered for speed.</em></p>
 
 <p align="center">
   <a href="docs/STATUS.md">Status</a> &nbsp;·&nbsp;
@@ -22,31 +23,37 @@ Cave is an experimental, statically typed, native systems programming language
 exploring **deterministic memory management without a tracing garbage
 collector**: it separates semantic ownership and lifetimes from physical
 allocation placement, and aims to make efficient memory management a compiler
-responsibility wherever it can be proved safe — while keeping every remaining
+responsibility wherever it can be proved safe, while keeping every remaining
 cost and restriction visible to the programmer.
 
 This repository implements **M0–M2 complete** and work through **M3–M5 in
 progress**. See `docs/STATUS.md` for exactly what works, commit by commit, and
 `CLAUDE.md` for the full vision and roadmap.
 
-## Try it — a small Linux developer preview
+## Install the Linux beta
+
+Download `cave-0.1.0-beta.3-linux-x86_64.tar.gz` and its `.sha256` file from
+the repository’s Releases page. The archive includes the Cave compiler,
+Quarry, examples, and the language reference. See the [install instructions](docs/release/INSTALL.md)
+and [beta.3 release notes](docs/release/RELEASE-NOTES.md).
+
+## Try the Linux developer preview
 
 Two commands show what Cave is for today: it builds a **real application**, and it
-**explains a compiler decision** with evidence you — or a coding agent — can
+**explains a compiler decision** with evidence you or a coding agent can
 verify, all from a clean Linux checkout.
 
-**1. Build and run a real app, one command.** A full mail-dashboard pipeline —
-synthetic Postfix log → event counting → SQLite → an HTTP server over loopback
-TLS → a terminal UI — built entirely in Cave with Quarry, then checked against a
-known fixture:
+**1. Build and run a real app with one command.** Quarry builds the full
+mail-dashboard pipeline in Cave (synthetic Postfix log → event counting → SQLite → an HTTP server over loopback
+TLS → a terminal UI). The demo checks it against a known fixture.
 
 ```sh
 examples/dashboard-demo/run.sh      # ends with "OK: displayed counts match the fixture"
 ```
 
 **2. Ask the compiler *why*, then measure.** Point the same build at one of its
-allocations and ask why it lives where it does, what another placement strategy
-*would* do, and — when the answer is "it would move" — whether moving it helps:
+allocations to see why it lives where it does, where another strategy would
+place it, and whether moving it helps.
 
 ```sh
 # one-time setup (the demo above already built `cave`; this builds the quarry tool):
@@ -62,13 +69,12 @@ cargo build --release
 
 The compiler answers from the build planner, without producing an executable; a
 benchmark settles whether a move it says *would* happen is actually worth it. The
-full walkthrough — including a bounded loop that moves to the data stack and runs
-**~1.85× faster** with a **million-fold** drop in allocator calls — is the
-"Show me why" section of
+example of a bounded loop that runs **~1.85× faster** on the data stack with
+a **million-fold** drop in allocator calls is in the "Show me why" section of
 [examples/dashboard-demo/README.md](examples/dashboard-demo/README.md).
 
 **Prerequisites (Linux).** Rust (`cargo`), a C compiler, the `openssl` CLI, and
-the **development packages** for OpenSSL, SQLite, and libcurl — the source build
+the **development packages** for OpenSSL, SQLite, and libcurl. The source build
 links against all three, so the runtime libraries alone are not enough. On
 Debian/Ubuntu:
 
@@ -78,7 +84,7 @@ sudo apt-get install libssl-dev libsqlite3-dev libcurl4-openssl-dev
 
 On other distributions, install the equivalent development packages (often named
 `openssl-devel`/`sqlite-devel`/`libcurl-devel`). If you installed Rust with
-`rustup`, a non-login shell — e.g. a plain `ssh` command — may need
+`rustup`, a non-login shell (such as a plain `ssh` command) may need
 `. "$HOME/.cargo/env"` to put `cargo` on `PATH`.
 
 Before building, run `examples/dashboard-demo/check-prerequisites.sh` from any
@@ -93,19 +99,19 @@ experience is made easy to try (see ADR 0079).
 
 A working compiler for `i32`/`i64`/`u8`/`bool`, `let`/`var`, arithmetic/
 comparison/logical operators, `if`/`else`/`while`, functions (with recursion),
-and a `print` builtin, on top of which:
+and a `print` builtin, with the following features.
 
-- **Aggregates** — nominal structs and fixed arrays `[T; N]` with field access,
+- **Aggregates** include nominal structs and fixed arrays `[T; N]` with field access,
   bounds-checked indexing, mutation, and value-copy semantics.
-- **References and ownership** — `&T`/`&mut T` with independently verified borrow
+- **References** use `&T`/`&mut T` with independently verified borrow
   checking (no use-after-free, aliasing, or double-free in safe code).
-- **Dynamic sequences, bytes, and strings** — owning values with move/drop
+- **Dynamic sequences, bytes, and strings** are owning values with move/drop
   tracking and **adaptive memory placement** (heap, or a function-scoped data
-  stack when the compiler proves it eligible — ADR 0014).
-- **Tagged unions** — enums with exhaustive `match`, and `Option`/`Result` with
+  stack when the compiler proves it eligible, ADR 0014).
+- **Tagged unions** support exhaustive `match`, and `Option`/`Result` support
   `?` error propagation.
-- **Modules and C FFI** — one-file-one-module with `use`, and `extern "C"`.
-- **Quarry** — Cave's package tool, itself written in Cave, for local
+- **Modules** use one file per module and `use` for imports. The C FFI uses `extern "C"`.
+- **Quarry** is Cave's package tool, itself written in Cave, for local
   dependency builds (see [docs/quarry-workflow.md](docs/quarry-workflow.md)).
 
 Everything lowers through a verified typed control-flow-graph IR
@@ -216,4 +222,4 @@ are made beyond the documented, reproducible micro-benchmarks in `bench/`.
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0.
+Cave is licensed under the [Apache License, Version 2.0](LICENSE).

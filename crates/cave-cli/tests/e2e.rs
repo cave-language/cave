@@ -5747,9 +5747,15 @@ fn enum_rejects_wrong_payload_arity() {
 #[test]
 fn enum_rejects_match_on_non_enum() {
     assert_rejects(
-        "fn main() -> i32 { var x = 3\n match x { A => { print(1) } }\n return 0 }",
+        "fn main() -> i32 { let x = \"s\"\n match x { A => { print(1) } }\n return 0 }",
         "E0700",
         "match-non-enum",
+    );
+    // An integer subject takes literal patterns (ADR 0227): a name there is E0300.
+    assert_rejects(
+        "fn main() -> i32 { var x = 3\n match x { A => { print(1) } }\n return 0 }",
+        "E0300",
+        "match-int-name",
     );
 }
 
@@ -6642,7 +6648,8 @@ fn cast_rejects_non_integer_target() {
 #[test]
 fn cast_rejects_non_integer_operand() {
     assert_rejects(
-        "fn main() -> i32 { let b = true\n let y = b as i32\n return y }",
+        // A `bool` operand converts since ADR 0236; a struct still cannot.
+        "struct P { x: i32 }\nfn main() -> i32 { let b = P { x: 1 }\n let y = b as i32\n return y }",
         "E0714",
         "cast-bad-operand",
     );
@@ -11260,6 +11267,98 @@ fn args_count_and_get_bytes() {
         "3\n2\n97\n98\n3\n99\n32\n100\n"
     );
     assert_eq!(run.status.code().unwrap_or(-1), 0);
+}
+
+/// ADR 0240: `proc::env_get` appends a variable's raw bytes, reports an
+/// unset variable and a rejected name as false with `out` unchanged, and an
+/// empty value as true. Natively and under sanitizers.
+#[test]
+fn proc_env_get_reads_the_environment() {
+    if !have_cc() {
+        return;
+    }
+    use std::os::unix::ffi::OsStrExt;
+    let scratch = Scratch::new("proc-env");
+    let src = "use proc::env_get\n\
+               fn show(name: &str) {\n\
+                   var out: bytes = seq_new()\n\
+                   push(out, 62)\n\
+                   let ok = env_get(name, &mut out)\n\
+                   print(ok)\n\
+                   print(len(out))\n\
+                   var j = 0\n\
+                   while j < len(out) {\n\
+                       print(out[j])\n\
+                       j = j + 1\n\
+                   }\n\
+               }\n\
+               fn main() -> i32 {\n\
+                   show(\"CAVE_ENV_A\")\n\
+                   show(\"CAVE_ENV_EMPTY\")\n\
+                   show(\"CAVE_ENV_UNSET\")\n\
+                   show(\"\")\n\
+                   show(\"CAVE_ENV_A=x\")\n\
+                   show(\"CAVE_ENV_A\\0\")\n\
+                   return 0\n\
+               }\n";
+    // `>` (62) is in `out` first: a false result leaves it alone.
+    let want = "true\n4\n62\n97\n255\n98\n\
+                true\n1\n62\n\
+                false\n1\n62\n\
+                false\n1\n62\n\
+                false\n1\n62\n\
+                false\n1\n62\n";
+    let srcp = scratch.write("e.cave", src);
+    let exe = scratch.dir.join("e");
+    build_cave_exe(&srcp, &exe);
+    let value = std::ffi::OsStr::from_bytes(b"a\xffb");
+    let run = |bin: &std::path::Path| {
+        Command::new(bin)
+            .env_clear()
+            .env("CAVE_ENV_A", value)
+            .env("CAVE_ENV_EMPTY", "")
+            .output()
+            .expect("run")
+    };
+    let out = run(&exe);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+    assert_eq!(out.status.code(), Some(0));
+    // Under ASan and UBSan.
+    let c_path = scratch.dir.join("e.c");
+    let built = Command::new(cave_bin())
+        .arg("build")
+        .arg(&srcp)
+        .arg("--emit-c")
+        .arg("-o")
+        .arg(&c_path)
+        .output()
+        .expect("spawn cave");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let san = scratch.dir.join("e_san");
+    let compiled = Command::new(&cc)
+        .args(["-std=c11", "-fsanitize=address,undefined", "-g"])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&san)
+        .output()
+        .expect("spawn cc");
+    if compiled.status.success() {
+        let out = run(&san);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    } else {
+        eprintln!("skipping: sanitizer build unavailable");
+    }
 }
 
 #[test]
@@ -29131,7 +29230,22 @@ fn macro_call_diagnostics_and_controls() {
         let out = Command::new(cave_bin()).args(["check", path.to_str().unwrap(), "--json"]).output().unwrap();
         assert!(out.status.success(), "{src}: {}", String::from_utf8_lossy(&out.stdout));
         let report = json::parse_strict(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
-        assert!(report.get("diagnostics").unwrap().as_arr().unwrap().is_empty());
+        // `x !(false)` is two statements whose values are unused: two
+        // E0207 warnings (ADR 0225), and no error.
+        let codes: Vec<&str> = report
+            .get("diagnostics")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .map(|d| d.get("code").unwrap().as_str().unwrap())
+            .collect();
+        let want: &[&str] = if src.contains("x !(false)") {
+            &["E0207", "E0207"]
+        } else {
+            &[]
+        };
+        assert_eq!(codes, want, "{src}");
     }
 }
 
@@ -33619,35 +33733,38 @@ fn reference_read_whole_file_example_runs() {
     assert_eq!(run().status.code(), Some(1));
 }
 
-// `rows[i].field` on a sequence of structs is E0315 with a note naming the
-// element borrow; following it (read and write) runs. Non-struct elements
-// get no note (A2 CSV evaluation, ADR 0113).
+// `rows[i].field` on a sequence of structs: a copyable field is read and
+// assigned in place (ADR 0219); borrowing into a struct element or indexing
+// inside it is E0315 with a note naming the element borrow, and following
+// it runs. Non-struct elements get no note (A2 CSV evaluation, ADR 0113).
 #[test]
 fn struct_element_projection_gets_a_note() {
-    let note = "to use a field of a struct element, borrow the element first: \
-                `let r = &s[i]` then `r.field`, or `let w = &mut s[i]` then `w.field = v`";
+    let note = "to borrow a field of a struct element or index inside it, borrow the \
+                element first: `let r = &s[i]` then `&r.field`, or `let w = &mut s[i]` \
+                then `w.field[j] = v`";
     let decl = "struct Row { name: bytes, score: i64 }\n";
-    for (tag, body) in [
-        ("read", "    let s = rows[0].score\n    return s as i32\n"),
-        ("write", "    rows[0].score = 2\n    return 0\n"),
-    ] {
-        let (err, code) = check_program(
-            &format!("{decl}fn main() -> i32 {{\n    var rows: [Row] = seq_new()\n    push(rows, Row {{ name: seq_new(), score: 4 }})\n{body}}}\n"),
-            &format!("elem-note-{tag}"),
-        );
-        assert_eq!(code, 1, "{err}");
-        assert!(err.contains("E0315") && err.contains(note), "{tag}: {err}");
-    }
+    let start = "fn main() -> i32 {\n    var rows: [Row] = seq_new()\n    push(rows, Row { name: seq_new(), score: 4 })\n";
+    let (out, code) = run_program(
+        &format!("{decl}{start}    let s = rows[0].score\n    rows[0].score = 2\n    print(s)\n    print(rows[0].score)\n    return 0\n}}\n"),
+        "elem-note-copyable",
+    );
+    assert_eq!((out.as_str(), code), ("4\n2\n", 0));
+    let (err, code) = check_program(
+        &format!("{decl}{start}    let n = len(rows[0].name)\n    return 0\n}}\n"),
+        "elem-note-owning",
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("E0315") && err.contains(note), "{err}");
     let (err, _) = check_program(
         "fn main() -> i32 {\n    var xs: [[i32]] = seq_new()\n    push(xs, seq_new())\n    let n = len(xs[0][0])\n    return 0\n}\n",
         "elem-note-nested",
     );
     assert!(!err.contains("struct element"), "{err}");
     let (out, code) = run_program(
-        &format!("{decl}fn main() -> i32 {{\n    var rows: [Row] = seq_new()\n    push(rows, Row {{ name: seq_new(), score: 4 }})\n    {{\n        let w = &mut rows[0]\n        w.score = 9\n    }}\n    let r = &rows[0]\n    print(r.score)\n    return 0\n}}\n"),
+        &format!("{decl}{start}    {{\n        let w = &mut rows[0]\n        w.score = 9\n    }}\n    let r = &rows[0]\n    print(len(r.name))\n    print(r.score)\n    return 0\n}}\n"),
         "elem-note-follow",
     );
-    assert_eq!((out.as_str(), code), ("9\n", 0));
+    assert_eq!((out.as_str(), code), ("0\n9\n", 0));
 }
 
 // `--inspect` with no value, or with an unknown module, names the built-in
@@ -33874,7 +33991,7 @@ fn reference_sqlite_example_runs() {
     assert_eq!((out.as_str(), code), ("14\n", 0));
 }
 
-// A call result where a place is needed (`to_bytes(f())`, `&f()`) is E0315
+// A call result where a place is needed (`to_bytes(f())`, `let r = &f()`) is E0315
 // with a note to bind it first, and the `&<error>` mismatch that used to
 // follow is not reported; following the note checks (ADR 0117).
 #[test]
@@ -33883,7 +34000,7 @@ fn call_result_as_place_gets_a_note_and_no_cascade() {
                 project, or convert it, bind it first, e.g. `let v = f(...)`, then use `v`";
     for (tag, body) in [
         ("convert", "    let b = to_bytes(s())\n    return g(&b)\n"),
-        ("borrow", "    return h(&s())\n"),
+        ("borrow", "    let r = &s()\n    return h(r)\n"),
     ] {
         let (err, code) = check_program(
             &format!("fn s() -> str {{ return \"ab\" }}\nfn g(x: &bytes) -> i32 {{ return len(x) }}\nfn h(x: &str) -> i32 {{ return 0 }}\nfn main() -> i32 {{\n{body}}}\n"),
@@ -34000,7 +34117,7 @@ fn private_item_and_to_bytes_literal_notes() {
         err.contains("E0315")
             && err.contains("`to_bytes` needs a binding to move from, not a string literal")
             && !err.contains("assigned or projected")
-            && err.contains("`to_bytes` converts a binding by moving it, and a string literal is a temporary value: bind it first, e.g. `let s = \"...\"`, then `to_bytes(s)`"),
+            && err.contains("`to_bytes` converts a binding by moving it, and a string literal is a temporary value: bind it first, e.g. `let s = \"...\"`, then `to_bytes(s)`, or copy the literal with `std::bytes_from_str(\"...\")`"),
         "{err}"
     );
     let (_, err) = run(
@@ -34402,6 +34519,42 @@ fn reference_argument_gets_a_borrow_note() {
     assert_eq!((out.as_str(), code), ("", 2));
 }
 
+// A call's result of type `T` passed where `&T` is expected gets a note to
+// borrow it in place (ADR 0217), which runs; `&mut` gets no such note,
+// since `&mut f()` is an error (held-out evaluation, 2026-12-13).
+#[test]
+fn call_result_argument_gets_a_borrow_note() {
+    let src = "struct P {\n    x: i32,\n}\nfn name(c: i32) -> str {\n    if c == 0 {\n        return \"zero\"\n    }\n    return \"other\"\n}\nfn show(s: &str) {\n    print(s)\n}\nfn mk() -> P {\n    return P { x: 4 }\n}\nfn px(p: &P) -> i32 {\n    return p.x\n}\nfn bump(p: &mut P) {\n    p.x = p.x + 1\n}\nfn main() -> i32 {\n    show(name(0))\n    print(px(mk()))\n    bump(mk())\n    return 0\n}\n";
+    let (err, code) = check_program(src, "call-borrow-note");
+    assert_eq!(code, 1, "{err}");
+    let note = "borrow the call's result by writing `&` before the call";
+    assert_eq!(err.matches(note).count(), 2, "{err}");
+    assert!(err.contains("failed with 3 error(s)"), "{err}");
+    let fixed = src
+        .replace("show(name(0))", "show(&name(0))")
+        .replace("px(mk())", "px(&mk())")
+        .replace("    bump(mk())\n", "");
+    assert_eq!(
+        run_program(&fixed, "call-borrow-note-fixed"),
+        ("zero\n4\n".to_string(), 0)
+    );
+    // Review: a `bytes` result for a byte slice `&[u8]`, and `f()?`; the
+    // note's fix runs. Not for `&mut bytes` or `&str`.
+    let src = "use std::Result\nfn mk() -> bytes {\n    var b: bytes = seq_new()\n    push(b, 65)\n    return b\n}\nfn n() -> Result<i32, i32> {\n    return Result::Ok(3)\n}\nfn g(s: &[u8]) -> i32 {\n    return len(s)\n}\nfn r(x: &i32) -> i32 {\n    return *x\n}\nfn m(s: &mut bytes) -> i32 {\n    return len(s)\n}\nfn t(s: &str) -> i32 {\n    return len(s)\n}\nfn run() -> Result<i32, i32> {\n    print(g(mk()))\n    print(r(n()?))\n    print(m(mk()))\n    print(t(mk()))\n    return Result::Ok(0)\n}\nfn main() -> i32 {\n    let x = run()\n    return 0\n}\n";
+    let (err, code) = check_program(src, "call-borrow-note-2");
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(err.matches(note).count(), 2, "{err}");
+    assert!(err.contains("failed with 4 error(s)"), "{err}");
+    let fixed = src
+        .replace("g(mk())", "g(&mk())")
+        .replace("r(n()?)", "r(&n()?)")
+        .replace("    print(m(mk()))\n    print(t(mk()))\n", "");
+    assert_eq!(
+        run_program(&fixed, "call-borrow-note-2-fixed"),
+        ("1\n3\n".to_string(), 0)
+    );
+}
+
 // In a generic call the borrow note gives the bind-first workaround (a
 // borrow written in the call is E0409), and says `&mut` cannot be taken;
 // the bind-first call checks clean (ADR 0127 review AE1).
@@ -34433,7 +34586,7 @@ fn generic_call_borrow_note_says_bind_first() {
 #[test]
 fn owning_element_messages_point_to_borrow_and_pop_push() {
     let (err, code) = check_program(
-        "struct P { name: str, score: i32 }\nfn main() -> i32 {\n    var a: [P] = seq_new()\n    push(a, P { name: \"x\", score: 1 })\n    let s = a[0].score\n    let t = a[0]\n    return 0\n}\n",
+        "struct P { name: str, score: i32 }\nfn main() -> i32 {\n    var a: [P] = seq_new()\n    push(a, P { name: \"x\", score: 1 })\n    let s = len(a[0].name)\n    let t = a[0]\n    return 0\n}\n",
         "owning-elem-msgs",
     );
     assert_eq!(code, 1, "{err}");
@@ -34446,7 +34599,7 @@ fn owning_element_messages_point_to_borrow_and_pop_push() {
         "{err}"
     );
     let (err, _) = check_program(
-        "struct Q { score: i32 }\nfn main() -> i32 {\n    var a: [Q] = seq_new()\n    push(a, Q { score: 1 })\n    return a[0].score\n}\n",
+        "struct Q { score: i32 }\nfn main() -> i32 {\n    var a: [Q] = seq_new()\n    push(a, Q { score: 1 })\n    let r = &a[0].score\n    return 0\n}\n",
         "copy-elem-msg",
     );
     assert!(
@@ -34677,7 +34830,7 @@ fn failed_match_subject_does_not_add_a_missing_return() {
         (
             "i32-subject",
             "let x = 5\n    match x {\n        A => { return 1 }\n    }",
-            "`match` requires an enum",
+            "a pattern on `i32` is a literal or `_`, found `A`",
         ),
     ] {
         let (err, code) = check_program(
@@ -35750,31 +35903,23 @@ fn mut_element_ref_through_shared_ref_names_the_reference() {
 
 /// E0315 for reaching inside a sequence element no longer says the element
 /// "cannot be borrowed": borrowing it is allowed, and is the fix the
-/// message gives (beta readiness, L2).
+/// message gives (beta readiness, L2). Reading and assigning a copyable
+/// field in place is allowed since ADR 0219, so only borrowing into an
+/// element and indexing inside it remain.
 #[test]
 fn sequence_element_projection_message_allows_the_borrow() {
     let decl = "struct P { x: i32 }\nstruct O { name: str }\n";
     let setup = "    var ps: [P] = seq_new()\n    push(ps, P { x: 1 })\n    var os: [O] = seq_new()\n    push(os, O { name: \"a\" })\n    var aa: [[i32; 2]] = seq_new()\n    push(aa, [1, 2])\n";
     for (tag, stmt, expected) in [
         (
-            "field-read",
-            "let v = ps[0].x",
-            "a sequence element cannot be projected in place",
-        ),
-        (
-            "field-write",
-            "ps[0].x = 2",
-            "a sequence element cannot be projected in place",
-        ),
-        (
             "field-borrow",
             "let r = &mut ps[0].x",
-            "a sequence element cannot be projected in place",
+            "borrowing into a sequence element or indexing inside it in place is not",
         ),
         (
             "inner-index",
             "aa[0][1] = 5",
-            "a sequence element cannot be projected in place",
+            "borrowing into a sequence element or indexing inside it in place is not",
         ),
         (
             "owning-field",
@@ -37484,6 +37629,178 @@ fn passing_on_a_mut_ref_offers_the_reborrow_edit() {
     assert!(
         j.contains("\"code\":\"E0405\"") && !j.contains("\"fix\":{"),
         "{j}"
+    );
+}
+
+/// ADR 0239: `std::str_eq` and `std::str_cmp` agree with Rust's byte
+/// comparison of the same strings, natively, in the interpreter and under
+/// sanitizers; E0309 on two `str` names the call, and each noted form runs.
+#[test]
+fn std_str_eq_and_cmp() {
+    let words = [
+        "", "a", "b", "ab", "abc", "abd", "HELO", "EHLO", "helo", "\u{e9}", "e", "z", "a\u{0}b",
+        "a\u{0}",
+    ];
+    let mut src = String::from("use std::str_eq\nuse std::str_cmp\nfn main() -> i32 {\n");
+    let mut want = String::new();
+    for (i, w) in words.iter().enumerate() {
+        let lit: String = w
+            .chars()
+            .map(|c| match c {
+                '\u{0}' => "\\0".to_string(),
+                c => c.to_string(),
+            })
+            .collect();
+        src.push_str(&format!("    let w{i} = \"{lit}\"\n"));
+    }
+    for (i, a) in words.iter().enumerate() {
+        for (j, b) in words.iter().enumerate() {
+            src.push_str(&format!(
+                "    print(str_eq(&w{i}, &w{j}))\n    print(str_cmp(&w{i}, &w{j}))\n"
+            ));
+            want.push_str(&format!("{}\n", a == b));
+            want.push_str(&format!("{}\n", a.as_bytes().cmp(b.as_bytes()) as i32));
+        }
+    }
+    src.push_str("    return 0\n}\n");
+    assert_eq!(run_program(&src, "str-eq"), (want.clone(), 0));
+    assert_eq!(interpret_with_std(&src), (want.clone(), 0));
+    sanitize_and_run(&src, "str-eq-san", &want);
+
+    // E0309 names the call for names, `&str` names and plain literals.
+    let s = Scratch::new("str-eq-note");
+    let pre = "fn f(p: &str) -> i32 {\n    let a = \"HELO\"\n    let b = \"EHLO\"\n";
+    let cases = [
+        ("a == b", "to compare text by content, write `std::str_eq(&a, &b)`", "std::str_eq(&a, &b)", ""),
+        ("a != \"HELO\"", "write `!std::str_eq(&a, \"HELO\")`", "!std::str_eq(&a, \"HELO\")", ""),
+        ("b < a", "`<` compares only integers; to compare text by content, write `std::str_cmp(&b, &a) < 0`", "std::str_cmp(&b, &a) < 0", "1\n"),
+        ("\"x\" >= p", "write `std::str_cmp(\"x\", p) >= 0`", "std::str_cmp(\"x\", p) >= 0", "1\n"),
+        ("p == a", "write `std::str_eq(p, &a)`", "std::str_eq(p, &a)", ""),
+    ];
+    for (cond, note, fixed, want) in cases {
+        let prog = |c: &str| {
+            format!("{pre}    if {c} {{ print(1) }}\n    return 0\n}}\nfn main() -> i32 {{\n    let q = \"x\"\n    return f(&q)\n}}\n")
+        };
+        let f = s.write("c.cave", &prog(cond));
+        let out = Command::new(cave_bin())
+            .arg("check")
+            .arg(&f)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("error[E0309]")
+                && err.contains(note)
+                && err.matches("error[").count() == 1,
+            "{note}\n{err}"
+        );
+        let f = s.write("c.cave", &prog(fixed));
+        let out = Command::new(cave_bin())
+            .arg("run")
+            .arg(&f)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{fixed}");
+    }
+    // No note when the operand cannot be written again exactly: a literal
+    // with an escape, or a call.
+    for cond in ["a == \"x\\ny\"", "a == \"q\\\"\"", "mk() == a"] {
+        let f = s.write(
+            "c.cave",
+            &format!("fn mk() -> str {{\n    return \"x\"\n}}\n{pre}    if {cond} {{ print(1) }}\n    return 0\n}}\nfn main() -> i32 {{\n    return 0\n}}\n"),
+        );
+        let out = Command::new(cave_bin())
+            .arg("check")
+            .arg(&f)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("error[E0309]") && !err.contains("compare text by content"),
+            "{cond}\n{err}"
+        );
+    }
+}
+
+/// ADR 0242: `ascii_upper` on every byte value, `bytes_upper_ascii`, and the
+/// two case-insensitive comparisons with a `str` agree with Rust's ASCII case
+/// functions, natively, in the interpreter and under sanitizers.
+#[test]
+fn std_ascii_upper_and_str_ignore_case_match_rust() {
+    let mut src = String::from(
+        "use std::ascii_upper\nuse std::bytes_upper_ascii\nuse std::bytes_eq_str_ignore_ascii_case\nuse std::bytes_starts_with_str_ignore_ascii_case\nfn main() -> i32 {\n    var i = 0\n    while i < 256 {\n        print(ascii_upper(i as u8))\n        i = i + 1\n    }\n",
+    );
+    let mut want = String::new();
+    for b in 0..=255u8 {
+        want.push_str(&format!("{}\n", b.to_ascii_uppercase()));
+    }
+    let words = [
+        "",
+        "a",
+        "A",
+        "quit",
+        "QUIT",
+        "QuIt",
+        "qui",
+        "quitx",
+        "MAIL FROM:",
+        "mail from:<x>",
+        "MAIL",
+        "@[`{",
+        "`",
+        "\u{e9}",
+        "\u{c9}",
+        "z{",
+        "Z[",
+    ];
+    for (i, w) in words.iter().enumerate() {
+        src.push_str(&format!("    var b{i} = std::bytes_from_str(\"{w}\")\n"));
+    }
+    for (i, a) in words.iter().enumerate() {
+        for b in words.iter() {
+            src.push_str(&format!(
+                "    print(bytes_eq_str_ignore_ascii_case(&b{i}, \"{b}\"))\n    print(bytes_starts_with_str_ignore_ascii_case(&b{i}, \"{b}\"))\n"
+            ));
+            want.push_str(&format!("{}\n", a.eq_ignore_ascii_case(b)));
+            let starts =
+                a.len() >= b.len() && a.as_bytes()[..b.len()].eq_ignore_ascii_case(b.as_bytes());
+            want.push_str(&format!("{starts}\n"));
+        }
+    }
+    for (i, w) in words.iter().enumerate() {
+        src.push_str(&format!(
+            "    bytes_upper_ascii(&mut b{i})\n    print(&b{i})\n"
+        ));
+        want.push_str(&format!("{}\n", w.to_ascii_uppercase()));
+    }
+    src.push_str("    return 0\n}\n");
+    assert_eq!(run_program(&src, "ascii-upper"), (want.clone(), 0));
+    assert_eq!(interpret_with_std(&src), (want.clone(), 0));
+    sanitize_and_run(&src, "ascii-upper-san", &want);
+    // The reference's ADR 0242 example (the section's second block; the
+    // first is `reference_ascii_lowercase_example_runs`).
+    let doc = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/ai/language-reference.md"),
+    )
+    .unwrap();
+    let section = doc
+        .split("\n### `std::ascii_lower` and `std::bytes_lower_ascii`")
+        .nth(1)
+        .unwrap()
+        .split("\n### ")
+        .next()
+        .unwrap();
+    let example = section
+        .split("```cave\n")
+        .nth(2)
+        .unwrap()
+        .split("```")
+        .next()
+        .unwrap();
+    assert_eq!(
+        run_program(example, "ascii-upper-doc"),
+        ("221\n250\n".to_string(), 0)
     );
 }
 
@@ -39862,8 +40179,7 @@ fn release_archive_is_reproducible_and_checks_itself() {
     let root = unpacked.join(&name);
     for f in [
         "INSTALL.md",
-        "LICENSE-MIT",
-        "LICENSE-APACHE",
+        "LICENSE",
         "RELEASE-NOTES.md",
         "README.md",
         "BUILD-INFO",
@@ -39873,6 +40189,7 @@ fn release_archive_is_reproducible_and_checks_itself() {
         "bin/cave",
         "bin/quarry",
         "docs/ai/language-reference.md",
+        "docs/ai/quick-reference.md",
         "docs/quarry-workflow.md",
         "docs/release/pinning.md",
         "docs/release/known-limitations.md",
@@ -39883,6 +40200,12 @@ fn release_archive_is_reproducible_and_checks_itself() {
     ] {
         assert!(root.join(f).is_file(), "{f}");
     }
+    assert_eq!(
+        std::fs::read(root.join("LICENSE")).unwrap(),
+        include_bytes!("../../../LICENSE").as_slice()
+    );
+    assert!(!root.join("LICENSE-MIT").exists());
+    assert!(!root.join("LICENSE-APACHE").exists());
     let o = Command::new(root.join("check-install.sh"))
         .output()
         .unwrap();
@@ -40774,7 +41097,32 @@ fn for_loops_count_over_a_range() {
     sanitize_and_run(owning, "for-owning-san", "2\n");
 }
 
-/// ADR 0178: a non-range iterable, `..=`, mismatched or non-integer bounds,
+/// ADR 0233: `for i in a..=b` visits `b` too, including when `b` is the
+/// type's maximum (where `a..b + 1` would wrap to an empty range). The
+/// native build, data-stack placement, the interpreter and ASan/UBSan agree;
+/// `break`, `continue` and nested dependent ranges behave as with `..`.
+#[test]
+fn for_inclusive_ranges() {
+    let src = "fn main() -> i32 {\n    var t = 0\n    for i in 1..=10 {\n        t = t + i\n    }\n    print(t)\n    for i in 3..=3 {\n        print(i)\n    }\n    for i in 4..=3 {\n        print(-1)\n    }\n    let hi: i32 = 2147483647\n    var n = 0\n    for i in hi - 2..=hi {\n        n = n + 1\n        print(i)\n    }\n    print(n)\n    let lo: i64 = -9223372036854775808\n    let top64: i64 = 9223372036854775807\n    var m = 0\n    for i in lo..=lo + 1 {\n        m = m + 1\n    }\n    for i in top64..=top64 {\n        m = m + 10\n    }\n    print(m)\n    var c = 0\n    let top: u8 = 255\n    for b in 250..=top {\n        c = c + 1\n    }\n    print(c)\n    var s = 0\n    for i in 0..=20 {\n        if i % 2 == 0 {\n            continue\n        }\n        if i > 15 {\n            break\n        }\n        s = s + i\n    }\n    print(s)\n    var calls = 0\n    for i in 0..=5 {\n        for j in i..=5 {\n            calls = calls + 1\n        }\n    }\n    print(calls)\n    var k = 0\n    for i in next(&mut k)..=next(&mut k) + 1 {\n        print(i * 100)\n    }\n    return 0\n}\nfn next(c: &mut i32) -> i32 {\n    *c = *c + 1\n    print(*c)\n    return *c\n}\n";
+    let want = "55\n3\n2147483645\n2147483646\n2147483647\n3\n12\n6\n64\n21\n1\n2\n100\n200\n300\n";
+    assert_eq!(run_program(src, "for-incl"), (want.to_string(), 0));
+    assert_eq!(
+        run_program_placement(src, "for-incl-ds", Some("data-stack")),
+        (want.to_string(), 0)
+    );
+    assert_eq!(interpret(src), (want.to_string(), 0));
+    sanitize_and_run(src, "for-incl-san", want);
+    // `for (i, x) in 0..=3` is still the one pair error.
+    let (err, code) = check_program(
+        "fn main() -> i32 {\n    for (i, x) in 0..=3 {\n        print(x)\n    }\n    return 0\n}\n",
+        "for-incl-pair",
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("a `for` loop binds one name"), "{err}");
+    assert!(err.contains("failed with 1 error(s)"), "{err}");
+}
+
+/// ADR 0178: a non-range iterable, mismatched or non-integer bounds,
 /// assigning the loop variable and using it after the loop are each one
 /// error with a specific message.
 #[test]
@@ -40794,11 +41142,6 @@ fn for_loop_errors_are_specific() {
             "var xs: [i32] = seq_new()\n    for x in xs {\n        x = 1\n    }",
             "cannot assign to `x`: a `for` loop variable is immutable",
             "loop over `&mut xs` and assign through the reference",
-        ),
-        (
-            "for i in 0..=3 {\n        print(i)\n    }",
-            "Cave has no inclusive range `..=`",
-            "write `a..n + 1`",
         ),
         (
             "let n: i64 = 3\n    let m = 2\n    for i in m..n {\n        print(1)\n    }",
@@ -41306,8 +41649,8 @@ fn calling_main_is_one_error() {
 /// Review of ADR 0177: `print(m)` with `m: &mut bytes` was E0405, whose
 /// advice (`print(*m)`) then failed as E0510; it now reborrows shared, as
 /// any call argument does (ADR 0180). The E0303 note names the variable,
-/// and for a computed value says to bind it first (`print(&mk())` is not a
-/// place). A `&mut i32` keeps its `*` advice.
+/// and for a call result suggests borrowing it directly (ADR 0217).
+/// A `&mut i32` keeps its `*` advice.
 #[test]
 fn print_reborrows_mut_text_and_names_the_fix() {
     let src = "fn mk() -> str {\n    return \"hey\"\n}\nfn show(m: &mut bytes) {\n    print(m)\n    push(*m, 33)\n    print(m)\n}\nfn shows(m: &mut str) {\n    print(m)\n}\nfn main() -> i32 {\n    var b: bytes = seq_new()\n    push(b, 104)\n    show(&mut b)\n    var s = \"yo\"\n    shows(&mut s)\n    let t = mk()\n    print(&t)\n    return 0\n}\n";
@@ -41320,7 +41663,7 @@ fn print_reborrows_mut_text_and_names_the_fix() {
     );
     assert_eq!(code, 1, "{err}");
     assert!(
-        err.contains("bind it first: `let t = ...`, then `print(&t)`"),
+        err.contains("put `&` before the call that produces the text"),
         "{err}"
     );
     assert!(
@@ -41820,6 +42163,129 @@ fn open_ended_slices() {
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("error[E0315]"), "{err}");
     assert!(err.contains("failed with 1 error(s)"), "{err}");
+}
+
+/// ADR 0217: argument temporaries live across later arguments, including
+/// branches. Either `?` can return before the callee runs.
+#[test]
+fn shared_call_result_arguments() {
+    let src = r#"use std::Result
+
+struct Packet { data: bytes }
+
+fn make(n: i32) -> bytes {
+    print(n)
+    var b: bytes = seq_new()
+    push(b, 65)
+    return b
+}
+fn packet() -> Packet { return Packet { data: make(1) } }
+fn length(p: &Packet) -> i32 { return len(p.data) }
+fn number() -> i32 { return 7 }
+fn read<T>(x: &T) -> T { return *x }
+fn maybe(n: i32) -> Result<bytes, i32> {
+    if n == 0 { return Result::Err(9) }
+    return Result::Ok(make(n))
+}
+fn both(a: &[u8], b: &bytes, ok: bool) -> i32 {
+    if ok { return len(a) + len(b) }
+    return 0
+}
+fn attempt(first: i32, next: i32) -> Result<i32, i32> {
+    let n = both(&maybe(first)?, &maybe(next)?, first > 0 && next > 0)
+    return Result::Ok(n)
+}
+fn report(first: i32, next: i32) {
+    match attempt(first, next) {
+        Ok(n) => { print(n) }
+        Err(e) => { print(e) }
+    }
+}
+fn main() -> i32 {
+    print(length(&packet()))
+    print(read(&read(&number())))
+    print(&make(5))
+    report(2, 3)
+    report(0, 4)
+    report(4, 0)
+    return 0
+}
+"#;
+    let want = "1\n1\n7\n5\nA\n2\n3\n2\n9\n4\n9\n";
+    let (output, exit) = interpret_with_std(src);
+    assert_eq!((output.as_str(), exit), (want, 0));
+    let (output, exit) = run_program(src, "borrow-call");
+    assert_eq!((output.as_str(), exit), (want, 0));
+    sanitize_and_run_placements(src, "borrow-call-san", want);
+
+    // Identify the two owners from the borrow instructions. They must drop
+    // in reverse order immediately after both(), before attempt() returns.
+    let scratch = Scratch::new("borrow-call-ir");
+    let file = scratch.write("main.cave", src);
+    let ir = Command::new(cave_bin())
+        .arg("ir")
+        .arg(file)
+        .output()
+        .unwrap();
+    assert!(
+        ir.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ir.stderr)
+    );
+    let ir = String::from_utf8(ir.stdout).unwrap();
+    let (_, attempt) = ir.split_once("fn main::attempt(").unwrap();
+    let (body, _) = attempt.split_once("\n}").unwrap();
+    let (arguments, rest) = body.split_once("call main::both(").unwrap();
+    let owners: Vec<_> = arguments
+        .lines()
+        .filter_map(|line| {
+            line.split_once(" = borrow &")?
+                .1
+                .split_once(':')
+                .map(|(slot, _)| slot)
+        })
+        .collect();
+    assert_eq!(owners.len(), 2);
+    let (cleanup, _) = rest.split_once("store ").unwrap();
+    let drops: Vec<_> = cleanup
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("drop "))
+        .collect();
+    assert_eq!(drops, [owners[1], owners[0]]);
+}
+
+#[test]
+fn call_result_borrows_require_a_shared_whole_argument() {
+    for (tag, body, code) in [
+        ("mutable", "change(&mut number())", "E0315"),
+        ("binding", "let r = &number()", "E0315"),
+        ("return", "return &number()", "E0409"),
+        ("escape", "let r = id(&text())", "E0407"),
+        ("arithmetic", "take(&(number() + 1))", "E0315"),
+        ("void", "take(&nothing())", "E0308"),
+        ("wrong-type", "take(&text())", "E0300"),
+        ("missing", "take(&missing())", "E0200"),
+    ] {
+        let src = format!(
+            r#"fn number() -> i32 {{ return 1 }}
+fn nothing() {{}}
+fn text() -> str {{ return "text" }}
+fn id<T>(x: T) -> T {{ return x }}
+fn change(x: &mut i32) {{}}
+fn take(x: &i32) {{}}
+fn main() -> i32 {{
+    {body}
+    return 0
+}}
+"#
+        );
+        let (error, status) = check_program(&src, &format!("borrow-call-{tag}"));
+        assert_eq!(status, 1, "{tag}: {error}");
+        assert!(
+            error.contains(code) && error.contains("failed with 1 error(s)"),
+            "{tag}: {error}"
+        );
+    }
 }
 
 /// ADR 0189: a string literal passed where a Cave function expects `&str` is
@@ -42513,7 +42979,14 @@ fn f64_mix_notes_only_when_certain() {
     ] {
         let (err, status) = check_program(&wrap(body), "f64-note");
         assert_eq!(status, 1, "{body}: {err}");
-        assert!(err.contains("error[E0300]"), "{body}: {err}");
+        // ADR 0229: `9223372036854775808` reaches the checker, which
+        // reports only E0003 for it, before the type mismatch.
+        let want = if body.contains("9223372036854775808") {
+            "error[E0003]"
+        } else {
+            "error[E0300]"
+        };
+        assert!(err.contains(want), "{body}: {err}");
         assert!(!err.contains(".0`"), "{body}: {err}");
         assert!(!err.contains("E0303"), "{body}: {err}");
     }
@@ -42610,7 +43083,7 @@ fn f64_mistakes_get_certain_fixes() {
         (
             "    let b = true\n    print(b as f64)",
             "E0714",
-            "not `bool`",
+            "`(b as i32) as f64`",
         ),
         // Review P: integer-only operators report E0303 directly.
         (
@@ -42910,6 +43383,64 @@ fn std_math_functions_match_ieee() {
     sanitize_and_run(&src, "f64-math-asan", &out);
 }
 
+/// ADR 0235: hexadecimal, binary and octal integer literals. Each value
+/// equals its decimal spelling on every backend; a literal is a value, not a
+/// bit pattern, so its type's range applies; each malformed one is one error.
+#[test]
+fn radix_integer_literals() {
+    let src = "fn main() -> i32 {\n    let a: u8 = 0xFF\n    print(a)\n    print(0x7fff_ffff)\n    let m: i64 = 0x7FFFFFFFFFFFFFFF\n    print(m)\n    let n: i64 = -0x8000000000000000\n    print(n)\n    print(0b1010)\n    print(0b1111_0000)\n    print(0o17)\n    print(0x10 + 1)\n    print(0x10 as i64)\n    print(0xff == 255)\n    var t = 0\n    for i in 0x0..0b11 {\n        t = t + i\n    }\n    print(t)\n    print(0)\n    print(0_0)\n    return 0\n}\n";
+    let want = "255\n2147483647\n9223372036854775807\n-9223372036854775808\n10\n240\n15\n17\n16\ntrue\n3\n0\n0\n";
+    assert_eq!(run_program(src, "radix-literals"), (want.to_string(), 0));
+    assert_eq!(interpret(src), (want.to_string(), 0));
+    for (lit, want) in [
+        ("0xFFg", "error[E0010]: `0xFFg` is not a number: a hexadecimal literal has only the digits `0`-`9` and `a`-`f`"),
+        ("0b102", "error[E0010]: `0b102` is not a number: a binary literal has only the digits `0` and `1`"),
+        ("0o78", "error[E0010]: `0o78` is not a number: an octal literal"),
+        ("0x10u8", "Cave has no literal suffixes"),
+        ("0x10as i64", "`a` is a hexadecimal digit: put a space before `as`, as in `0x10 as i64`"),
+        ("0X1F", "write `0x1F`"),
+        // Review: `as` is handed back only before a type; notes only when
+        // they apply.
+        ("0x10as\n    print(v)", "error[E0010]: `0x10as` is not a number"),
+        ("0x10as + 1", "error[E0010]: `0x10as` is not a number"),
+        ("0xFFgas i64", "error[E0010]: `0xFFgas` is not a number"),
+        ("0x1.5", "a hexadecimal literal is an integer, with no fraction"),
+        ("0b1.0", "a binary literal is an integer, with no fraction"),
+        ("0x", "error[E0010]: `0x` is not a number"),
+        ("0x_1", "error[E0010]: `0x_1` is not a number"),
+        ("0xFFFFFFFFFFFFFFFFFF", "error[E0003]"),
+        ("0x8000000000000000", "error[E0003]"),
+        // A value, not a bit pattern: `0xFFFFFFFF` is not an `i32` `-1`.
+        ("0xFFFFFFFF", "error[E0302]: integer literal `4294967295` is out of range for type `i32`"),
+    ] {
+        let (err, status) = check_program(
+            &format!("fn main() -> i32 {{\n    let v = {lit}\n    print(v)\n    return 0\n}}\n"),
+            "radix-bad",
+        );
+        assert_eq!(status, 1, "{lit}: {err}");
+        assert!(err.contains(want), "{lit}: {err}");
+        assert_eq!(err.matches("error[").count(), 1, "{lit}: {err}");
+        if matches!(lit, "0x10as\n    print(v)" | "0x10as + 1" | "0xFFgas i64" | "0x1.5") {
+            assert!(!err.contains("= note"), "{lit}: {err}");
+        }
+    }
+    for lit in ["0b102", "0o78", "0xFFg", "0x1p3"] {
+        let (err, _) = check_program(
+            &format!("fn main() -> i32 {{\n    let v = {lit}\n    print(v)\n    return 0\n}}\n"),
+            "radix-plain",
+        );
+        assert!(!err.contains("= note"), "{lit}: {err}");
+    }
+    // `0b1as i64` is a glued cast, like `1as i64` (`a` is not a binary digit).
+    assert_eq!(
+        run_program(
+            "fn main() -> i32 {\n    print(0b1as i64)\n    return 0\n}\n",
+            "radix-glued-as"
+        ),
+        ("1\n".to_string(), 0)
+    );
+}
+
 /// ADR 0198: a number followed directly by a letter is E0010. `1e3` was
 /// silently `1` and then the name `e3`; `0x10` was `0` and `x10`. Fixes
 /// are offered only when certain. Separated forms and ranges are unchanged.
@@ -42923,9 +43454,10 @@ fn a_number_glued_to_a_letter_is_rejected() {
         ("    let a = 1E-5\n    print(a)", "`1.0E-5` is an `f64`"),
         ("    let a = 1e+1_0\n    print(a)", "`1.0e+1_0` is an `f64`"),
         ("    let a = 1e1_0\n    print(a)", "`1.0e1_0` is an `f64`"),
-        ("    let a: i32 = 0x10\n    print(a)", "write `16`"),
-        ("    let a = 0b101\n    print(a)", "write `5`"),
-        ("    let a = 0o17\n    print(a)", "write `15`"),
+        // ADR 0235: the prefix is lowercase.
+        ("    let a: i32 = 0X10\n    print(a)", "write `0x10`"),
+        ("    let a = 0B101\n    print(a)", "write `0b101`"),
+        ("    let a = 0O17\n    print(a)", "write `0o17`"),
         ("    let a = 5u8\n    print(a)", "`let x: u8 = 5`"),
         ("    let a = 2.0f64\n    print(a)", "`let x: f64 = 2.0`"),
         (
@@ -43176,6 +43708,304 @@ fn std_fmin_fmax() {
     assert_eq!(out.lines().count(), want.len());
     assert_eq!(interpret_with_std(&src), (out.clone(), 0));
     sanitize_and_run(&src, "fmin-fmax-asan", &out);
+}
+
+// ADR 0221: a misspelled library item or builtin names the one item within
+// two edits; a local misspelling, a distant name or a tie gets no note.
+#[test]
+fn nearest_library_item_note() {
+    let (err, code) = check_program(
+        "use std::Mapp\nfn main() -> i32 {\n    var b: bytes = seq_new()\n    std::apend_str(&mut b, \"x\")\n    let p = \"f\"\n    let r = fs::read_al(&p)\n    return 0\n}\n",
+        "nearest-qualified",
+    );
+    assert_eq!(code, 1, "{err}");
+    for want in [
+        "module `std` has a public item `Map`, one edit from `Mapp`",
+        "module `std` has a public item `append_str`, one edit from `apend_str`",
+        "module `fs` has a public item `read_all`, one edit from `read_al`",
+    ] {
+        assert!(err.contains(want), "missing {want:?} in {err}");
+    }
+    let (err, code) = check_program(
+        "fn helper() -> i32 { return 1 }\nfn main() -> i32 {\n    var b: bytes = seq_new()\n    let n = lenn(b)\n    apend_str(&mut b, \"x\")\n    let h = helpr()\n    let z = qqqqqqqq()\n    return 0\n}\n",
+        "nearest-bare",
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("`len` is a builtin function, one edit from `lenn`"),
+        "{err}"
+    );
+    assert!(
+        err.contains("module `std` has a public function `append_str`, one edit from `apend_str`: call it as `std::append_str(...)`, or as `append_str(...)` after `use std::append_str`"),
+        "{err}"
+    );
+    // `helpr` is near the program's own `helper`, which this note does not
+    // cover; `qqqqqqqq` is near nothing.
+    assert_eq!(err.matches("= note:").count(), 2, "{err}");
+    assert!(err.contains("check failed with 4 error(s)"), "{err}");
+}
+
+// ADR 0221: a misspelled built-in or `std` type names it; the program's own
+// type does not; an existing `use` does not make the advice wrong.
+#[test]
+fn nearest_type_note() {
+    let (err, code) = check_program(
+        "use std::Option\nstruct Point { x: i32 }\nfn f(p: Pont) -> i32 { return 0 }\nfn main() -> i32 {\n    let o: Optoin<i32> = Option::Some(1)\n    let s: sttr = \"a\"\n    return 0\n}\n",
+        "nearest-type",
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("module `std` has a public type `Option`, two edits from `Optoin`: write `std::Option`, or `Option` after `use std::Option`"),
+        "{err}"
+    );
+    assert!(
+        err.contains("`str` is a built-in type, one edit from `sttr`"),
+        "{err}"
+    );
+    assert!(err.contains("unknown type `Pont`"), "{err}");
+    assert_eq!(err.matches("= note:").count(), 2, "{err}");
+}
+
+// Review BN of ADR 0221: no note names a private item as public, an item of
+// the wrong kind for its position, a builtin the program shadows, or a `std`
+// function the program already declares; a tie names nothing; `--json`
+// carries the note.
+#[test]
+fn nearest_note_is_never_false() {
+    let cases: [(&str, &str); 10] = [
+        // review BO: an enum offered for a struct literal; a type in a
+        // module that does not exist; another language's type
+        ("pub enum Shape { A }\nfn main() -> i32 {\n    let s = prog::Shapee { x: 1 }\n    return 0\n}\n", "E0602"),
+        ("fn main() -> i32 {\n    let r: nomod::Optio = 1\n    return 0\n}\n", "E0601"),
+        ("fn main() -> i32 {\n    let c: f32 = 1\n    return 0\n}\n", "E0311"),
+        // private own-module item, qualified and imported
+        ("fn priv_one() -> i32 { return 1 }\nfn main() -> i32 {\n    let c = prog::priv_on()\n    return 0\n}\n", "E0602"),
+        ("use prog::priv_on\nfn priv_one() -> i32 { return 1 }\nfn main() -> i32 {\n    return 0\n}\n", "E0602"),
+        // a struct offered for a call, a function offered for a type
+        ("fn main() -> i32 {\n    let x = std::Mapp(1)\n    return 0\n}\n", "E0602"),
+        ("fn main() -> i32 {\n    let x: std::append_st = 1\n    return 0\n}\n", "E0602"),
+        // the program's own function is as near, or shadows the builtin, or
+        // would collide with the suggested `use`
+        ("fn len2() -> i32 { return 1 }\nfn main() -> i32 {\n    let x = len3()\n    return 0\n}\n", "E0200"),
+        ("fn pop() -> i32 { return 1 }\nfn main() -> i32 {\n    let x = popp()\n    return 0\n}\n", "E0200"),
+        ("fn append_str() -> i32 { return 1 }\nfn main() -> i32 {\n    let x = apend_str()\n    return 0\n}\n", "E0200"),
+    ];
+    for (i, (src, code)) in cases.iter().enumerate() {
+        let (err, status) = check_program(src, &format!("nearest-false-{i}"));
+        assert_eq!(status, 1, "{err}");
+        assert!(err.contains(code), "{err}");
+        assert!(
+            !err.contains("one edit from") && !err.contains("two edits from"),
+            "case {i}: {err}"
+        );
+    }
+    // A tie between two public items of a program module names nothing.
+    let (err, _) = check_program(
+        "fn mag() -> i32 { return 1 }\npub fn mag2() -> i32 { return 2 }\npub fn mag4() -> i32 { return 4 }\nfn main() -> i32 {\n    let x = prog::mag3()\n    return 0\n}\n",
+        "nearest-tie",
+    );
+    assert!(err.contains("E0602") && !err.contains("edit"), "{err}");
+    // `--format=json` carries the note.
+    let scratch = Scratch::new("nearest-json");
+    let path = scratch.write(
+        "prog.cave",
+        "fn main() -> i32 {\n    let x = lenn(1)\n    return 0\n}\n",
+    );
+    let out = Command::new(cave_bin())
+        .args(["check", "--format=json"])
+        .arg(&path)
+        .output()
+        .expect("failed to spawn cave");
+    let json = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        json.contains("`len` is a builtin function, one edit from `lenn`"),
+        "{json}"
+    );
+}
+
+// docs/ai/quick-reference.md: every `cave` block checks clean; one followed by
+// a `text` block runs and prints exactly that; the command-line example
+// prints its usage and exits 2 without arguments.
+#[test]
+fn quick_reference_examples_run() {
+    let doc = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/ai/quick-reference.md"),
+    )
+    .unwrap();
+    let blocks: Vec<&str> = doc.split("```cave\n").skip(1).collect();
+    assert_eq!(blocks.len(), 6, "examples in the quick reference");
+    for (i, rest) in blocks.iter().enumerate() {
+        let (src, after) = rest.split_once("```\n").expect("closed block");
+        let (err, code) = check_program(src, &format!("qr-check-{i}"));
+        assert_eq!(code, 0, "example {i}: {err}");
+        if let Some(text) = after.trim_start_matches('\n').strip_prefix("```text\n") {
+            let want = text.split("```").next().unwrap();
+            let (out, code) = run_program(src, &format!("qr-run-{i}"));
+            assert_eq!((out.as_str(), code), (want, 0), "example {i}");
+        } else {
+            let scratch = Scratch::new("qr-usage");
+            let path = scratch.write("prog.cave", src);
+            let out = Command::new(cave_bin())
+                .arg("run")
+                .arg(&path)
+                .output()
+                .expect("failed to spawn cave");
+            assert_eq!(out.status.code(), Some(2), "example {i}");
+            assert_eq!(String::from_utf8_lossy(&out.stderr), "usage: count FILE\n");
+            // The prose after the example: a two-line file prints `2 lines`.
+            assert!(after.contains("prints `2 lines` for a two-line file"));
+            let notes = scratch.write("notes.txt", "one\ntwo\n");
+            let out = Command::new(cave_bin())
+                .arg("run")
+                .arg(&path)
+                .arg("--")
+                .arg(&notes)
+                .output()
+                .expect("failed to spawn cave");
+            assert_eq!(out.status.code(), Some(0), "example {i}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "2 lines\n");
+        }
+    }
+}
+
+// E0304 lists the callee's parameter types and result.
+#[test]
+fn arg_count_note_lists_parameter_types() {
+    let (err, code) = check_program(
+        "fn f() {}\nfn main() -> i32 {\n    var b: bytes = seq_new()\n    let i = std::bytes_find_str(b[0:0], \"x\")\n    f(1)\n    return 0\n}\n",
+        "argcount-note",
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("`std::bytes_find_str` takes `&[u8]`, `&str`, `i32` and returns `i32`"),
+        "{err}"
+    );
+    assert!(
+        err.contains("takes no arguments and returns nothing"),
+        "{err}"
+    ); // No note when a type failed to resolve (it would print `<error>`).
+    let (err, code) = check_program(
+        "fn s(a: Foo) -> i32 {\n    return 1\n}\nfn t() -> Bar {\n    return 1\n}\nfn main() -> i32 {\n    let x = s()\n    t(1)\n    return 0\n}\n",
+        "argcount-note-error",
+    );
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(err.matches("E0304").count(), 2, "{err}");
+    assert!(!err.contains("<error>"), "{err}");
+}
+
+// ADR 0223: `proc::arg_append` accepts a slice as well as a whole buffer.
+#[test]
+fn arg_append_takes_a_slice() {
+    let (out, code) = run_program(
+        "use proc::ProcResult\nfn main() -> i32 {\n    let line = std::bytes_from_str(\"/bin/echo hello  world\")\n    var argv: bytes = seq_new()\n    let a = proc::arg_append(&mut argv, line[0:9])\n    let b = proc::arg_append(&mut argv, line[10:15])\n    let w = std::bytes_from_str(\"world\")\n    let c = proc::arg_append(&mut argv, &w)\n    match proc::spawn_wait(\"/bin/echo\", &argv) {\n        Exited(code) => { return code }\n        _ => { return 99 }\n    }\n}\n",
+        "arg-append-slice",
+    );
+    assert_eq!((out.as_str(), code), ("hello world\n", 0));
+}
+
+// ADR 0224: every native build asks the C compiler for stack-clash probes.
+#[test]
+fn native_build_passes_stack_clash_protection() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("stack-clash-flag");
+    let src = scratch.write("prog.cave", "fn main() -> i32 {\n    return 0\n}\n");
+    let cc = scratch.dir.join("record-cc");
+    std::fs::write(
+        &cc,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/cc-args.log\"\nexec cc \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(cave_bin())
+        .arg("build")
+        .arg(&src)
+        .arg("--cc")
+        .arg(&cc)
+        .arg("-o")
+        .arg(scratch.dir.join("prog"))
+        .output()
+        .expect("failed to spawn cave");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = std::fs::read_to_string(scratch.dir.join("cc-args.log")).unwrap();
+    assert!(
+        log.lines().any(|l| l == "-fstack-clash-protection"),
+        "{log}"
+    );
+}
+
+// ADR 0225: E0207 for an expression statement whose value is unused.
+#[test]
+fn unused_value_warning() {
+    let src = "fn g() -> i32 {\n    return 1\n}\nfn fib(n: i32) -> i32 {\n    if n < 2 {\n        n\n    }\n    var x = 1\n    x == 2\n    let b = true\n    b\n    g()\n    return n\n}\nfn main() -> i32 {\n    print(fib(1))\n    return 0\n}\n";
+    let (err, code) = check_program(src, "unused-value");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(err.matches("warning[E0207]").count(), 3, "{err}");
+    assert!(
+        err.contains("to return this value, write `return` before it"),
+        "{err}"
+    );
+    assert!(err.contains("`==` compares; to assign, write `=`"), "{err}");
+    assert_eq!(err.matches("= note:").count(), 2, "{err}");
+    let (out, code) = run_program(src, "unused-value-run");
+    assert_eq!((out.as_str(), code), ("1\n", 0));
+    // Not beside an error.
+    let (err, code) = check_program(
+        "fn main() -> i32 {\n    let x = 1\n    x\n    let y: i32 = true\n    return 0\n}\n",
+        "unused-value-with-error",
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(!err.contains("E0207"), "{err}"); // Nor beside a borrow error, which a later stage reports.
+    let (err, code) = check_program(
+        "fn main() -> i32 {\n    var x = 1\n    let r = &mut x\n    x\n    *r = 2\n    return 0\n}\n",
+        "unused-value-with-borrow-error",
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("E0403"), "{err}");
+    assert!(!err.contains("E0207"), "{err}");
+    // A broken continuation gets the operator note, not the return note,
+    // and a value in a loop gets no note.
+    let (err, code) = check_program(
+        "fn f(a: i32, b: i32) -> i32 {\n    let x = a\n        - b\n    var i = 0\n    while i < 3 {\n        i\n        i += 1\n    }\n    return x\n}\nfn main() -> i32 {\n    print(f(1, 2))\n    return 0\n}\n",
+        "unused-value-notes",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(err.matches("warning[E0207]").count(), 2, "{err}");
+    assert!(
+        err.contains("move `-` to the end of the previous line"),
+        "{err}"
+    );
+    assert!(!err.contains("write `return`"), "{err}");
+    // `- b * c` on its own line starts with `-` too (it parses as `(-b) * c`).
+    let (err, code) = check_program(
+        "fn f(a: i32, b: i32) -> i32 {\n    let x = a\n        - b * 2\n    return x\n}\nfn main() -> i32 {\n    print(f(1, 2))\n    return 0\n}\n",
+        "unused-value-continuation-binary",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("move `-` to the end of the previous line"),
+        "{err}"
+    );
+    // JSON: a warning, not an error.
+    let scratch = Scratch::new("unused-value-json");
+    let path = scratch.write(
+        "prog.cave",
+        "fn main() -> i32 {\n    let x = 1\n    x\n    return 0\n}\n",
+    );
+    let out = Command::new(cave_bin())
+        .args(["check", path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let report = json::parse_strict(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+    assert_eq!(report.get("errors").unwrap().as_exact_u64(), Some(0));
+    let diags = report.get("diagnostics").unwrap().as_arr().unwrap();
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].get("code").unwrap().as_str(), Some("E0207"));
+    assert_eq!(diags[0].get("severity").unwrap().as_str(), Some("warning"));
 }
 
 // An empty Cave buffer has a NULL data pointer. The HTTP shim copied an
@@ -43495,6 +44325,68 @@ fn main() -> i32 {{
     assert_eq!(out, "-1\n0\n");
 }
 
+// `let v = match ...` and `let v = if ...` (gate 4, candidate 3): one E0100
+// with a note on how to write it, and no cascade from the arms or branches
+// parsed as statements (`else`, `Some`, an undefined `v`).
+#[test]
+fn if_and_match_as_expressions_get_one_error_and_a_note() {
+    let (err, code) = check_program(
+        "fn f(x: i32) -> i32 {\n    let y = if x > 0 { 1 } else if x < 0 { 2 } else { 3 }\n    return y\n}\nfn main() -> i32 {\n    let b = std::bytes_from_str(\"1\")\n    let o = std::parse_i64_decimal(&b)\n    let data = match o {\n        Some(n) => n,\n        None => 0,\n    }\n    print(data)\n    print(f(1))\n    return 0\n}\n",
+        "if-match-expr",
+    );
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(err.matches("error[").count(), 2, "{err}");
+    assert!(err.contains("found `if`"), "{err}");
+    assert!(err.contains("found `match`"), "{err}");
+    assert!(err.contains("`if` is a statement in Cave"), "{err}");
+    assert!(err.contains("`match` is a statement in Cave"), "{err}");
+    // At the start of a line, after a broken line, `if` may be a real
+    // statement: it is not skipped.
+    let (err, code) = check_program(
+        "fn main() -> i32 {\n    let x =\n    if true { print(undefined_name) }\n    return 0\n}\n",
+        "if-line-start",
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(!err.contains("`if` is a statement in Cave"), "{err}");
+    // An unfinished header stops at the next line's statement, so its errors
+    // are still reported (reviews BY, BZ): `for`, `var` and `match` lines,
+    // also inside an unclosed `(`.
+    for (i, next) in [
+        "for i in 0..3 { print(undefined_after) }",
+        "var w: i64 = undefined_after",
+        "match undefined_after { _ => {} }",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (err, code) = check_program(
+            &format!("fn main() -> i32 {{\n    let v = if\n    {next}\n    return 0\n}}\n"),
+            &format!("if-unfinished-{i}"),
+        );
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("undefined name `undefined_after`"), "{err}");
+        let (err, code) = check_program(
+            &format!("fn main() -> i32 {{\n    let v = if (a\n    {next}\n    return 0\n}}\n"),
+            &format!("if-unfinished-paren-{i}"),
+        );
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("undefined name `undefined_after`"), "{err}");
+    }
+    // A header may continue on the line after a bare `if`: one error.
+    let (err, code) = check_program(
+        "fn main() -> i32 {\n    let a = true\n    let v = if\n    a { 1 } else { 2 }\n    return 0\n}\n",
+        "if-header-next-line",
+    );
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(err.matches("error[").count(), 1, "{err}");
+    // `0..=if` is not an assignment: no note.
+    let (err, _) = check_program(
+        "fn main() -> i32 {\n    for i in 0..=if true { 1 } else { 2 } {\n    }\n    return 0\n}\n",
+        "range-eq-if",
+    );
+    assert!(!err.contains("is a statement in Cave"), "{err}");
+}
+
 // A TLS client for two connections to the port in argv[1]: after both
 // handshakes it sends a forged application record (a bad MAC) on the first,
 // then "hello" on the second. Args: port, CA file.
@@ -43661,36 +44553,2860 @@ fn smtp_reply_reader_is_bounded_against_hostile_servers() {
     }
 }
 
-// ADR 0224: every native build asks the C compiler for stack-clash probes.
+// ADR 0219: a copyable field of a sequence element is read and assigned in
+// place, `s[i].f` and `s[i].f = v`: integer, `bool`, `f64` and `u8` fields, a
+// nested struct field, a whole struct field and a whole fixed-array field,
+// through `&mut [T]` and `&[T]`, beside a live shared borrow of an element,
+// on an owning element. The index is evaluated before the value. The
+// interpreter agrees with the compiled program.
 #[test]
-fn native_build_passes_stack_clash_protection() {
-    use std::os::unix::fs::PermissionsExt;
-    let scratch = Scratch::new("stack-clash-flag");
-    let src = scratch.write("prog.cave", "fn main() -> i32 {\n    return 0\n}\n");
-    let cc = scratch.dir.join("record-cc");
-    std::fs::write(
-        &cc,
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/cc-args.log\"\nexec cc \"$@\"\n",
+fn sequence_element_copyable_fields_in_place() {
+    let src = r#"struct Pos {
+    x: i32,
+    y: i32,
+}
+struct Row {
+    count: i64,
+    ok: bool,
+    rate: f64,
+    tag: u8,
+    pos: Pos,
+    grid: [i32; 3],
+    name: str,
+}
+fn bump(rows: &mut [Row], i: i32) {
+    rows[i].count = rows[i].count + 10
+    rows[i].pos.y = 7
+}
+fn total(rows: &[Row]) -> i64 {
+    var t: i64 = 0
+    var i = 0
+    while i < len(rows) {
+        t = t + rows[i].count
+        i = i + 1
+    }
+    return t
+}
+fn idx(n: i32) -> i32 {
+    print(n)
+    return n
+}
+fn main() -> i32 {
+    var rows: [Row] = seq_new()
+    push(rows, Row { count: 1, ok: false, rate: 1.5, tag: 'a', pos: Pos { x: 1, y: 2 }, grid: [1, 2, 3], name: "first" })
+    push(rows, Row { count: 2, ok: true, rate: 2.5, tag: 'b', pos: Pos { x: 3, y: 4 }, grid: [4, 5, 6], name: "second" })
+    rows[0].count = 41
+    rows[0].ok = true
+    rows[1].rate = rows[1].rate * 2.0
+    rows[1].tag = 'z'
+    rows[0].pos.x = rows[1].pos.x + 100
+    rows[1].pos = Pos { x: 9, y: 9 }
+    rows[0].grid = [7, 8, 9]
+    let g = rows[0].grid
+    print(rows[0].count)
+    print(rows[0].ok)
+    print(rows[1].rate)
+    print(rows[1].tag)
+    print(rows[0].pos.x)
+    print(rows[1].pos.y)
+    print(g[2])
+    bump(&mut rows, 1)
+    print(rows[1].count)
+    print(rows[1].pos.y)
+    print(total(&rows))
+    {
+        let r = &rows[0]
+        print(rows[0].count + r.count)
+    }
+    rows[idx(1)].count = idx(5) as i64
+    print(rows[1].count)
+    return 0
+}
+"#;
+    let want = "41\ntrue\n5.0\n122\n103\n9\n9\n12\n7\n53\n82\n1\n5\n5\n";
+    let (out, code) = run_program(src, "elem-fields-ok");
+    assert_eq!((out.as_str(), code), (want, 0));
+    let (iout, icode) = interpret(src);
+    assert_eq!((iout.as_str(), icode), (want, 0));
+}
+
+// ADR 0219: the bounds check is not removed. An index out of range traps, and
+// the check on `s[i].f = e` runs after `e`, so it sees a sequence that `e`
+// shrank. Both backends trap.
+#[test]
+fn sequence_element_field_bounds_are_checked_after_the_value() {
+    for (tag, src) in [
+        (
+            "read",
+            r#"struct Row {
+    count: i64,
+}
+fn main() -> i32 {
+    var rows: [Row] = seq_new()
+    push(rows, Row { count: 1 })
+    print(rows[1].count)
+    return 0
+}
+"#,
+        ),
+        (
+            "shrunk",
+            r#"struct Row {
+    count: i64,
+}
+fn shrink(rows: &mut [Row]) -> i64 {
+    *rows = seq_new()
+    return 7
+}
+fn main() -> i32 {
+    var rows: [Row] = seq_new()
+    push(rows, Row { count: 1 })
+    push(rows, Row { count: 2 })
+    rows[1].count = shrink(&mut rows)
+    print(rows[0].count)
+    return 0
+}
+"#,
+        ),
+    ] {
+        let (out, code) = run_program(src, &format!("elem-fields-trap-{tag}"));
+        assert_eq!(code, 134, "{tag}: {out}");
+        let (_, icode, trap) = interpret_with_trap(src);
+        assert_eq!(icode, 134, "{tag}");
+        assert!(
+            trap.as_deref().unwrap_or("").contains("out of bounds"),
+            "{tag}: {trap:?}"
+        );
+    }
+}
+
+// The destination does not exist when the index runs. Growing the sequence
+// on the right must make the new row available to the store.
+#[test]
+fn sequence_element_field_store_sees_growth_in_the_value() {
+    let src = r#"struct Row {
+    count: i32,
+    label: str,
+}
+fn index() -> i32 {
+    print(64)
+    return 64
+}
+fn grow(rows: &mut [Row]) -> i32 {
+    print(len(rows))
+    while len(rows) < 66 {
+        push(*rows, Row { count: len(rows), label: "added" })
+    }
+    return 400
+}
+fn main() -> i32 {
+    var rows: [Row] = seq_new()
+    push(rows, Row { count: 10, label: "first" })
+    rows[index()].count = grow(&mut rows)
+    print(len(rows))
+    print(rows[0].count)
+    print(rows[64].count)
+    print(rows[65].count)
+    return 0
+}
+"#;
+    let want = "64\n1\n66\n10\n400\n65\n";
+    let (output, exit) = interpret(src);
+    assert_eq!((output.as_str(), exit), (want, 0));
+    let (output, exit) = run_program(src, "elem-field-grow");
+    assert_eq!((output.as_str(), exit), (want, 0));
+    sanitize_and_run_placements(src, "elem-field-grow-san", want);
+}
+
+// ADR 0219: what stays an error. An owning field (E0315 with a note naming
+// the borrow), indexing inside an element, borrowing a field, compound
+// assignment (E0303 with field-shaped advice), a write through `&[T]` or to
+// a `let` sequence, a store while an element borrow is live and a read
+// while an exclusive element borrow is live.
+#[test]
+fn sequence_element_field_rejections() {
+    let decl = "struct Row {\n    count: i64,\n    name: str,\n    grid: [i32; 2],\n}\n";
+    let setup = "    var rows: [Row] = seq_new()\n    push(rows, Row { count: 1, name: \"a\", grid: [1, 2] })\n    let fixed: [Row] = seq_new()\n";
+    let helper = "fn f(rows: &[Row]) {\n    rows[0].count = 3\n}\n";
+    for (tag, extra, stmt, code, needle) in [
+        (
+            "owning-read",
+            "",
+            "let n = rows[0].name",
+            "E0315",
+            "`name` is an owning field",
+        ),
+        (
+            "owning-write",
+            "",
+            "rows[0].name = \"b\"",
+            "E0315",
+            "`name` is an owning field",
+        ),
+        (
+            "inner-index",
+            "",
+            "rows[0].grid[1] = 5",
+            "E0315",
+            "copyable field can be read or assigned",
+        ),
+        (
+            "field-borrow",
+            "",
+            "let r = &rows[0].count",
+            "E0315",
+            "owning sequence element",
+        ),
+        (
+            "compound",
+            "",
+            "rows[0].count += 1",
+            "E0303",
+            "use `s[i].count = s[i].count <op> v`",
+        ),
+        (
+            "shared-ref",
+            helper,
+            "f(&rows)",
+            "E0202",
+            "through a shared reference",
+        ),
+        (
+            "let-seq",
+            "",
+            "fixed[0].count = 3",
+            "E0202",
+            "immutable sequence",
+        ),
+        (
+            "store-while-borrowed",
+            "",
+            "let r = &rows[0]\n    rows[0].count = 2\n    print(r.count)",
+            "E0402",
+            "because it is borrowed",
+        ),
+        (
+            "read-while-exclusive",
+            "",
+            "let w = &mut rows[0]\n    print(rows[0].count)\n    w.count = 2",
+            "E0403",
+            "mutably borrowed",
+        ),
+        (
+            "store-while-seq-borrowed",
+            "",
+            "let r = &rows\n    rows[0].count = 2\n    print(len(r))",
+            "E0402",
+            "because it is borrowed",
+        ),
+        (
+            "read-while-seq-exclusive",
+            "",
+            "let w = &mut rows\n    print(rows[0].count)\n    print(len(w))",
+            "E0403",
+            "mutably borrowed",
+        ),
+    ] {
+        let (err, status) = check_program(
+            &format!("{decl}{extra}fn main() -> i32 {{\n{setup}    {stmt}\n    return 0\n}}\n"),
+            &format!("elem-fields-{tag}"),
+        );
+        assert_eq!(status, 1, "{tag}: {err}");
+        assert!(err.contains(code) && err.contains(needle), "{tag}: {err}");
+    }
+    // A nested owning field: the note names the whole path.
+    let (err, status) = check_program(
+        "struct Inner {\n    name: str,\n}\nstruct Row {\n    inner: Inner,\n}\nfn main() -> i32 {\n    var rows: [Row] = seq_new()\n    push(rows, Row { inner: Inner { name: \"a\" } })\n    let n = rows[0].inner.name\n    return 0\n}\n",
+        "elem-fields-nested-owning",
+    );
+    assert_eq!(status, 1, "{err}");
+    assert!(
+        err.contains("`inner.name` is an owning field") && err.contains("`r.inner.name`"),
+        "{err}"
+    );
+}
+
+/// ADR 0227: `match` on an integer, `u8` or `bool` takes literal patterns.
+/// The subject is evaluated once, arms are tried in order, and the native
+/// build and the reference interpreter agree. The reference's example runs.
+#[test]
+fn match_on_integer_and_bool_literals() {
+    // A redundant arm (a repeat) reports itself and hides nothing else:
+    // the missing return and the missing `_` are still reported.
+    let (err, code) = check_program(
+        "fn f(n: i32) -> i32 {\n    match n {\n        0 => {\n            print(1)\n        }\n        0 => {\n            print(2)\n        }\n    }\n}\nfn main() -> i32 {\n    return 0\n}\n",
+        "ml-redundant",
+    );
+    assert_eq!(code, 1, "{err}");
+    for want in ["error[E0703]", "error[E0701]", "error[E0306]"] {
+        assert!(err.contains(want), "{want}: {err}");
+    }
+    let src = "fn name(n: i32) -> i32 {\n    match n {\n        0 => {\n            return 100\n        }\n        -1 => {\n            return 99\n        }\n        _ => {\n            return n * 2\n        }\n    }\n}\nfn kind(c: u8) -> i32 {\n    match c {\n        'a' => {\n            return 1\n        }\n        _ => {\n            return 0\n        }\n    }\n}\nfn flag(b: bool) -> i32 {\n    match b {\n        true => {\n            return 1\n        }\n        false => {\n            return 0\n        }\n    }\n}\nfn next(c: &mut i64) -> i64 {\n    *c = *c + 1\n    print(*c)\n    return *c\n}\nfn main() -> i32 {\n    print(name(0) + name(-1) + name(7))\n    let s = \"ab\"\n    print(kind(s[0]) * 10 + kind(s[1]))\n    print(flag(true) * 10 + flag(false))\n    var c: i64 = 0\n    match next(&mut c) {\n        5000000000 => {\n            print(50)\n        }\n        1 => {\n            print(10)\n        }\n        _ => {\n            print(0)\n        }\n    }\n    var total = 0\n    for i in 0..10 {\n        match i % 4 {\n            0 => {\n                continue\n            }\n            3 => {\n                if i > 6 {\n                    break\n                }\n                total = total + 100\n            }\n            _ => {\n                total = total + i\n            }\n        }\n    }\n    print(total)\n    return 0\n}\n";
+    let src = src.replace(
+        "    return 0\n}\n",
+        "    let lo: i32 = -2147483647 - 1\n    match lo {\n        -2147483648 => {\n            print(1)\n        }\n        _ => {\n            print(0)\n        }\n    }\n    let hi: i64 = 9223372036854775807\n    match hi {\n        9223372036854775807 => {\n            print(1)\n        }\n        _ => {\n            print(0)\n        }\n    }\n    return 0\n}\n",
+    );
+    let src = src.as_str();
+    let want = "213\n10\n10\n1\n10\n114\n1\n1\n";
+    assert_eq!(run_program(src, "match-literals"), (want.to_string(), 0));
+    assert_eq!(interpret(src), (want.to_string(), 0));
+
+    let doc = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/ai/language-reference.md"),
     )
     .unwrap();
-    std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let start = doc
+        .find("fn describe(code: i32) -> i32 {")
+        .expect("reference example");
+    let end = start + doc[start..].find("\n  ```").unwrap();
+    let example: String = doc[start..end]
+        .lines()
+        .map(|l| l.strip_prefix("  ").unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prog = format!("{example}\nfn main() -> i32 {{\n    print(describe(0) + describe(-1) + describe(4))\n    return 0\n}}\n");
+    assert_eq!(
+        run_program(&prog, "match-literals-doc"),
+        ("38\n".to_string(), 0)
+    );
+
+    let main = "fn main() -> i32 {\n    return 0\n}\n";
+    for (tag, body, want) in [
+        ("no-wildcard", "fn f(n: i32) -> i32 {\n    match n {\n        0 => {\n            return 1\n        }\n    }\n    return 0\n}\n", "error[E0701]: non-exhaustive `match` on `i32`"),
+        ("bool-missing", "fn f(n: bool) -> i32 {\n    match n {\n        true => {\n            return 1\n        }\n    }\n}\n", "error[E0701]: non-exhaustive `match` on `bool`: missing false"),
+        ("repeat", "fn f(n: i32) -> i32 {\n    match n {\n        0 => {\n            return 1\n        }\n        0 => {\n            return 2\n        }\n        _ => {\n            return 3\n        }\n    }\n}\n", "error[E0703]: value `0` is already covered"),
+        ("useless-wildcard", "fn f(n: bool) -> i32 {\n    match n {\n        true => {\n            return 1\n        }\n        false => {\n            return 1\n        }\n        _ => {\n            return 2\n        }\n    }\n}\n", "error[E0703]: the `_` arm covers no value"),
+        ("after-wildcard", "fn f(n: i32) -> i32 {\n    match n {\n        _ => {\n            return 1\n        }\n        0 => {\n            return 2\n        }\n    }\n}\n", "error[E0703]: this arm is unreachable"),
+        ("u8-range", "fn f(n: u8) -> i32 {\n    match n {\n        256 => {\n            return 1\n        }\n        _ => {\n            return 3\n        }\n    }\n}\n", "error[E0302]: integer literal `256` is out of range for type `u8`"),
+        ("u8-negative", "fn f(n: u8) -> i32 {\n    match n {\n        -1 => {\n            return 1\n        }\n        _ => {\n            return 3\n        }\n    }\n}\n", "error[E0302]: integer literal `-1` is out of range for type `u8`"),
+        ("kind", "fn f(n: i32) -> i32 {\n    match n {\n        true => {\n            return 1\n        }\n        _ => {\n            return 2\n        }\n    }\n}\n", "error[E0300]: expected an integer pattern of type `i32`, found `true`"),
+        ("binder", "fn f(n: i32) -> i32 {\n    match n {\n        0 => {\n            return 1\n        }\n        x => {\n            return x\n        }\n    }\n}\n", "error[E0300]: a pattern on `i32` is a literal or `_`, found `x`"),
+        ("enum-subject", "enum C {\n    A,\n    B,\n}\nfn f(n: C) -> i32 {\n    match n {\n        0 => {\n            return 1\n        }\n        _ => {\n            return 2\n        }\n    }\n}\n", "found the literal `0`"),
+        ("i32-below-min", "fn f(n: i32) -> i32 {\n    match n {\n        -2147483649 => {\n            return 1\n        }\n        _ => {\n            return 2\n        }\n    }\n}\n", "error[E0302]: integer literal `-2147483649` is out of range for type `i32`"),
+        ("bool-int", "fn f(n: bool) -> i32 {\n    match n {\n        true => {\n            return 1\n        }\n        0 => {\n            return 2\n        }\n    }\n}\n", "error[E0300]: expected `true` or `false`, found `0`"),
+        ("name-then-wildcard", "fn f(n: i32) -> i32 {\n    match n {\n        x => {\n            return x\n        }\n        _ => {\n            return 2\n        }\n    }\n}\n", "found `x`"),
+        ("too-large", "fn f(n: i64) -> i32 {\n    match n {\n        0 => {\n            return 1\n        }\n        99999999999999999999 => {\n            return 1\n        }\n        _ => {\n            return 2\n        }\n    }\n}\n", "error[E0003]"),
+        ("after-wildcard-name", "fn f(n: i32) -> i32 {\n    match n {\n        _ => {\n            return 1\n        }\n        x => {\n            return x\n        }\n    }\n}\n", "error[E0703]: this arm is unreachable"),
+        ("binders-on-int", "fn f(n: i32) -> i32 {\n    match n {\n        S(a, c) => {\n            return a + c\n        }\n        _ => {\n            return 2\n        }\n    }\n}\n", "found `S`"),
+        ("wildcard-binder", "fn f(n: i32) -> i32 {\n    match n {\n        0 => {\n            return 1\n        }\n        _(z) => {\n            return z\n        }\n    }\n}\n", "error[E0704]"),
+        ("enum-too-large", "enum E {\n    A,\n}\nfn f(e: E) -> i32 {\n    match e {\n        99999999999999999999 => {\n            return 1\n        }\n        _ => {\n            return 2\n        }\n    }\n}\n", "error[E0003]"),
+        ("reference", "fn f(n: &i32) -> i32 {\n    match n {\n        0 => {\n            return 1\n        }\n        _ => {\n            return 2\n        }\n    }\n}\n", "match the value behind it with `match *n`"),
+    ] {
+        let (err, code) = check_program(&format!("{body}{main}"), &format!("ml-{tag}"));
+        assert_eq!(code, 1, "{tag}: {err}");
+        assert!(err.contains(want), "{tag}: {err}");
+        assert!(err.contains("failed with 1 error(s)"), "{tag}: {err}");
+    }
+}
+
+/// Ranges and guards in a pattern are one targeted error each, with no
+/// follow-on coverage, return or parse errors (they were three or four
+/// errors before; each was always a parse error). Alternatives are
+/// accepted since ADR 0232 (`match_pattern_alternatives`).
+#[test]
+fn pattern_ranges_and_guards_are_one_error() {
+    for (tag, subject, pattern, want) in [
+        ("range", "n", "1..5", "Cave has no range patterns"),
+        ("range-incl", "n", "1..=5", "Cave has no range patterns"),
+        ("guard-int", "n", "0 if n > 1", "Cave has no match guards"),
+        (
+            "guard-enum",
+            "o",
+            "Some(x) if x > 1",
+            "Cave has no match guards",
+        ),
+    ] {
+        // No `_` arm after an enum alternative: its other variants are not
+        // listed as missing on top of the one error.
+        let rest = if subject == "e" {
+            "C => {\n            return 3\n        }"
+        } else {
+            "_ => {\n            return 2\n        }"
+        };
+        let src = format!(
+            "use std::Option\nenum E {{\n    A,\n    B,\n    C,\n}}\nfn f(n: i32, o: Option<i32>, e: E) -> i32 {{\n    match {subject} {{\n        {pattern} => {{\n            return 1\n        }}\n        {rest}\n    }}\n}}\nfn main() -> i32 {{\n    return 0\n}}\n"
+        );
+        let (err, code) = check_program(&src, &format!("pat-tail-{tag}"));
+        assert_eq!(code, 1, "{tag}: {err}");
+        assert!(err.contains(want), "{tag}: {err}");
+        assert!(err.contains("failed with 1 error(s)"), "{tag}: {err}");
+    }
+}
+
+/// ADR 0232: `1 | 2 =>` and `A | B(_) =>`. The native build, `--release`
+/// with data-stack placement and the interpreter (after the borrow, drop
+/// and IR checks) agree; each error is reported once, with nothing after.
+#[test]
+fn match_pattern_alternatives() {
+    let src = "use std::Option\nenum Kind {\n    A,\n    B(i64),\n    C,\n    D(bytes),\n}\nfn classify(n: i32) -> i32 {\n    match n {\n        0 | 1 => {\n            return 10\n        }\n        2 | 3 | -4 => {\n            return 20\n        }\n        _ => {\n            return 30\n        }\n    }\n}\nfn kind(k: Kind) -> i32 {\n    match k {\n        A | C => {\n            return 1\n        }\n        B(_) | D(_) => {\n            return 2\n        }\n    }\n}\nfn vowel(c: u8) -> bool {\n    match c {\n        'a' | 'e' | 'i'\n        | 'o' | 'u' => {\n            return true\n        }\n        _ => {\n            return false\n        }\n    }\n}\nfn flag(b: bool) -> i32 {\n    match b {\n        true | false => {\n            return 7\n        }\n    }\n}\nfn main() -> i32 {\n    var i = -5\n    while i < 6 {\n        print(classify(i))\n        i = i + 1\n    }\n    print(kind(Kind::A))\n    print(kind(Kind::B(3)))\n    print(kind(Kind::C))\n    let s = \"xy\"\n    let d = to_bytes(s)\n    print(kind(Kind::D(d)))\n    print(vowel('o'))\n    print(vowel('x'))\n    print(flag(true))\n    let o: Option<i64> = Option::None\n    match o {\n        Some(_) | None => {\n            print(99)\n        }\n    }\n    return 0\n}\n";
+    let want = "30\n20\n30\n30\n30\n10\n10\n20\n20\n30\n30\n1\n2\n1\n2\ntrue\nfalse\n7\n99\n";
+    assert_eq!(run_program(src, "match-alt"), (want.to_string(), 0));
+    assert_eq!(
+        run_program_placement(src, "match-alt-ds", Some("data-stack")),
+        (want.to_string(), 0)
+    );
+    assert_eq!(interpret_with_std(src), (want.to_string(), 0));
+
+    let main = "fn main() -> i32 {\n    return 0\n}\n";
+    let int_fn = |arms: &str| {
+        format!("fn f(n: i32) -> i32 {{\n    match n {{\n{arms}\n        _ => {{\n            return 9\n        }}\n    }}\n}}\n")
+    };
+    let enum_fn = |arms: &str| {
+        format!("enum E {{\n    A(i32),\n    B,\n    C,\n}}\nfn f(e: E) -> i32 {{\n    match e {{\n{arms}\n    }}\n}}\n")
+    };
+    let arm = |p: &str| format!("        {p} => {{\n            return 1\n        }}");
+    for (tag, body, want) in [
+        (
+            "repeat-within",
+            int_fn(&arm("1 | 2 | 1")),
+            vec!["error[E0703]: value `1` is already covered"],
+        ),
+        (
+            "repeat-across",
+            int_fn(&format!("{}\n{}", arm("1"), arm("2 | 1"))),
+            vec!["error[E0703]: value `1` is already covered"],
+        ),
+        (
+            "wildcard-alt",
+            int_fn(&arm("1 | _")),
+            vec!["error[E0100]: `_` matches every value, so it cannot be one of several alternatives"],
+        ),
+        (
+            "out-of-range",
+            int_fn(&arm("1 | 3000000000")),
+            vec!["error[E0302]: integer literal `3000000000` is out of range for type `i32`"],
+        ),
+        (
+            "wrong-kind",
+            int_fn(&arm("1 | true")),
+            vec!["error[E0300]: expected an integer pattern of type `i32`, found `true`"],
+        ),
+        (
+            "oror",
+            int_fn(&arm("1 || 2")),
+            vec!["error[E0100]: alternatives in a pattern are separated by one `|`, found `||`"],
+        ),
+        (
+            "dangling",
+            int_fn(&arm("1 |")),
+            vec!["error[E0100]: expected a pattern after `|`"],
+        ),
+        (
+            "dangling-oror",
+            int_fn(&arm("1 ||")),
+            vec!["error[E0100]: expected a pattern after `||`"],
+        ),
+        (
+            "empty-between",
+            int_fn(&arm("1 | | 2")),
+            vec!["error[E0100]: expected a pattern between these `|`"],
+        ),
+        (
+            "leading-pipe",
+            int_fn(&arm("| 1 | 2")),
+            vec!["error[E0100]: a pattern does not start with `|`"],
+        ),
+        (
+            "name-beside-literal",
+            int_fn(&arm("1 | x").replace("return 1", "return x")),
+            vec!["error[E0300]: a pattern on `i32` is a literal or `_`, found `x`"],
+        ),
+        (
+            "enum-literal-first",
+            enum_fn(&format!("{}\n{}", arm("3 | B"), arm("A(_) | C"))),
+            vec!["error[E0300]: expected a variant of enum `prog::E`, found the literal `3`"],
+        ),
+        (
+            "enum-huge-first",
+            enum_fn(&format!("{}\n{}", arm("99999999999999999999 | B"), arm("A(_) | C"))),
+            vec!["error[E0003]"],
+        ),
+        (
+            "enum-wildcard-first",
+            enum_fn(&format!("{}\n{}", arm("_ | B"), arm("C"))),
+            vec!["error[E0100]: `_` matches every value, so it cannot be one of several alternatives"],
+        ),
+        (
+            "leading-oror",
+            int_fn(&arm("|| 1")),
+            vec!["error[E0100]: a pattern does not start with `|`"],
+        ),
+        (
+            "enum-wildcard-alt",
+            enum_fn(&arm("B | _")),
+            vec!["error[E0100]: `_` matches every value, so it cannot be one of several alternatives"],
+        ),
+        (
+            "enum-nested-alt",
+            enum_fn(&format!("{}\n{}", arm("B | A(E::C)"), arm("C"))),
+            vec!["error[E0100]: a payload binder is a plain name; nested patterns are not supported"],
+        ),
+        (
+            "named-binders",
+            enum_fn(&format!("{}\n{}", arm("A(x) | B").replace("return 1", "return x"), arm("C"))),
+            vec!["error[E0100]: an arm with alternatives (`|`) binds no names, found `x`"],
+        ),
+        (
+            "arity",
+            enum_fn(&format!("{}\n{}", arm("A | B"), arm("C"))),
+            vec!["error[E0704]: variant `A` has 1 payload field(s), but the pattern binds 0"],
+        ),
+        (
+            "unknown-variant",
+            enum_fn(&format!("{}\n{}", arm("B | Q"), arm("A(_)"))),
+            vec!["error[E0702]: enum `prog::E` has no variant `Q`"],
+        ),
+        (
+            "enum-repeat",
+            enum_fn(&format!("{}\n{}", arm("B | B"), arm("A(_) | C"))),
+            vec!["error[E0703]: variant `B` is already covered"],
+        ),
+        (
+            "enum-literal",
+            enum_fn(&format!("{}\n{}", arm("B | 3"), arm("A(_) | C"))),
+            vec!["error[E0300]: expected a variant of enum `prog::E`, found the literal `3`"],
+        ),
+        (
+            "enum-missing",
+            enum_fn(&arm("A(_) | B")),
+            vec!["error[E0701]: non-exhaustive `match` on `prog::E`: missing variant(s) C"],
+        ),
+        (
+            "bool-covered",
+            "fn f(n: bool) -> i32 {\n    match n {\n        true | false => {\n            return 1\n        }\n        _ => {\n            return 2\n        }\n    }\n}\n".to_string(),
+            vec!["error[E0703]: the `_` arm covers no value"],
+        ),
+    ] {
+        let (err, code) = check_program(&format!("{body}{main}"), "prog");
+        assert_eq!(code, 1, "{tag}: {err}");
+        for w in &want {
+            assert!(err.contains(w), "{tag}: {err}");
+        }
+        assert!(
+            err.contains(&format!("failed with {} error(s)", want.len())),
+            "{tag}: {err}"
+        );
+    }
+}
+
+/// ADR 0241: a constant names an array length, in a type (`[u8; N]`, a
+/// struct field, a generic struct's field, a parameter) and in a repeat
+/// (`[0; N]`), natively, in the interpreter and under sanitizers; each
+/// mistake is one error.
+#[test]
+fn const_array_lengths() {
+    let src = "const N: i32 = 4\nconst M: i64 = 8\nconst K: u8 = 2\nstruct Buf {\n    data: [u8; N],\n    wide: [i64; M],\n}\nstruct G<T> {\n    v: [T; K],\n}\nfn sum(a: [u8; N]) -> i32 {\n    var t = 0\n    for i in 0..N {\n        t = t + (a[i] as i32)\n    }\n    return t\n}\nfn main() -> i32 {\n    var b = Buf { data: [1 as u8; N], wide: [7; M] }\n    b.data[2] = 9 as u8\n    print(sum(b.data))\n    print(b.wide[7])\n    let z: [i32; N] = [0; N]\n    print(z[3])\n    let g = G { v: [true; K] }\n    print(g.v[1])\n    return 0\n}\n";
+    let want = "12\n7\n0\ntrue\n";
+    assert_eq!(run_program(src, "const-len"), (want.to_string(), 0));
+    assert_eq!(interpret(src), (want.to_string(), 0));
+    sanitize_and_run(src, "const-len-san", want);
+
+    // An imported constant.
+    let s = Scratch::new("const-len-mod");
+    s.write("m.cave", "pub const SIZE: i32 = 3\n");
+    let a = s.write(
+        "a.cave",
+        "use m::SIZE\nfn main() -> i32 {\n    let a: [i32; SIZE] = [5; SIZE]\n    print(a[2])\n    return 0\n}\n",
+    );
     let out = Command::new(cave_bin())
-        .arg("build")
-        .arg(&src)
-        .arg("--cc")
-        .arg(&cc)
-        .arg("-o")
-        .arg(scratch.dir.join("prog"))
+        .arg("run")
+        .arg(&a)
         .output()
-        .expect("failed to spawn cave");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "5\n");
+
+    // One error per mistake.
+    let cases = [
+        ("const N: i32 = 0\n", "let a = [1; N]", "error[E0312]: invalid array length 0 (constant `N`)"),
+        ("const N: i32 = -2\n", "let a: [u8; N] = [0 as u8; 1]", "error[E0312]: invalid array length -2 (constant `N`)"),
+        ("const N: i64 = 5000000000\n", "let a = [1; N]", "error[E0312]: invalid array length 5000000000"),
+        ("const N: bool = true\n", "let a = [1; N]", "error[E0300]: an array length is an integer, but constant `N` has type `bool`"),
+        ("const N: f64 = 1.5\n", "let a = [1; N]", "has type `f64`"),
+        ("", "let a = [1; Q]", "error[E0200]: `Q` is not a constant; an array length is an integer literal or a constant"),
+        ("", "let n = 3\n    let a = [1; n]", "for a length known only at run time, use a sequence `[T]`"),
+        ("const N: i32 = 2\n", "let N = 2\n    let a = [1; N]", "error[E0300]: `N` is a local variable here, which hides the constant `N`"),
+        ("", "let a: [i32; m::SIZE] = [1; 3]", "error[E0100]: an array length is an integer literal or a constant's name, without a path; import a module's constant with `use`"),
+        ("const A: i32 = B\nconst B: i32 = A\n", "let a = [1; A]", "error[E0327]: constant `A` depends on its own value"),
+        ("const N: i32 = 1 / 0\n", "let a = [1; N]", "error[E03"),
+        // Review: a bad constant is reported once, however many uses.
+        ("const N: i32 = 0\nenum E {\n    A([u8; N]),\n}\nfn f(a: [u8; N], b: [u8; N]) -> i32 {\n    return 0\n}\n", "let a = [1; N]", "error[E0312]: invalid array length 0 (constant `N`)"),
+        ("const N: bool = true\nfn f(a: [u8; N]) -> [u8; N] {\n    return a\n}\n", "let a = [1; N]", "has type `bool`"),
+        // Review: a whole path is one error, and no guessed `use` note.
+        ("", "let a: [u8; a::b::c] = [0 as u8; 1]", "without a path"),
+        // Review: a missing `]` after a name is about the bracket.
+        ("const N: i32 = 2\n", "let a: [u8; N = [0 as u8; 2]", "error[E0100]"),
+        ("const N: i32 = 2\n", "let a: [u8; N,] = [0 as u8; 2]", "to close the array type"),
+        // A constant repeating a function's name: E0201 only for the lengths.
+        ("const N: i32 = 2\nfn N() -> i32 {\n    return 1\n}\nstruct S {\n    a: [u8; N],\n}\n", "let a = [1; N]", "error[E0201]"),
+    ];
+    for (items, body, want) in cases {
+        let src = format!("{items}fn main() -> i32 {{\n    {body}\n    return 0\n}}\n");
+        assert!(!src.contains("note: import"), "{src}");
+        let (err, code) = check_program(&src, "const-len-err");
+        assert_ne!(code, 0, "{src}");
+        assert!(err.contains(want), "{want}\n{err}");
+        assert_eq!(err.matches("error[").count(), 1, "{src}\n{err}");
+    }
+
+    // Review: a public item whose type names a constant length is listed as
+    // unsupported in the API manifest, so `api-diff` refuses rather than
+    // missing a changed length.
+    let s = Scratch::new("const-len-api");
+    s.write(
+        "m.cave",
+        "const LEN: i32 = 4\npub struct Buf {\n    data: [u8; LEN],\n}\npub fn take(b: [u8; LEN]) -> i32 {\n    return 0\n}\npub fn ok() -> i32 {\n    return 1\n}\n",
     );
-    let log = std::fs::read_to_string(scratch.dir.join("cc-args.log")).unwrap();
-    assert!(
-        log.lines().any(|l| l == "-fstack-clash-protection"),
-        "{log}"
+    let a = s.write(
+        "a.cave",
+        "use m::ok\nfn main() -> i32 {\n    return ok()\n}\n",
     );
+    let out = Command::new(cave_bin())
+        .args(["analyze"])
+        .arg(&a)
+        .args(["--export", "m"])
+        .output()
+        .unwrap();
+    let manifest = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        manifest.contains(
+            "{\"name\":\"take\",\"reason\":\"a type uses a constant as an array length (ADR 0241)"
+        ) && manifest.contains("{\"name\":\"Buf\",\"reason\":")
+            && manifest.contains("\"name\":\"ok\""),
+        "{manifest}"
+    );
+    let mf = s.write("m.json", &manifest);
+    let out = Command::new(cave_bin())
+        .arg("api-diff")
+        .arg(&mf)
+        .arg(&mf)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("must have an empty `unsupported` array"));
+    let out = Command::new(cave_bin())
+        .args(["analyze"])
+        .arg(&a)
+        .args(["--inspect", "m::Buf"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    // `--inspect` gives the checked length (ADR 0246), never the name of
+    // the (private) constant.
+    assert!(
+        text.contains("Buf { data: [u8; 4] }") && !text.contains("LEN"),
+        "{text}"
+    );
+    // Re-review: the workspace graph and the context bundle (for reading)
+    // show the items as written, and a public constant is not a function.
+    s.write(
+        "m.cave",
+        "const LEN: i32 = 4\npub const K: i32 = 1\npub struct Buf {\n    data: [u8; LEN],\n}\npub enum E {\n    A([u8; LEN]),\n    B,\n}\npub fn take(b: [u8; LEN]) -> i32 {\n    return 0\n}\npub fn ok() -> i32 {\n    return 1\n}\n",
+    );
+    let out = Command::new(cave_bin())
+        .args(["analyze"])
+        .arg(&a)
+        .arg("--workspace")
+        .output()
+        .unwrap();
+    let ws = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        ws.contains(
+            "\"public\":{\"functions\":[\"ok\",\"take\"],\"structs\":[\"Buf\"],\"enums\":[\"E\"],\"constants\":[\"K\"]}"
+        ),
+        "{ws}"
+    );
+    let out = Command::new(cave_bin())
+        .args(["analyze"])
+        .arg(&a)
+        .args(["--context", "m"])
+        .output()
+        .unwrap();
+    let ctx = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        ctx.contains("\"total\":4") && ctx.contains("[u8; LEN]"),
+        "{ctx}"
+    );
+    // The public constant is named, not dropped silently.
+    assert!(
+        ctx.contains("\"undescribed\":[{\"name\":\"K\",\"reason\":\"a public constant (ADR 0234)"),
+        "{ctx}"
+    );
+    // Items shown with a named length are listed too: the length's value is
+    // not given (adoption ruling, 2026-12-14).
+    for item in ["Buf", "E", "take"] {
+        assert!(
+            ctx.contains(&format!("{{\"name\":\"{item}\",\"reason\":\"shown as written: a type uses a constant as an array length")),
+            "{item}: {ctx}"
+        );
+    }
+    assert!(!ctx.contains("{\"name\":\"ok\",\"reason\""), "{ctx}");
+    // A public struct described exactly is not listed because a private
+    // function of the same name has a named length (review of e72ba1f).
+    s.write(
+        "m.cave",
+        "const LEN: i32 = 4\npub struct Buf {\n    data: i32\n}\nfn Buf(b: [u8; LEN]) -> i32 {\n    return 0\n}\npub fn ok() -> i32 {\n    return 1\n}\n",
+    );
+    let out = Command::new(cave_bin())
+        .args(["analyze"])
+        .arg(&a)
+        .args(["--context", "m"])
+        .output()
+        .unwrap();
+    let ctx = String::from_utf8_lossy(&out.stdout);
+    assert!(ctx.contains("\"undescribed\":[]"), "{ctx}");
+}
+
+/// ADR 0234: top-level constants. Each folded value equals the same
+/// expression computed at run time (the second line of each pair); the
+/// native build, data-stack placement and the interpreter agree; module
+/// uses, imports and shadowing work; each error is exactly one diagnostic.
+#[test]
+fn const_items() {
+    let src = "const LIMIT: i32 = 10\nconst BIG: i64 = 1 << 40\npub const MASK: u8 = 240 | 15\nconst NEG: i32 = -2147483648\nconst WRAP: i32 = 2147483647 + 1\nconst HALF: i32 = LIMIT / 2\nconst ON: bool = LIMIT > 5 && !false\nconst PI: f64 = 3.25\nconst NPI: f64 = -PI\nconst MINDIV: i32 = NEG / -1\nconst MINREM: i32 = NEG % -1\nconst SHR: i32 = -17 >> 2\nconst BYTE: u8 = 200 + 100\nconst NOT: i64 = ~5\nconst MUL: i64 = 3037000500 * 3037000500\nconst SC: bool = false && 1 / 0 == 0\nconst FLT: bool = NPI < -3.0 && PI >= 3.25 && -0.0 == 0.0\nfn main() -> i32 {\n    print(LIMIT)\n    print(BIG)\n    let one: i64 = 1\n    print(one << 40)\n    print(MASK)\n    print(NEG)\n    print(WRAP)\n    let max: i32 = 2147483647\n    print(max + 1)\n    print(HALF)\n    print(ON)\n    print(NPI)\n    print(MINDIV)\n    print(NEG / -1)\n    print(MINREM)\n    print(SHR)\n    let m17 = -17\n    print(m17 >> 2)\n    print(BYTE)\n    let b: u8 = 200\n    print(b + 100)\n    print(NOT)\n    print(MUL)\n    let big: i64 = 3037000500\n    print(big * big)\n    print(SC)\n    print(FLT)\n    let z = -0.0\n    print(NPI < -3.0 && PI >= 3.25 && z == 0.0)\n    var t = 0\n    for i in 0..LIMIT {\n        t = t + i\n    }\n    print(t)\n    let LIMIT = 3\n    print(LIMIT)\n    return 0\n}\n";
+    let want = "10\n1099511627776\n1099511627776\n255\n-2147483648\n-2147483648\n-2147483648\n5\ntrue\n-3.25\n-2147483648\n-2147483648\n0\n-5\n-5\n44\n44\n-6\n-9223372036709301616\n-9223372036709301616\nfalse\ntrue\ntrue\n45\n3\n";
+    assert_eq!(run_program(src, "const-items"), (want.to_string(), 0));
+    assert_eq!(
+        run_program_placement(src, "const-items-ds", Some("data-stack")),
+        (want.to_string(), 0)
+    );
+    assert_eq!(interpret(src), (want.to_string(), 0));
+
+    // Across modules: `m::N`, `use m::N`, a constant built from another,
+    // and a private one reached through a function.
+    let scratch = Scratch::new("const-modules");
+    scratch.write(
+        "limits.cave",
+        "pub const MAX: i32 = 100\npub const DOUBLE: i32 = MAX * 2\nconst SECRET: i32 = 7\npub fn secret() -> i32 {\n    return SECRET\n}\n",
+    );
+    let main = scratch.write(
+        "main.cave",
+        "use limits::DOUBLE\nfn main() -> i32 {\n    print(limits::MAX)\n    print(DOUBLE)\n    print(limits::secret())\n    return 0\n}\n",
+    );
+    let out = Command::new(cave_bin())
+        .arg("run")
+        .arg(&main)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "100\n200\n7\n");
+    let check = |file: &std::path::Path| {
+        let out = Command::new(cave_bin())
+            .arg("check")
+            .arg(file)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let imp = scratch.write(
+        "imp.cave",
+        "use limits::SECRET\nfn main() -> i32 {\n    print(SECRET)\n    return 0\n}\n",
+    );
+    let err = check(&imp);
+    assert!(
+        err.contains("error[E0602]: module `limits` has no public item `SECRET`"),
+        "{err}"
+    );
+    assert!(err.contains("failed with 1 error(s)"), "{err}");
+    // A cycle through two modules' constants is one import cycle.
+    let cyc = scratch.write(
+        "cyc.cave",
+        "pub const B: i32 = cyc2::A\nfn main() -> i32 {\n    print(B)\n    return 0\n}\n",
+    );
+    scratch.write("cyc2.cave", "pub const A: i32 = cyc::B + 1\n");
+    let err = check(&cyc);
+    assert!(err.contains("error[E0604]"), "{err}");
+    assert!(err.contains("failed with 1 error(s)"), "{err}");
+    // The manifest says a public constant is not described yet.
+    let out = Command::new(cave_bin())
+        .arg("analyze")
+        .arg(&main)
+        .args(["--export", "limits", "--json"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("\"unsupported\":[{\"name\":\"MAX\""),
+        "{text}"
+    );
+    let out = Command::new(cave_bin())
+        .arg("analyze")
+        .arg(&main)
+        .args(["--inspect", "limits::MAX", "--json"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    // `--inspect` describes it by its checked type and value.
+    assert!(
+        text.contains("\"kind\":\"const\"") && text.contains("\"type\":\"i32\",\"value\":\"100\""),
+        "{text}"
+    );
+    let bad = scratch.write(
+        "bad.cave",
+        "fn main() -> i32 {\n    print(limits::SECRET)\n    print(limits::NOPE)\n    return 0\n}\n",
+    );
+    let out = Command::new(cave_bin())
+        .arg("check")
+        .arg(&bad)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("error[E0602]: module `limits` has no public item `SECRET`"),
+        "{err}"
+    );
+    assert!(
+        err.contains("error[E0602]: module `limits` has no public item `NOPE`"),
+        "{err}"
+    );
+    assert!(err.contains("failed with 2 error(s)"), "{err}");
+
+    for (tag, items, body, want) in [
+        (
+            "cycle",
+            "const A: i32 = B + 1\nconst B: i32 = A\n",
+            "",
+            "error[E0327]: constant `A` depends on its own value",
+        ),
+        (
+            "self",
+            "const A: i32 = A\n",
+            "",
+            "error[E0327]: constant `A` depends on its own value",
+        ),
+        (
+            "div-zero",
+            "const A: i32 = 1 / 0\n",
+            "",
+            "error[E0326]: the value of constant `A` divides by zero",
+        ),
+        (
+            "shift",
+            "const A: i32 = 1 << 32\n",
+            "",
+            "error[E0326]: the value of constant `A` shifts by a count outside the type's width",
+        ),
+        (
+            "call",
+            "fn f() -> i32 {\n    return 1\n}\nconst A: i32 = f()\n",
+            "",
+            "error[E0326]: the value of constant `A` uses something other than literals",
+        ),
+        ("cast", "const A: i64 = 3 as i64\n", "", "error[E0326]"),
+        (
+            "f64-arith",
+            "const A: f64 = 1.5 * 2.0\n",
+            "",
+            "error[E0326]: the value of constant `A` uses `f64` arithmetic",
+        ),
+        (
+            "type",
+            "const A: str = \"x\"\n",
+            "    print(&A)\n",
+            "error[E0328]: a constant's type is `i32`, `i64`, `u8`, `bool` or `f64`, found `str`",
+        ),
+        (
+            "range",
+            "const A: u8 = 256\n",
+            "",
+            "error[E0302]: integer literal `256` is out of range for type `u8`",
+        ),
+        (
+            "mismatch",
+            "const A: i64 = 3\nconst B: i32 = A\n",
+            "",
+            "error[E0300]: expected `i32` for this constant, found `i64`",
+        ),
+        (
+            "use-type",
+            "const A: i64 = 3\n",
+            "    let x: i32 = A\n",
+            "error[E0300]: expected `i32` for this binding, found `i64`",
+        ),
+        (
+            "assign",
+            "const A: i32 = 3\n",
+            "    A = 4\n",
+            "error[E0315]: `A` is a constant, a value with no place in memory",
+        ),
+        (
+            "borrow",
+            "const A: i32 = 3\nfn g(x: &i32) -> i32 {\n    return *x\n}\n",
+            "    print(g(&A))\n",
+            "error[E0315]: `A` is a constant, a value with no place in memory",
+        ),
+        (
+            "dup-fn",
+            "const f: i32 = 1\nfn f() -> i32 {\n    return 2\n}\n",
+            "",
+            "error[E0201]: `f` is already defined",
+        ),
+        (
+            "dup-const",
+            "const A: i32 = 1\nconst A: i32 = 2\n",
+            "",
+            "error[E0201]: `A` is already defined",
+        ),
+        (
+            "local",
+            "",
+            "    const M: i32 = 2\n    print(M)\n",
+            "error[E0100]: a `const` is declared at the top level, outside any function",
+        ),
+        (
+            "no-type",
+            "const A = 3\n",
+            "    print(A)\n",
+            "error[E0100]: expected `:` and a type after the constant's name, found `=`",
+        ),
+        (
+            "undefined",
+            "const A: i32 = Q + 1\n",
+            "    print(A)\n",
+            "error[E0200]: undefined name `Q`",
+        ),
+        (
+            "struct",
+            "const P: i32 = 1\nstruct P { x: i32, }\n",
+            "",
+            "error[E0201]: `P` is already defined",
+        ),
+        (
+            "enum",
+            "enum E { A, B }\nconst E: i32 = 1\n",
+            "",
+            "error[E0201]: `E` is already defined",
+        ),
+        (
+            "called",
+            "const N: i32 = 4\n",
+            "    print(N())\n",
+            "error[E0200]: `N` is a constant, not a function",
+        ),
+        (
+            "field",
+            "const N: i32 = 4\n",
+            "    print(N.x)\n",
+            "error[E0315]: `N` is a constant",
+        ),
+        // A call is rejected before it is checked: a broken generic it
+        // names adds no error of its own.
+        (
+            "generic-call",
+            "fn bad<T>(x: T) -> i32 {\n    return x + 1\n}\nconst M: i32 = bad(3)\n",
+            "",
+            "error[E0326]",
+        ),
+        // The value sees no local of the place where it is first used.
+        (
+            "no-capture",
+            "const A: i32 = y\n",
+            "    let y = 1\n    print(A)\n",
+            "error[E0200]: undefined name `y`",
+        ),
+    ] {
+        let (err, code) = check_program(
+            &format!("{items}fn main() -> i32 {{\n{body}    return 0\n}}\n"),
+            &format!("const-{tag}"),
+        );
+        assert_eq!(code, 1, "{tag}: {err}");
+        assert!(err.contains(want), "{tag}: {err}");
+        assert!(err.contains("failed with 1 error(s)"), "{tag}: {err}");
+    }
+    // `const` is still a name everywhere else.
+    assert_eq!(
+        run_program(
+            "fn main() -> i32 {\n    let const = 3\n    print(const)\n    return 0\n}\n",
+            "const-name"
+        ),
+        ("3\n".to_string(), 0)
+    );
+}
+
+/// ADR 0238: a constant names a value in a literal `match` (ADR 0227),
+/// alone or among alternatives (ADR 0232), for integers, `u8` and `bool`;
+/// coverage and duplicates count its value; an imported constant works; each
+/// mistake is one error. An enum `match` ignores a constant of the same name.
+#[test]
+fn const_patterns() {
+    let src = "const OK: i32 = 250\nconst DEFER: i32 = 450\nconst FAIL: i32 = 550\nconst NL: u8 = 0x0a\nconst CR: u8 = 0x0d\nconst ON: bool = true\nfn class(code: i32) -> i32 {\n    var k = 0\n    match code {\n        OK => { k = 1 }\n        DEFER | 451 => { k = 2 }\n        FAIL => { k = 3 }\n        _ => { k = 0 }\n    }\n    return k\n}\nfn main() -> i32 {\n    print(class(250))\n    print(class(451))\n    print(class(550))\n    print(class(1))\n    let b: u8 = 13\n    match b {\n        NL | CR => { print(\"eol\") }\n        _ => { print(\"other\") }\n    }\n    match 1 > 0 {\n        ON => { print(\"on\") }\n        false => { print(\"off\") }\n    }\n    return 0\n}\n";
+    let want = "1\n2\n3\n0\neol\non\n";
+    assert_eq!(run_program(src, "const-pat"), (want.to_string(), 0));
+    assert_eq!(interpret(src), (want.to_string(), 0));
+    // Review: the arm's body uses the constant, alone and among alternatives.
+    let body_use = "const OK: i32 = 1\nconst FAIL: i32 = 5\nfn f(n: i32) -> i32 {\n    match n {\n        OK => {\n            return OK * 10\n        }\n        FAIL | 6 => {\n            return FAIL\n        }\n        _ => {\n            return 0\n        }\n    }\n}\nfn main() -> i32 {\n    print(f(1))\n    print(f(6))\n    print(f(2))\n    return 0\n}\n";
+    assert_eq!(
+        run_program(body_use, "const-pat-body"),
+        ("10\n5\n0\n".to_string(), 0)
+    );
+    assert_eq!(interpret(body_use), ("10\n5\n0\n".to_string(), 0));
+    let m = |items: &str, subject: &str, arms: &str| {
+        format!("{items}fn main() -> i32 {{\n    let n = {subject}\n    match n {{\n{arms}    }}\n    return 0\n}}\n")
+    };
+    for (tag, src, want) in [
+        (
+            "type",
+            m(
+                "const A: i64 = 1\n",
+                "1",
+                "        A => { print(1) }\n        _ => { print(0) }\n",
+            ),
+            "error[E0300]: constant `A` has type `i64`, but this `match` is on `i32`",
+        ),
+        (
+            "f64",
+            m(
+                "const A: f64 = 1.0\n",
+                "1",
+                "        A => { print(1) }\n        _ => { print(0) }\n",
+            ),
+            "an `f64` is not a pattern",
+        ),
+        (
+            "dup",
+            m(
+                "const A: i32 = 1\nconst B: i32 = 1\n",
+                "1",
+                "        A => { print(1) }\n        B => { print(2) }\n        _ => { print(0) }\n",
+            ),
+            "error[E0703]: value `B` is already covered",
+        ),
+        (
+            "failed",
+            m(
+                "const A: i32 = 1 / 0\n",
+                "1",
+                "        A => { print(1) }\n        _ => { print(0) }\n",
+            ),
+            "error[E0326]",
+        ),
+        (
+            "bool-missing",
+            m(
+                "const T: bool = true\n",
+                "true",
+                "        T => { print(1) }\n",
+            ),
+            "error[E0701]: non-exhaustive `match` on `bool`: missing false",
+        ),
+        // Review: the constant is still the constant in the arm's body.
+        (
+            "assign-in-body",
+            m(
+                "const OK: i32 = 1\n",
+                "1",
+                "        OK => { OK = 3 }\n        _ => { print(0) }\n",
+            ),
+            "error[E0315]: `OK` is a constant",
+        ),
+        // Review: a local hides the constant, in a pattern as in an expression.
+        (
+            "hidden",
+            m(
+                "const OK: i32 = 1\n",
+                "1\n    let OK = 5",
+                "        OK => { print(1) }\n        _ => { print(0) }\n",
+            ),
+            "`OK` is a local variable here, which hides the constant `OK`",
+        ),
+        (
+            "not-const",
+            m(
+                "",
+                "1",
+                "        A => { print(1) }\n        _ => { print(0) }\n",
+            ),
+            "error[E0300]: a pattern on `i32` is a literal or `_`, found `A`",
+        ),
+    ] {
+        let (err, code) = check_program(&src, &format!("const-pat-{tag}"));
+        assert_eq!(code, 1, "{tag}: {err}");
+        assert!(err.contains(want), "{tag}: {err}");
+        assert!(err.contains("failed with 1 error(s)"), "{tag}: {err}");
+    }
+    // An enum `match` is unchanged by a constant named like a variant.
+    let (out, code) = run_program(
+        "enum E { A, B }\nconst A: i32 = 3\nfn main() -> i32 {\n    let e = E::B\n    match e {\n        A => { print(1) }\n        B => { print(2) }\n    }\n    return A\n}\n",
+        "const-pat-enum",
+    );
+    assert_eq!((out.as_str(), code), ("2\n", 3));
+    // From another module: imported works; `m::NAME` is one E0100 with no
+    // enum advice.
+    let scratch = Scratch::new("const-pat-mod");
+    scratch.write(
+        "codes.cave",
+        "pub const OK: i32 = 250\npub const FAIL: i32 = 550\n",
+    );
+    let main = scratch.write(
+        "main.cave",
+        "use codes::OK\nfn main() -> i32 {\n    let n = 250\n    match n {\n        OK => { print(1) }\n        _ => { print(0) }\n    }\n    return 0\n}\n",
+    );
+    let out = Command::new(cave_bin())
+        .arg("run")
+        .arg(&main)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n");
+    let bad = scratch.write(
+        "bad.cave",
+        "fn main() -> i32 {\n    let n = 250\n    match n {\n        codes::OK => { print(1) }\n        _ => { print(0) }\n    }\n    return 0\n}\n",
+    );
+    let out = Command::new(cave_bin())
+        .arg("check")
+        .arg(&bad)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("error[E0100]: a match pattern names the variant alone, found `codes::OK`"),
+        "{err}"
+    );
+    assert!(!err.contains("without the enum's name"), "{err}");
+    assert!(err.contains("failed with 1 error(s)"), "{err}");
+}
+
+/// ADR 0236: `b as T` for a `bool` is `1` or `0`, for every integer type,
+/// in any expression position (it lowers to a branch, like `&&`); the
+/// native build, data-stack placement, the interpreter and sanitizers
+/// agree. A cast to `bool`, or from `bool` to `f64`, stays E0714 with the
+/// certain fix as its note.
+#[test]
+fn bool_to_integer_casts() {
+    let src = "fn main() -> i32 {\n    let t = true\n    let f = 1 > 2\n    print(t as i32)\n    print(f as i64)\n    let u: u8 = t as u8\n    print(u)\n    var count = 0\n    for i in 0..10 {\n        count = count + (i % 3 == 0) as i32\n    }\n    print(count)\n    print((t && !f) as i32 + (f || t) as i32 * 10)\n    return (t as i32) * 7\n}\n";
+    let want = "1\n0\n1\n4\n11\n";
+    assert_eq!(run_program(src, "bool-cast"), (want.to_string(), 7));
+    assert_eq!(interpret(src), (want.to_string(), 7));
+    let src = "struct P { a: i32, b: i64, }\nfn f(v: &[i32], k: i32) -> i32 {\n    return v[k] + k\n}\nfn main() -> i32 {\n    var v: [i32] = seq_new()\n    push(v, 10)\n    push(v, 20)\n    let t = true\n    print(f(&v, t as i32))\n    print(v[(len(v) > 5) as i32])\n    let p = P { a: t as i32, b: !t as i64 }\n    print(p.a)\n    print(p.b)\n    let arr = [t as u8, false as u8, (1 == 1) as u8]\n    print(arr[0] + arr[2])\n    var s = 0\n    while (s < 3) as i32 == 1 {\n        s = s + (s >= 0) as i32\n    }\n    print(s)\n    var w: bytes = seq_new()\n    push(w, (t as u8) + 64)\n    print(w[0])\n    return 0\n}\n";
+    let want = "21\n10\n1\n0\n2\n3\n65\n";
+    assert_eq!(run_program(src, "bool-cast-pos"), (want.to_string(), 0));
+    assert_eq!(
+        run_program_placement(src, "bool-cast-ds", Some("data-stack")),
+        (want.to_string(), 0)
+    );
+    assert_eq!(interpret(src), (want.to_string(), 0));
+    sanitize_and_run(src, "bool-cast-asan", want);
+    for (body, want) in [
+        (
+            "    let n = 3\n    print(n as bool)\n",
+            "compare instead: `n != 0`",
+        ),
+        (
+            "    let cnt = 3\n    print(cnt as bool)\n",
+            "compare instead: `cnt != 0`",
+        ),
+        (
+            "    let flag = true\n    print(flag as f64)\n",
+            "`(flag as i32) as f64`",
+        ),
+        (
+            "    let x = 1.5\n    print(x as bool)\n",
+            "compare instead: `x != 0.0`",
+        ),
+        (
+            "    let b = true\n    print(b as f64)\n",
+            "convert through an integer: `(b as i32) as f64`",
+        ),
+    ] {
+        let (err, code) = check_program(
+            &format!("fn main() -> i32 {{\n{body}    return 0\n}}\n"),
+            "bool-cast-bad",
+        );
+        assert_eq!(code, 1, "{body}: {err}");
+        assert!(err.contains("error[E0714]"), "{body}: {err}");
+        assert!(err.contains(want), "{body}: {err}");
+        assert!(err.contains("failed with 1 error(s)"), "{body}: {err}");
+    }
+}
+
+/// ADR 0237: `std::append_i64_hex` writes the 64 bits as lowercase hex,
+/// zero-padded to `min_digits`, exactly as Rust's `{:0w$x}` on the `u64`
+/// pattern; natively, in the interpreter and under sanitizers.
+#[test]
+fn std_append_i64_hex_matches_rust() {
+    let mut cases: Vec<(i64, i32)> = vec![
+        (0, 0),
+        (0, 1),
+        (0, 2),
+        (1, 0),
+        (15, 0),
+        (16, 0),
+        (255, 4),
+        (3735928559, 8),
+        (-1, 0),
+        (-1, 20),
+        (i64::MIN, 1),
+        (i64::MAX, 0),
+        (16, -5),
+        (1, 20),
+        (4096, 3),
+        // Review: `min_digits - n` must not wrap near i32::MIN.
+        (1, i32::MIN),
+        (0, i32::MIN + 15),
+        (-1, i32::MIN + 1),
+    ];
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    for i in 0..40u32 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        // Spread the magnitudes: shift some values down to small ones.
+        cases.push(((x >> (i % 64)) as i64, (i % 19) as i32 - 1));
+    }
+    let calls: String = cases
+        .iter()
+        .map(|(v, w)| {
+            // `i64::MIN` is written as `-9223372036854775807 - 1`.
+            let lit = if *v == i64::MIN {
+                "-9223372036854775807 - 1".to_string()
+            } else {
+                v.to_string()
+            };
+            format!("    show({lit}, {w})\n")
+        })
+        .collect();
+    let src = format!(
+        "use std::append_i64_hex\nfn show(v: i64, w: i32) {{\n    var out: bytes = seq_new()\n    append_i64_hex(&mut out, v, w)\n    print(&out)\n}}\nfn main() -> i32 {{\n{calls}    return 0\n}}\n"
+    );
+    let want: String = cases
+        .iter()
+        .map(|(v, w)| format!("{:0w$x}\n", *v as u64, w = (*w).max(0) as usize))
+        .collect();
+    assert_eq!(run_program(&src, "append-hex"), (want.clone(), 0));
+    assert_eq!(interpret_with_std(&src), (want.clone(), 0));
+    sanitize_and_run(&src, "append-hex-asan", &want);
+}
+
+/// ADR 0228: bit counts and rotation in `std`, on boundary values. The
+/// expected values were computed independently (Python's integers); the
+/// native build and the reference interpreter agree with them.
+#[test]
+fn std_bit_counts_and_rotation() {
+    let src = "fn main() -> i32 {\n    let min64: i64 = -9223372036854775807 - 1\n    let min32: i32 = -2147483647 - 1\n    print(std::count_ones_i64(-1))\n    print(std::count_ones_i64(0))\n    print(std::count_ones_i64(min64))\n    print(std::count_ones_i32(255))\n    print(std::count_ones_i32(min32))\n    print(std::leading_zeros_i64(1))\n    print(std::leading_zeros_i64(0))\n    print(std::leading_zeros_i64(-5))\n    print(std::leading_zeros_i32(65535))\n    print(std::trailing_zeros_i64(min64))\n    print(std::trailing_zeros_i32(0))\n    print(std::trailing_zeros_i32(40))\n    print(std::rotate_left_i64(1, 63))\n    print(std::rotate_left_i64(min64, 1))\n    print(std::rotate_right_i64(1, 1))\n    print(std::rotate_left_i32(-2, 1))\n    print(std::rotate_left_i32(1, -1))\n    print(std::rotate_right_i32(305419896, 4))\n    print(std::rotate_left_i32(305419896, 32))\n    print(std::rotate_left_i64(81985529216486895, 200))\n    print(std::rotate_right_i64(81985529216486895, -8))\n    return 0\n}\n";
+    let want = "64\n0\n1\n8\n1\n63\n64\n0\n16\n63\n32\n3\n-9223372036854775808\n1\n-9223372036854775808\n-3\n-2147483648\n-2128394905\n305419896\n2541551405711093505\n2541551405711093505\n";
+    assert_eq!(run_program(src, "std-bits"), (want.to_string(), 0));
+    assert_eq!(interpret_with_std(src), (want.to_string(), 0));
+}
+
+/// ADR 0229: `-2147483648` and `-9223372036854775808` name the minimums.
+/// The C build (ASan-clean source: the minimum is not a negated
+/// out-of-range C literal), `--release` and the interpreter agree; the
+/// positive literal one past the maximum is still an error.
+#[test]
+fn integer_minimum_literals() {
+    // The `i64` minimum where an `i32` is inferred: out of range for `i32`,
+    // not "too large for `i64`".
+    for body in [
+        "    let b = -9223372036854775808\n    print(b)",
+        "    print(-9223372036854775808)",
+    ] {
+        let (err, code) = check_program(
+            &format!("fn main() -> i32 {{\n{body}\n    return 0\n}}\n"),
+            "i64min-as-i32",
+        );
+        assert_eq!(code, 1, "{body}: {err}");
+        assert!(
+            err.contains("error[E0302]: integer literal `-9223372036854775808` is out of range for type `i32`"),
+            "{body}: {err}"
+        );
+        assert!(err.contains("failed with 1 error(s)"), "{body}: {err}");
+    }
+    let src = "fn lo64() -> i64 {\n    return -9223372036854775808\n}\nfn main() -> i32 {\n    let a = -2147483648\n    let b: i64 = -9223372036854775808\n    let c: i64 = -2147483648\n    print(a)\n    print(b)\n    print(c)\n    print(lo64() == b)\n    print(a + 1)\n    print(b + 1)\n    print(-5)\n    return 0\n}\n";
+    let want = "-2147483648\n-9223372036854775808\n-2147483648\ntrue\n-2147483647\n-9223372036854775807\n-5\n";
+    assert_eq!(run_program(src, "int-min"), (want.to_string(), 0));
+    assert_eq!(interpret(src), (want.to_string(), 0));
+    for (tag, body, msg) in [
+        (
+            "bare64",
+            "let x: i64 = 9223372036854775808",
+            "error[E0003]: integer literal is too large",
+        ),
+        (
+            "sub64",
+            "let y: i64 = 1\n    let x: i64 = y - 9223372036854775808",
+            "error[E0003]: integer literal is too large",
+        ),
+        (
+            "below64",
+            "let x: i64 = -9223372036854775809",
+            "error[E0003]: integer literal is too large",
+        ),
+        (
+            "bare32",
+            "let x = 2147483648",
+            "error[E0302]: integer literal `2147483648` is out of range for type `i32`",
+        ),
+        (
+            "below32",
+            "let x = -2147483649",
+            "error[E0302]: integer literal `2147483649` is out of range for type `i32`",
+        ),
+        (
+            "u8",
+            "let x: u8 = -256",
+            "error[E0302]: integer literal `256` is out of range for type `u8`",
+        ),
+    ] {
+        let (err, code) = check_program(
+            &format!("fn main() -> i32 {{\n    {body}\n    return 0\n}}\n"),
+            &format!("int-min-{tag}"),
+        );
+        assert_eq!(code, 1, "{tag}: {err}");
+        assert!(err.contains(msg), "{tag}: {err}");
+        assert!(err.contains("failed with 1 error(s)"), "{tag}: {err}");
+    }
+    // The positive magnitude is too large whatever the context, so it is
+    // reported where the checker never looks (an unused generic's body),
+    // as before ADR 0229 (owner's reproducer). A negated one that does not
+    // fold (another type is expected) is E0003, not an internal error.
+    for (tag, src) in [
+        (
+            "unused-generic",
+            "fn unused<T>(x: T) -> i64 { return 9223372036854775808 }\nfn main() -> i32 { return 0 }\n".to_string(),
+        ),
+        (
+            "unused-generic-sum",
+            "fn unused<T>(x: T) -> i64 { return -(9223372036854775808 + 1) }\nfn main() -> i32 { return 0 }\n".to_string(),
+        ),
+        (
+            "unused-generic-repeat",
+            "fn unused<T>(x: T) -> i64 {\n    let a = [0; 9223372036854775808]\n    return 0\n}\nfn main() -> i32 { return 0 }\n".to_string(),
+        ),
+        (
+            "unused-generic-struct",
+            "struct S<T> { a: [T; 9223372036854775808] }\nfn main() -> i32 { return 0 }\n".to_string(),
+        ),
+        (
+            "unused-generic-enum",
+            "enum E<T> { A([T; 9223372036854775808]), B }\nfn main() -> i32 { return 0 }\n".to_string(),
+        ),
+        (
+            "unused-generic-signature",
+            "fn unused<T>(x: T) -> [i64; 9223372036854775808] { return x }\nfn main() -> i32 { return 0 }\n".to_string(),
+        ),
+        (
+            "neg-u8",
+            "fn main() -> i32 {\n    let x: u8 = -9223372036854775808\n    return 0\n}\n".to_string(),
+        ),
+        (
+            "neg-f64",
+            "fn main() -> i32 {\n    let x: f64 = -(9223372036854775808)\n    return 0\n}\n".to_string(),
+        ),
+    ] {
+        let (err, code) = check_program(&src, &format!("int-min-{tag}"));
+        assert_eq!(code, 1, "{tag}: {err}");
+        assert!(
+            err.contains("error[E0003]: integer literal is too large"),
+            "{tag}: {err}"
+        );
+        assert!(err.contains("failed with 1 error(s)"), "{tag}: {err}");
+    }
+    // As a length in checked code: E0003 and the checker's E0312, as on
+    // master (which said length 0).
+    let (err, code) = check_program(
+        "fn main() -> i32 {\n    var a: [i32; 9223372036854775808] = [0; 2]\n    return 0\n}\n",
+        "int-min-length",
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("error[E0003]: integer literal is too large"),
+        "{err}"
+    );
+    assert!(
+        err.contains("error[E0312]: invalid array length 9223372036854775808"),
+        "{err}"
+    );
+    // The valid negative minimum in an unused generic still type-checks.
+    let (err, code) = check_program(
+        "fn unused<T>(x: T) -> i64 { return -9223372036854775808 }\nfn main() -> i32 { return 0 }\n",
+        "int-min-unused-generic-ok",
+    );
+    assert_eq!(code, 0, "{err}");
+}
+
+/// ADR 0231: a program killed by a signal is named. `cave run` still exits
+/// 134; a stack overflow says what it is. `cave test` names it too.
+#[test]
+fn signal_death_is_named() {
+    let scratch = Scratch::new("signal-death");
+    let src = "fn f(n: i64) -> i64 {\n    return f(n + 1) + 1\n}\nfn main() -> i32 {\n    print(f(0))\n    return 0\n}\n";
+    let path = scratch.write("deep.cave", src);
+    let out = Command::new(cave_bin())
+        .arg("run")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(134), "{err}");
+    assert!(err.contains("killed by signal 11 (SIGSEGV)"), "{err}");
+    assert!(err.contains("stack overflow"), "{err}");
+    // A closed output (SIGPIPE) stays silent.
+    let path = scratch.write(
+        "loop.cave",
+        "fn main() -> i32 {\n    var i = 0\n    while true {\n        print(i)\n        i = i + 1\n    }\n    return 0\n}\n",
+    );
+    let mut child = Command::new(cave_bin())
+        .arg("run")
+        .arg(&path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Read;
+        let mut first = [0u8; 16];
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut first)
+            .unwrap();
+    }
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("signal"), "{err}");
+    // A runtime trap is not a signal and is not described as one.
+    let path = scratch.write(
+        "trap.cave",
+        "fn main() -> i32 {\n    let a = [1, 2]\n    var i = 5\n    print(a[i])\n    return 0\n}\n",
+    );
+    let out = Command::new(cave_bin())
+        .arg("run")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(134), "{err}");
+    assert!(!err.contains("signal"), "{err}");
+    let path = scratch.write(
+        "t.cave",
+        "fn f(n: i64) -> i64 {\n    return f(n + 1) + 1\n}\nfn test_deep() -> bool {\n    return f(0) > 0\n}\n",
+    );
+    let out = Command::new(cave_bin())
+        .arg("test")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("test test_deep ... FAILED (killed by signal 11 (SIGSEGV)"),
+        "{text}"
+    );
+}
+
+/// `cave fmt` (ADR 0230): re-indents in place, `--check` writes nothing and
+/// exits 1 when a file would change, and a file that does not parse is left
+/// alone.
+#[test]
+fn fmt_reindents_checks_and_refuses_broken_files() {
+    let dir = std::env::temp_dir().join(format!("cave-fmt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let messy = dir.join("messy.cave");
+    let tidy = "fn main() -> i32 {\n    var t = 1 +\n        2\n    if t == 3 {\n        print(t)\n    }\n\n    return 0\n}\n";
+    std::fs::write(&messy, "\nfn main() -> i32 {\n  var t = 1 +   \n2\n      if t == 3 {\n print(t)\n }\n\n\n  return 0\n}\n\n").unwrap();
+    let run = |args: &[&str]| {
+        let o = std::process::Command::new(cave_bin())
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            o.status.code().unwrap(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    let m = messy.to_str().unwrap();
+    let before = std::fs::read_to_string(&messy).unwrap();
+    let (code, out, _) = run(&["fmt", "--check", m]);
+    assert_eq!(code, 1);
+    assert!(out.contains("messy.cave"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&messy).unwrap(),
+        before,
+        "--check wrote"
+    );
+    let (code, _, err) = run(&["fmt", m]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&messy).unwrap(), tidy);
+    let (code, out, _) = run(&["fmt", "--check", m]);
+    assert_eq!((code, out.as_str()), (0, ""));
+    let broken = dir.join("broken.cave");
+    std::fs::write(&broken, "fn main( -> i32 {\n  return 0\n}\n").unwrap();
+    let (code, _, err) = run(&["fmt", broken.to_str().unwrap()]);
+    assert_eq!(code, 2);
+    assert!(err.contains("left unchanged"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&broken).unwrap(),
+        "fn main( -> i32 {\n  return 0\n}\n"
+    );
+    let (code, _, err) = run(&["fmt"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("usage: cave fmt"), "{err}");
+    // A link, a read-only file and a file this user may not write are
+    // refused, and the mode is kept (planted temporary names are covered by
+    // a unit test in main.rs, which knows the process id).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = dir.join("exe.cave");
+        std::fs::write(&exe, "fn main() -> i32 {\n  return 0\n}\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let (code, _, err) = run(&["fmt", exe.to_str().unwrap()]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&exe).unwrap(),
+            "fn main() -> i32 {\n    return 0\n}\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&exe).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        let link = dir.join("link.cave");
+        std::os::unix::fs::symlink(&exe, &link).unwrap();
+        let (code, _, err) = run(&["fmt", link.to_str().unwrap()]);
+        assert_eq!(code, 2);
+        assert!(err.contains("symbolic link"), "{err}");
+        let ro = dir.join("ro.cave");
+        std::fs::write(&ro, "fn main() -> i32 {\n  return 0\n}\n").unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let (code, _, err) = run(&["fmt", ro.to_str().unwrap()]);
+        assert_eq!(code, 2);
+        assert!(err.contains("read-only"), "{err}");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("cave-fmt-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let gw = dir.join("gw.cave");
+        std::fs::write(&gw, "fn main() -> i32 {\n  return 0\n}\n").unwrap();
+        std::fs::set_permissions(&gw, std::fs::Permissions::from_mode(0o464)).unwrap();
+        let (code, _, err) = run(&["fmt", gw.to_str().unwrap()]);
+        assert_eq!(code, 2);
+        assert!(err.contains("not writable"), "{err}");
+        assert!(std::fs::read_to_string(&gw).unwrap().contains("\n  return"));
+        for p in [&exe, &link, &ro, &gw] {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+    std::fs::remove_file(&messy).unwrap();
+    std::fs::remove_file(&broken).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+}
+
+/// ADRs 0227 and 0229 together: both integer minimums can be literal
+/// patterns, and every backend agrees.
+#[test]
+fn integer_minimums_as_match_patterns() {
+    let src = "fn f(n: i64) -> i32 {\n    match n {\n        -9223372036854775808 => {\n            return 1\n        }\n        9223372036854775807 => {\n            return 2\n        }\n        _ => {\n            return 3\n        }\n    }\n}\nfn g(n: i32) -> i32 {\n    match n {\n        -2147483648 => {\n            return 1\n        }\n        _ => {\n            return 3\n        }\n    }\n}\nfn main() -> i32 {\n    let lo: i64 = -9223372036854775808\n    print(f(lo))\n    print(f(lo + 1))\n    print(f(9223372036854775807))\n    print(g(-2147483648))\n    print(g(-2147483647))\n    return 0\n}\n";
+    let want = "1\n3\n2\n1\n3\n";
+    assert_eq!(run_program(src, "min-patterns"), (want.to_string(), 0));
+    assert_eq!(interpret(src), (want.to_string(), 0));
+    let (err, code) = check_program(
+        &src.replace("-2147483648 =>", "-2147483649 =>"),
+        "min-patterns-oor",
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("error[E0302]") && err.contains("failed with 1 error(s)"),
+        "{err}"
+    );
+    // Unnegated, the `i64` magnitude fits no type: one E0003, in checked
+    // code and in a generic nothing calls (the checker never visits it).
+    for (tag, src) in [
+        (
+            "checked",
+            "fn main() -> i32 {\n    let n: i64 = 3\n    match n {\n        9223372036854775808 => {\n            return 1\n        }\n        _ => {\n            return 0\n        }\n    }\n}\n",
+        ),
+        (
+            "unused-generic",
+            "fn u<T>(x: T, n: i64) -> i32 {\n    match n {\n        9223372036854775808 => {\n            return 1\n        }\n        _ => {\n            return 0\n        }\n    }\n}\nfn main() -> i32 {\n    return 0\n}\n",
+        ),
+    ] {
+        let (err, code) = check_program(src, &format!("min-patterns-{tag}"));
+        assert_eq!(code, 1, "{tag}: {err}");
+        assert!(
+            err.contains("error[E0003]: integer literal is too large")
+                && err.contains("failed with 1 error(s)"),
+            "{tag}: {err}"
+        );
+    }
+}
+
+/// `"HELO" =>` is one error that says to compare in an `if` chain, whatever
+/// the subject (str, &str, bytes, an integer, an enum, as an alternative);
+/// it used to be four (a parse cascade). A `str` subject with a non-string
+/// pattern keeps E0700, now with the same advice; the advice compiles.
+#[test]
+fn string_match_pattern_is_one_error() {
+    let cases = [
+        ("str", "fn main() -> i32 {\n    let v = \"HELO\"\n    match v {\n        \"HELO\" => { print(1) }\n        _ => { print(2) }\n    }\n    return 0\n}\n"),
+        ("ref", "fn f(v: &str) -> i32 {\n    match *v {\n        \"x\" => { return 1 }\n    }\n}\nfn main() -> i32 {\n    return 0\n}\n"),
+        ("bytes", "fn main() -> i32 {\n    let v = std::bytes_from_str(\"x\")\n    match v {\n        \"x\" => { print(1) }\n    }\n    return 0\n}\n"),
+        ("int-alt", "fn f(v: i32) -> i32 {\n    match v {\n        \"a\" | 2 => { return 1 }\n        _ => { return 2 }\n    }\n}\nfn main() -> i32 {\n    return f(1)\n}\n"),
+        ("enum", "enum E { A, B }\nfn f(v: E) -> i32 {\n    match v {\n        \"A\" => { return 1 }\n        B => { return 2 }\n    }\n}\nfn main() -> i32 {\n    return f(E::A)\n}\n"),
+    ];
+    for (tag, src) in cases {
+        let (err, code) = check_program(src, tag);
+        assert_ne!(code, 0, "{tag}");
+        assert_eq!(err.matches("error[").count(), 1, "{tag}: {err}");
+        assert!(
+            err.contains("error[E0100]: a string literal is not a `match` pattern")
+                && err.contains("an `if` chain with `std::str_eq` (for a `str`)"),
+            "{tag}: {err}"
+        );
+    }
+    // An error in another arm's body is still reported.
+    let (err, _) = check_program(
+        "fn main() -> i32 {\n    let v = 3\n    match v {\n        \"x\" => { print(1) }\n        _ => { let q = zz }\n    }\n    return 0\n}\n",
+        "other-body",
+    );
+    assert!(
+        err.contains("undefined name `zz`") && err.matches("error[").count() == 2,
+        "{err}"
+    );
+    let (err, _) = check_program(
+        "fn main() -> i32 {\n    let v = \"x\"\n    match v {\n        A => { print(1) }\n    }\n    return 0\n}\n",
+        "e0700",
+    );
+    assert!(
+        err.matches("error[").count() == 1 && err.contains("`if std::str_eq(&v, \"HELO\")"),
+        "{err}"
+    );
+    // The E0700 note names the subject, borrowing it only when it is not
+    // already a reference, and its code compiles (review of 944892e).
+    let refs = "fn h(b: &[u8]) -> i32 {\n    match b {\n        A => { return 1 }\n    }\n}\nfn g(s: &str) -> i32 {\n    match s {\n        A => { return 1 }\n    }\n}\nfn main() -> i32 {\n    return 0\n}\n";
+    let (err, _) = check_program(refs, "e0700-refs");
+    assert!(
+        err.contains("`if std::bytes_eq_str(b, \"HELO\")")
+            && err.contains("`if std::str_eq(s, \"HELO\")"),
+        "{err}"
+    );
+    let refs_fixed = "fn h(b: &[u8]) -> i32 {\n    if std::bytes_eq_str(b, \"HELO\") {\n        return 1\n    }\n    return 0\n}\nfn g(s: &str) -> i32 {\n    if std::str_eq(s, \"HELO\") {\n        return 2\n    }\n    return 0\n}\nfn main() -> i32 {\n    let b = std::bytes_from_str(\"HELO\")\n    let s = \"HELO\"\n    return h(&b) + g(&s)\n}\n";
+    assert_eq!(
+        run_program(refs_fixed, "e0700-refs-fixed"),
+        ("".to_string(), 3)
+    );
+    // A struct subject with a string pattern is two mistakes: both reported.
+    let (err, _) = check_program(
+        "struct S {\n    x: i32,\n}\nfn main() -> i32 {\n    let v = S { x: 1 }\n    match v {\n        \"a\" => { print(1) }\n    }\n    return 0\n}\n",
+        "struct-subject",
+    );
+    assert!(
+        err.contains("error[E0700]") && err.matches("error[").count() == 2,
+        "{err}"
+    );
+    let fixed = "fn main() -> i32 {\n    let s = \"HELO\"\n    if std::str_eq(&s, \"HELO\") {\n        print(1)\n    } else if std::str_eq(&s, \"EHLO\") {\n        print(2)\n    }\n    let b = std::bytes_from_str(\"x\")\n    if std::bytes_eq_str(&b, \"x\") {\n        print(3)\n    }\n    return 0\n}\n";
+    assert_eq!(
+        run_program(fixed, "str-pattern-fixed"),
+        ("1\n3\n".to_string(), 0)
+    );
+}
+
+/// `*b` on a by-value `for` element is E0410 with a note to drop the `*`
+/// (found by the rate-limiter evaluation, 2026-12-14). Other non-references
+/// (a `let`, a range counter, a shadowing `let` in the body) get no note.
+#[test]
+fn deref_of_for_element_names_the_fix() {
+    let src = "fn f(d: &[u8]) -> i32 {\n    var t = 0\n    for b in d {\n        t = t + (*b as i32)\n    }\n    return t\n}\nfn main() -> i32 {\n    let x = std::bytes_from_str(\"ab\")\n    return f(&x)\n}\n";
+    let (err, code) = check_program(src, "for-deref-note");
+    assert_ne!(code, 0);
+    assert_eq!(err.matches("error[").count(), 1, "{err}");
+    assert!(
+        err.contains("error[E0410]") && err.contains("`b` already is the element: write `b`"),
+        "{err}"
+    );
+    let fixed = src.replace("(*b as i32)", "(b as i32)");
+    assert_eq!(
+        run_program(&fixed, "for-deref-fixed"),
+        ("".to_string(), 195)
+    );
+    for (tag, src) in [
+        ("let", "fn main() -> i32 {\n    let y = 3\n    let z = *y\n    return 0\n}\n"),
+        ("range", "fn main() -> i32 {\n    for i in 0..2 {\n        let w = *i\n    }\n    return 0\n}\n"),
+        ("shadow", "fn main() -> i32 {\n    let x = [1, 2]\n    for b in x {\n        let b = 4\n        let w = *b\n    }\n    return 0\n}\n"),
+    ] {
+        let (err, _) = check_program(src, tag);
+        assert!(err.contains("error[E0410]") && !err.contains("already is the element"), "{tag}: {err}");
+    }
+}
+
+/// Other languages' type names (`usize`, `String`, `Vec<u8>`, `char`,
+/// `double`, `boolean`, `int`) get a note naming what Cave spells instead,
+/// without choosing a width; `var v: Vec<u8> = seq_new()` adds nothing
+/// after the one E0311, and a later `push(&mut v, ...)` gets the targeted
+/// E0315. A program's own type of the same name is used as usual.
+#[test]
+fn foreign_type_names_get_one_error_with_cave_spelling() {
+    let src = "fn f(x: usize, s: &String, c: char, d: double) -> boolean {\n    return true\n}\nfn main() -> i32 {\n    var v: Vec<u8> = seq_new()\n    push(&mut v, 1)\n    let n: int = 3\n    return 0\n}\n";
+    let (err, code) = check_program(src, "foreign-types");
+    assert_ne!(code, 0);
+    // Seven unknown types, and `push(&mut v, ..)`, a mistake whatever `v`'s
+    // type (review of be21688): the targeted E0315, not "not a place".
+    assert_eq!(err.matches("error[").count(), 8, "{err}");
+    assert_eq!(err.matches("error[E0311]").count(), 7, "{err}");
+    assert!(
+        err.contains("`push` takes the sequence itself, not a reference to it"),
+        "{err}"
+    );
+    // `return seq_new()` under a failed return type adds nothing either.
+    let (ret_err, _) = check_program(
+        "fn mk() -> Vec<u8> {\n    return seq_new()\n}\nfn main() -> i32 {\n    return 0\n}\n",
+        "failed-ret",
+    );
+    assert_eq!(ret_err.matches("error[").count(), 1, "{ret_err}");
+    for want in [
+        "Cave has no `usize`; its integer types are `u8`, `i32` and `i64`",
+        "Cave has no `String`; owned UTF-8 text is `str`",
+        "Cave has no `char`; text is bytes (UTF-8)",
+        "Cave has no `double`; its floating-point type is `f64`",
+        "Cave has no `boolean`; the type is `bool`",
+        "Cave has no `Vec`; a growable sequence of `T` is written `[T]`",
+        "Cave has no `int`; its integer types",
+    ] {
+        assert!(err.contains(want), "{want}\n{err}");
+    }
+    let own = "struct String {\n    x: i32,\n}\nfn main() -> i32 {\n    let s: String = String { x: 4 }\n    return s.x\n}\n";
+    assert_eq!(run_program(own, "own-string"), ("".to_string(), 4));
+    let (err, _) = check_program(
+        "fn main() -> i32 {\n    let s: Strng = 3\n    return 0\n}\n",
+        "near-str",
+    );
+    assert!(!err.contains("Cave has no"), "{err}");
+}
+
+/// A body ending in an expression of the return type (`x * 2`, `f(x)`,
+/// Rust's implicit return) is E0306 with the note and a certified fix that
+/// inserts `return`; ADR 0225's warning carries that note only without
+/// errors, so E0306 says it. A tail of another type, a line starting with
+/// `-`, and a value inside a loop get no note.
+#[test]
+fn missing_return_after_tail_expression_names_the_fix() {
+    let src = "fn f(x: i32) -> i32 {\n    x * 2\n}\nfn main() -> i32 {\n    return f(1)\n}\n";
+    let (err, code) = check_program(src, "tail-return");
+    assert_ne!(code, 0);
+    assert_eq!(err.matches("error[").count(), 1, "{err}");
+    assert!(
+        err.contains("error[E0306]")
+            && err.contains("this value is computed, then dropped")
+            && err.contains("Cave has no implicit return"),
+        "{err}"
+    );
+    let scratch = Scratch::new("tail-return-json");
+    let path = scratch.write("prog.cave", src);
+    let out = Command::new(cave_bin())
+        .args(["check", "--format=json"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let json = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        json.contains("\"rationale\":\"return the last expression's value\"")
+            && json.contains("\"replacement\":\"return \""),
+        "{json}"
+    );
+    let fixed = src.replace("    x * 2", "    return x * 2");
+    assert_eq!(
+        run_program(&fixed, "tail-return-fixed"),
+        ("".to_string(), 2)
+    );
+    let others = "fn pick<T>(x: T) -> i32 {\n    x\n}\nfn g(x: i32) -> i64 {\n    x\n}\nfn h(x: i32) -> i32 {\n    let y = 3\n    -x\n}\nfn w(x: i32) -> i32 {\n    while x > 0 {\n        x\n    }\n}\nfn main() -> i32 {\n    let a = pick(1)\n    let b = pick(true)\n    return 0\n}\n";
+    let (err, _) = check_program(others, "tail-return-others");
+    assert_eq!(err.matches("error[E0306]").count(), 5, "{err}");
+    assert!(!err.contains("implicit return"), "{err}");
+}
+
+/// Other languages' spellings get one error with Cave's: `xs.len` (a
+/// sequence, `str`, a reference to one; a fixed array's length is in its
+/// type), `print("x = {}", x)`, `null`/`nil`, and `for i in 0..10 step 2`.
+/// Each suggested spelling compiles. A name `step` is still a name.
+#[test]
+fn other_language_spellings_get_cave_spelling() {
+    let cases = [
+        ("len", "fn main() -> i32 {\n    var v: [i32] = seq_new()\n    print(v.len)\n    return 0\n}\n", "the length is the built-in function `len`"),
+        ("length-str", "fn main() -> i32 {\n    let s = \"ab\"\n    print(s.length)\n    return 0\n}\n", "the length is the built-in function `len`"),
+        ("array", "fn main() -> i32 {\n    let a = [1, 2, 3]\n    print(a.len)\n    return 0\n}\n", "`[i32; 3]` has 3 elements"),
+        ("format", "fn main() -> i32 {\n    let x = 3\n    print(\"x = {}\", x)\n    return 0\n}\n", "`print` has no format string"),
+        ("null", "fn main() -> i32 {\n    let x = null\n    return 0\n}\n", "Cave has no `null`"),
+        ("step", "fn main() -> i32 {\n    for i in 0..10 step 2 {\n        print(i)\n    }\n    return 0\n}\n", "a `for` range has no `step`: it counts up by one"),
+    ];
+    for (tag, src, want) in cases {
+        let (err, code) = check_program(src, tag);
+        assert_ne!(code, 0, "{tag}");
+        assert_eq!(err.matches("error[").count(), 1, "{tag}: {err}");
+        assert!(err.contains(want), "{tag}: {err}");
+    }
+    // No note on another field, another argument count, or a plain name.
+    let (err, _) = check_program(
+        "fn main() -> i32 {\n    let x = 3\n    print(x.len)\n    print(x, x)\n    return 0\n}\n",
+        "no-notes",
+    );
+    assert!(
+        err.matches("error[").count() == 2 && !err.contains("= note"),
+        "{err}"
+    );
+    let fixed = "use std::Option\nfn main() -> i32 {\n    var v: [i32] = seq_new()\n    push(v, 7)\n    let s = \"ab\"\n    print(len(v) + len(s))\n    let x = 3\n    var line: bytes = seq_new()\n    std::append_str(&mut line, \"x = \")\n    std::append_i64_decimal(&mut line, x as i64)\n    print(&line)\n    let o: Option<i32> = Option::None\n    var i = 0\n    while i < 10 {\n        i += 4\n    }\n    print(i)\n    let step = 2\n    for k in 0..step {\n        print(k)\n    }\n    return 0\n}\n";
+    assert_eq!(
+        run_program(fixed, "spellings-fixed"),
+        ("3\nx = 3\n12\n0\n1\n".to_string(), 0)
+    );
+}
+
+/// `impl`, `trait`, `interface` and `class` items are one error each that
+/// says what Cave writes; the block is skipped whole, so methods with
+/// `self` add nothing, and the rest of the file is checked. The words stay
+/// usable as names. The `impl` note's spelling compiles.
+#[test]
+fn impl_trait_class_items_are_one_error_each() {
+    let src = "struct P {\n    x: i32,\n}\ntrait Show {\n    fn show(&self) -> i32\n}\nimpl P {\n    fn get(self) -> i32 {\n        return self.x\n    }\n    fn put(&mut self, v: i32) {\n        self.x = v\n    }\n}\nclass C {\n    var y = 1\n}\nfn main() -> i32 {\n    let q: i32 = true\n    return 0\n}\n";
+    let (err, code) = check_program(src, "impl-items");
+    assert_ne!(code, 0);
+    assert_eq!(err.matches("error[").count(), 4, "{err}");
+    for w in ["trait", "impl", "class"] {
+        assert!(
+            err.contains(&format!("Cave has no `{w}` items")),
+            "{w}: {err}"
+        );
+    }
+    // The file after the blocks is still checked.
+    assert!(err.contains("error[E0300]"), "{err}");
+    // A call to a method of a skipped block, two impls with the same method
+    // name, and a block-less `impl` before an `extern`: nothing more
+    // (review of de90ca6).
+    let (err, _) = check_program(
+        "struct P {\n    x: i32,\n}\nimpl P {\n    fn get(self) -> i32 {\n        return self.x\n    }\n}\nimpl Q {\n    fn get(self) -> i32 {\n        return 1\n    }\n}\nfn main() -> i32 {\n    let p = P { x: 1 }\n    return get(p)\n}\n",
+        "impl-calls",
+    );
+    assert_eq!(err.matches("error[").count(), 2, "{err}");
+    assert_eq!(err.matches("Cave has no `impl` items").count(), 2, "{err}");
+    let (err, _) = check_program(
+        "impl Show for P;\nextern \"C\" fn abs(x: i32) -> i32\nfn main() -> i32 {\n    return 0\n}\n",
+        "impl-extern",
+    );
+    assert_eq!(err.matches("error[").count(), 1, "{err}");
+    let fixed = "struct P {\n    x: i32,\n}\nfn get(p: &P) -> i32 {\n    return p.x\n}\nfn impl(x: i32) -> i32 {\n    return x\n}\nfn main() -> i32 {\n    let p = P { x: 5 }\n    let class = get(&p)\n    return impl(class)\n}\n";
+    assert_eq!(run_program(fixed, "impl-fixed"), ("".to_string(), 5));
+}
+
+/// `loop { ... }` is one error that says `while true`, and its body is
+/// still checked (its `break` is fine); a struct named `loop` and a local
+/// named `loop` keep their meaning. A tuple in a type, a `let` or an
+/// expression is one error with a note to use a struct.
+#[test]
+fn loop_and_tuples_get_one_error_with_cave_spelling() {
+    let src = "fn main() -> i32 {\n    var i = 0\n    loop {\n        i += 1\n        if i > 3 {\n            break\n        }\n        let q: i32 = true\n    }\n    return i\n}\n";
+    let (err, _) = check_program(src, "loop");
+    assert_eq!(err.matches("error[").count(), 2, "{err}");
+    assert!(
+        err.contains("Cave has no `loop`; write `while true { ... }`")
+            && err.contains("error[E0300]"),
+        "{err}"
+    );
+    let fixed = src
+        .replace("    loop {", "    while true {")
+        .replace("        let q: i32 = true\n", "");
+    assert_eq!(run_program(&fixed, "loop-fixed"), ("".to_string(), 4));
+    let names = "struct loop {\n    x: i32,\n}\nfn main() -> i32 {\n    let loop = 3\n    let a = loop { x: 1 }\n    return a.x + loop\n}\n";
+    assert_eq!(run_program(names, "loop-names"), ("".to_string(), 4));
+    for (tag, src) in [
+        (
+            "type",
+            "fn f() -> (i32, i32) {\n    return (1, 2)\n}\nfn main() -> i32 {\n    return 0\n}\n",
+        ),
+        (
+            "let",
+            "fn main() -> i32 {\n    let (a, b) = (1, 2)\n    return 0\n}\n",
+        ),
+        (
+            "expr",
+            "fn main() -> i32 {\n    let t = (1, 2)\n    return 0\n}\n",
+        ),
+    ] {
+        let (err, _) = check_program(src, tag);
+        assert_eq!(err.matches("error[").count(), 1, "{tag}: {err}");
+        assert!(err.contains("Cave has no tuples"), "{tag}: {err}");
+    }
+    // `(i32)` and `let (a)` are not tuples: no note (review of d951242).
+    let (err, _) = check_program(
+        "fn f(x: (i32)) -> i32 {\n    return 0\n}\nfn main() -> i32 {\n    let (a) = 1\n    return 0\n}\n",
+        "paren-not-tuple",
+    );
+    assert!(
+        err.matches("error[").count() == 2 && !err.contains("tuples"),
+        "{err}"
+    );
+    let (err, _) = check_program(
+        "fn main() -> i32 {\n    let r: Result<(), i32> = 0\n    return 0\n}\n",
+        "unit",
+    );
+    assert!(!err.contains("tuples"), "{err}");
+}
+
+/// A multi-line struct, struct literal or enum whose field or variant line
+/// ends without `,` is one error per missing comma, with a certified fix
+/// adding it; the list and the code after it are still parsed and checked
+/// (the literal case used to cascade into E0306 and E0101).
+#[test]
+fn missing_comma_at_line_end_is_one_error_with_a_fix() {
+    let src = "struct P {\n    x: i32,\n    y: i32\n}\nenum E {\n    A,\n    B\n}\nfn main() -> i32 {\n    let p = P {\n        x: 1,\n        y: 2\n    }\n    let q: i32 = true\n    return p.x\n}\n";
+    let (err, code) = check_program(src, "trailing-comma");
+    assert_ne!(code, 0);
+    // ADR 0244: the declaration's last field (`y: i32` before `}`) needs no
+    // comma; the literal's and the enum's still do.
+    assert_eq!(err.matches("error[").count(), 3, "{err}");
+    assert_eq!(
+        err.matches("expected `,` after this field").count(),
+        1,
+        "{err}"
+    );
+    assert_eq!(
+        err.matches("expected `,` after this variant").count(),
+        1,
+        "{err}"
+    );
+    assert!(err.contains("error[E0300]"), "{err}");
+    let one = "struct P {\n    x: i32\n    y: i32\n}\nfn main() -> i32 {\n    let p = P { x: 1, y: 2 }\n    return p.x\n}\n";
+    let scratch = Scratch::new("trailing-comma-json");
+    let path = scratch.write("prog.cave", one);
+    let out = Command::new(cave_bin())
+        .args(["check", "--format=json"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let json = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        json.contains("\"rationale\":\"end the field with `,`\"")
+            && json.contains("\"replacement\":\",\""),
+        "{json}"
+    );
+    let fixed = src
+        .replace("    y: i32\n}", "    y: i32,\n}")
+        .replace("    B\n}", "    B,\n}")
+        .replace("        y: 2\n", "        y: 2,\n")
+        .replace("    let q: i32 = true\n", "");
+    assert_eq!(
+        run_program(&fixed, "trailing-comma-fixed"),
+        ("".to_string(), 1)
+    );
+    // Several missing commas: each keeps its fix (review of 6aeccc1).
+    let many = "struct P {\n    x: i32\n    y: i32\n}\nfn main() -> i32 {\n    let p = P {\n        x: 1\n        y: 2\n    }\n    return p.x\n}\n";
+    let path = scratch.write("many.cave", many);
+    let out = Command::new(cave_bin())
+        .args(["check", "--format=json"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let json = String::from_utf8_lossy(&out.stdout);
+    // The declaration's `x`, and the literal's `x` and `y` (ADR 0244: not
+    // the declaration's last field).
+    assert_eq!(json.matches("\"replacement\":\",\"").count(), 3, "{json}");
+    // A typed `;` is not a line end: its own error, no fix (review of
+    // 6aeccc1).
+    let (err, _) = check_program(
+        "struct P { x: i32; y: i32 }\nfn main() -> i32 {\n    return 0\n}\n",
+        "typed-semi",
+    );
+    assert!(
+        err.contains("found `;`") && !err.contains("after this field"),
+        "{err}"
+    );
+    // One line, or the `}` right after the last item with no comma, is fine.
+    let ok = "struct P { x: i32, y: i32 }\nfn main() -> i32 {\n    let p = P { x: 1, y: 2 }\n    return p.y\n}\n";
+    assert_eq!(run_program(ok, "trailing-comma-ok"), ("".to_string(), 2));
+    // ADR 0244: a declaration's last field may omit `,` before a `}` on the
+    // next line, whatever its type ends with; commas still separate fields,
+    // and the note says so.
+    let last = "use std::Option\nstruct P {\n    x: i32,\n    y: i32\n}\nstruct Q {\n    a: [u8; 2],\n    b: Option<i32>\n}\nstruct R {\n    c: [u8; 2] // the end\n\n}\nfn main() -> i32 {\n    let p = P { x: 1, y: 2 }\n    let q = Q { a: [1 as u8; 2], b: Option::None }\n    let r = R { c: [3 as u8; 2] }\n    return p.y + (q.a[0] as i32) + (r.c[1] as i32)\n}\n";
+    assert_eq!(run_program(last, "final-field-comma"), ("".to_string(), 6));
+    let (err, _) = check_program(
+        "struct P {\n    x: i32\n    y: i32\n}\nfn main() -> i32 {\n    return 0\n}\n",
+        "between-fields",
+    );
+    assert_eq!(err.matches("error[").count(), 1, "{err}");
+    assert!(err.contains("only the last field may omit it"), "{err}");
+}
+
+/// A positional struct literal `P { 1, 2 }` is one error that shows the
+/// named form; it used to cascade (E0306 and E0101 after it). The code
+/// after it is still checked, and named and empty literals are unchanged.
+#[test]
+fn positional_struct_literal_is_one_error() {
+    let (err, code) = check_program(
+        "struct P {\n    x: i32,\n    y: i32,\n}\nfn main() -> i32 {\n    let p = P { 1, 2 }\n    let q: i32 = true\n    return p.x\n}\n",
+        "positional",
+    );
+    assert_ne!(code, 0);
+    assert_eq!(err.matches("error[").count(), 2, "{err}");
+    assert!(
+        err.contains("expected a field name in the `P` literal, found integer `1`")
+            && err.contains("`P { x: 1, y: 2 }`")
+            && err.contains("error[E0300]"),
+        "{err}"
+    );
+    // An unclosed one stops at the next statement: the enclosing function
+    // and the next item are not swallowed (review of f446bb9).
+    let (err, _) = check_program(
+        "struct P {\n    x: i32,\n    y: i32,\n}\nfn main() -> i32 {\n    let a = P { 1, 2\n    return 0\n}\nfn other() -> i32 {\n    let z: i32 = true\n    return 0\n}\n",
+        "positional-unclosed",
+    );
+    assert_eq!(err.matches("error[").count(), 2, "{err}");
+    assert!(err.contains("error[E0300]"), "{err}");
+    let ok = "struct P {\n    x: i32,\n    y: i32,\n}\nfn main() -> i32 {\n    let p = P {\n        x: 1,\n        y: 2,\n    }\n    return p.y\n}\n";
+    assert_eq!(run_program(ok, "named-lit"), ("".to_string(), 2));
+}
+
+/// `P::new(1)` with `P` a struct (Rust's associated function) says `P` is
+/// a struct and Cave has no associated functions, instead of looking for a
+/// module file `P.cave`. An unknown `Q::new` keeps the module notes, and
+/// the suggested spelling compiles.
+#[test]
+fn struct_path_call_names_the_struct_not_a_module() {
+    let (err, code) = check_program(
+        "struct P {\n    x: i32,\n}\nfn main() -> i32 {\n    let p = P::new(1)\n    return 0\n}\n",
+        "assoc-fn",
+    );
+    assert_ne!(code, 0);
+    assert_eq!(err.matches("error[").count(), 1, "{err}");
+    assert!(
+        err.contains("`P` is a struct, not a module: Cave has no associated functions")
+            && err.contains("`fn p_new(...) -> P`")
+            && !err.contains("no module file"),
+        "{err}"
+    );
+    let (err, _) = check_program(
+        "fn main() -> i32 {\n    let q = Q::new(1)\n    return 0\n}\n",
+        "assoc-unknown",
+    );
+    assert!(
+        err.contains("module `Q` is not available") && err.contains("no module file"),
+        "{err}"
+    );
+    let fixed = "struct P {\n    x: i32,\n}\nfn p_new(x: i32) -> P {\n    return P { x: x }\n}\nfn main() -> i32 {\n    let p = p_new(6)\n    return p.x\n}\n";
+    assert_eq!(run_program(fixed, "assoc-fixed"), ("".to_string(), 6));
+}
+
+/// ADR 0243: E0208 warns about a literal index outside a fixed array
+/// (read, assigned, negative) and an integer `/` or `%` by a literal `0`;
+/// `f64` division, an in-bounds index and a variable divisor get nothing.
+/// The check still passes, and the program still traps when it runs.
+#[test]
+fn always_trapping_operations_warn() {
+    let src = "fn main() -> i32 {\n    var a = [1, 2, 3]\n    a[3] = 4\n    let b = a[-1]\n    let c = a[2]\n    let x = 7\n    let d = x / 0\n    let e = x % 0\n    let f = 1.0 / 0.0\n    let g = x / c\n    return a[5]\n}\n";
+    let (err, code) = check_program(src, "always-traps");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(err.matches("warning[E0208]").count(), 5, "{err}");
+    assert!(
+        err.contains("index `3` is always out of bounds for `[i32; 3]`")
+            && err.contains("index `-1`")
+            && err.contains("index `5`")
+            && err.contains("it traps if this code runs")
+            && err.contains("the valid indices are 0 to 2")
+            && err.contains("integer `/` by `0` traps if this code runs")
+            && err.contains("integer `%` by `0` traps if this code runs"),
+        "{err}"
+    );
+    let (out, code) = run_program(
+        "fn main() -> i32 {\n    let a = [1, 2, 3]\n    return a[5]\n}\n",
+        "always-traps-run",
+    );
+    assert_ne!(code, 0, "{out}");
+    let out = Command::new(cave_bin())
+        .args(["explain", "E0208"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("traps whenever it runs"));
+}
+
+/// Other languages' spellings of sequence operations and `switch` name the
+/// Cave form: `a.append(3)` is `push(a, 3)` (not a function `append`),
+/// `a.size()` is `len(a)`, a call to an undefined `append` or `length`
+/// notes the built-in, `[]` notes `seq_new()`, and `switch` is one error
+/// naming `match`, its block skipped (it used to cascade).
+#[test]
+fn sequence_and_switch_habits_name_the_cave_form() {
+    let (err, _) = check_program(
+        "fn main() -> i32 {\n    var a: [i32] = seq_new()\n    a.append(3)\n    let n = a.size()\n    return n\n}\n",
+        "seq-methods",
+    );
+    assert!(
+        err.contains(
+            "if `a` is a sequence or `bytes`, append with the built-in `push`: `push(a, 3)`"
+        ) && err.contains("its length is the built-in `len`: `len(a)`"),
+        "{err}"
+    );
+    let (err, _) = check_program(
+        "fn main() -> i32 {\n    var a: [i32] = seq_new()\n    append(a, 3)\n    return strlen(a)\n}\n",
+        "seq-fns",
+    );
+    assert!(
+        err.contains("a sequence appends with the built-in `push(v, x)`")
+            && err.contains("the length is the built-in `len(x)`"),
+        "{err}"
+    );
+    let (err, _) = check_program(
+        "fn main() -> i32 {\n    var a: [i32] = []\n    return 0\n}\n",
+        "empty-array",
+    );
+    assert!(err.contains("`var v: [i32] = seq_new()`"), "{err}");
+    let (err, code) = check_program(
+        "fn main() -> i32 {\n    let x = 5\n    switch x {\n    case 1:\n        print(1)\n        break\n    default:\n        print(0)\n    }\n    let q: i32 = true\n    return 0\n}\n",
+        "switch",
+    );
+    assert_ne!(code, 0);
+    assert_eq!(err.matches("error[").count(), 2, "{err}");
+    assert!(
+        err.contains("Cave has no `switch`; use `match`") && err.contains("error[E0300]"),
+        "{err}"
+    );
+    // `switch` stays an ordinary name, including a call whose argument is
+    // a struct literal (review of 06cf971).
+    let ok = "struct P {\n    x: i32,\n}\nfn switch(p: P) -> i32 {\n    return p.x\n}\nfn main() -> i32 {\n    let s = switch(P { x: 3 })\n    switch(P { x: 4 })\n    return s\n}\n";
+    assert_eq!(run_program(ok, "switch-name"), ("".to_string(), 3));
+    // An unclosed `switch` does not swallow the next functions.
+    let (err, _) = check_program(
+        "fn main() -> i32 {\n    let x = 5\n    switch x {\n    case 1:\n        print(1)\n    return 0\n}\nfn other() -> i32 {\n    let q: i32 = true\n    return 0\n}\n",
+        "switch-unclosed",
+    );
+    assert_eq!(err.matches("error[").count(), 2, "{err}");
+    assert!(err.contains("error[E0300]"), "{err}");
+    // A program's own `add` and `size` keep the general advice, and an
+    // undefined `add(1, 2)` gets no note about sequences.
+    let (err, _) = check_program(
+        "struct C {\n    n: i32,\n}\nfn add(c: &mut C, k: i32) {\n    c.n += k\n}\nfn main() -> i32 {\n    var c = C { n: 0 }\n    c.add(3)\n    return add(1, 2)\n}\n",
+        "own-add",
+    );
+    assert!(
+        err.contains("call `add` as a function and pass `c` as an argument")
+            && !err.contains("push"),
+        "{err}"
+    );
+}
+
+/// C's `c ? a : b` and `do { ... } while c` are one error each, naming
+/// Cave's form; they used to cascade (E0710, E0100, E0305; E0306, E0100,
+/// E0101). The code after them is still checked, a whole expression with a
+/// conditional operator stands for the error, and postfix `?` and a
+/// program's own `struct do` keep their meaning.
+#[test]
+fn ternary_and_do_while_are_one_error_each() {
+    let (err, code) = check_program(
+        "fn f(a: i32, b: i32) -> i32 {\n    return a\n}\nfn main() -> i32 {\n    let x = 5\n    let y = x > 3 ? 1 : 2\n    print(f(x > 1 ? 1 : 0, 3))\n    var i = 0\n    do {\n        i = i + 1\n    } while i < 3\n    let q: i32 = true\n    return y\n}\n",
+        "ternary-do",
+    );
+    assert_ne!(code, 0);
+    assert_eq!(err.matches("error[").count(), 4, "{err}");
+    assert_eq!(
+        err.matches("Cave has no `? :` conditional operator")
+            .count(),
+        2,
+        "{err}"
+    );
+    assert!(
+        err.contains("Cave has no `do { ... } while` loop") && err.contains("error[E0300]"),
+        "{err}"
+    );
+    let ok = "use std::Option\nstruct do {\n    x: i32,\n}\nfn g(o: Option<i32>) -> Option<i32> {\n    let v = o?\n    return Option::Some(v + 1)\n}\nfn main() -> i32 {\n    let d = do { x: 2 }\n    match g(Option::Some(1)) {\n        Some(v) => { return v + d.x }\n        None => { return 0 }\n    }\n}\n";
+    assert_eq!(run_program(ok, "ternary-ok"), ("".to_string(), 4));
+    // Lines ending in `?` followed by a typed `let` (no `;` is inserted
+    // after `?`): not a conditional operator (review of c7d7782).
+    let chain = "use std::Option\nfn h(v: i32) -> Option<i32> {\n    return Option::Some(v + 1)\n}\nfn g(o: Option<i32>) -> Option<i32> {\n    var t = 0\n    let a = o?\n    t = h(a)?\n    let n: i32 = 3\n    return Option::Some(t + n)\n}\nfn main() -> i32 {\n    match g(Option::Some(1)) {\n        Some(v) => { return v }\n        None => { return 0 }\n    }\n}\n";
+    assert_eq!(run_program(chain, "ternary-chain"), ("".to_string(), 5));
+}
+
+/// An enum path naming no variant lists the enum's variants; a lowercase
+/// name in a call or path (Rust's `E::from(1)`, `G::new(1)`) also says
+/// Cave has no associated functions; and a `match` arm naming no variant is
+/// the only error for that arm (no "missing variant" error on top).
+#[test]
+fn unknown_variant_lists_the_variants() {
+    let (err, code) = check_program(
+        "enum E {\n    A,\n    B(i32),\n}\nenum G<T> {\n    X(T),\n    Y,\n}\nfn main() -> i32 {\n    let e = E::from(1)\n    let f = E::C\n    let g: G<i32> = G::new(1)\n    let h = E::A\n    match h {\n        A => { return 1 }\n        Z => { return 2 }\n    }\n}\n",
+        "unknown-variant",
+    );
+    assert_ne!(code, 0);
+    assert_eq!(err.matches("error[").count(), 4, "{err}");
+    assert_eq!(
+        err.matches("the variants of `E` are `A`, `B`").count(),
+        3,
+        "{err}"
+    );
+    assert!(
+        err.contains("the variants of `G` are `X`, `Y`")
+            && err.contains("`E::from` can only name a variant")
+            && err.contains("`G::new` can only name a variant")
+            && !err.contains("`E::C` can only")
+            && !err.contains("E0701"),
+        "{err}"
+    );
+}
+
+/// Text joined with `+` (or `+=`) gets a note naming the `bytes` buffer and
+/// `std::append_str`; a C-style `for (init; cond; step)` is one error, with
+/// the range loop when the header counts up by one (it used to cascade into
+/// E0100 and E0200). A program's own `fn for` keeps its meaning.
+#[test]
+fn text_plus_and_c_for_name_the_cave_form() {
+    let (err, _) = check_program(
+        "fn main() -> i32 {\n    let x = 5\n    print(\"x is \" + x)\n    var s: str = \"abc\"\n    s += \"d\"\n    return 0\n}\n",
+        "text-plus",
+    );
+    assert_eq!(err.matches("Cave has no `+` on text").count(), 2, "{err}");
+    assert!(err.contains("std::append_str(&mut b"), "{err}");
+    let (err, code) = check_program(
+        "fn main() -> i32 {\n    let n = 4\n    for (var i = 0; i < n; i++) {\n        print(i)\n    }\n    for (var j = 0; j <= 3; j = j + 2) {\n        print(j)\n    }\n    let q: i32 = true\n    return 0\n}\n",
+        "c-for",
+    );
+    assert_ne!(code, 0);
+    assert_eq!(err.matches("error[").count(), 3, "{err}");
+    assert_eq!(
+        err.matches("Cave has no C-style `for (init; condition; step)` loop")
+            .count(),
+        2,
+        "{err}"
+    );
+    assert!(
+        err.contains("write `for i in 0..n { ... }`")
+            && err.contains("or use a `while` loop")
+            && err.contains("error[E0300]"),
+        "{err}"
+    );
+    let ok = "fn for(x: i32) -> i32 {\n    return x\n}\nfn main() -> i32 {\n    let v = for(2)\n    for(1)\n    return v\n}\n";
+    assert_eq!(run_program(ok, "fn-for"), ("".to_string(), 2));
+}
+
+/// A parameter is immutable (ADR 0136) and cannot be declared `var`: E0202
+/// and the `push`/element-write errors say so and name the fixes (a `var`
+/// copy, or a `&mut` parameter), not "declare it with `var`", which stays
+/// for locals. `var x: i32` with no value is one error: the binding is
+/// still declared, so its later uses are not also "undefined".
+#[test]
+fn parameter_and_uninitialized_binding_errors_name_the_fix() {
+    let (err, _) = check_program(
+        "fn f(v: [i32], x: i32) -> i32 {\n    push(v, 1)\n    v[0] = 2\n    x = 3\n    return x\n}\nfn main() -> i32 {\n    let w: [i32] = seq_new()\n    push(w, 1)\n    let y = 2\n    y = 3\n    return 0\n}\n",
+        "param-immutable",
+    );
+    assert_eq!(err.matches("error[").count(), 5, "{err}");
+    assert!(
+        err.contains("`push` cannot change a parameter: a parameter is immutable")
+            && err.contains("cannot write to an element of a parameter")
+            && err.contains("cannot assign to `x`: a parameter is immutable")
+            && err.contains("`push` requires a mutable sequence (declare it with `var`)")
+            && err.contains("cannot assign to `y`: it is an immutable `let` binding"),
+        "{err}"
+    );
+    let (err, code) = check_program(
+        "fn main() -> i32 {\n    var x: i32\n    x = 3\n    var s: [i32]\n    push(s, 1)\n    let q: i32 = true\n    return x\n}\n",
+        "uninitialized",
+    );
+    assert_ne!(code, 0);
+    assert_eq!(err.matches("error[").count(), 3, "{err}");
+    assert_eq!(
+        err.matches("Cave bindings must be initialized").count(),
+        2,
+        "{err}"
+    );
+    assert!(!err.contains("E0200"), "{err}");
+}
+
+/// Other languages' import and package lines name Cave's `use`: `import`,
+/// `from`, `#include` get a note on the E0101, `package`/`module` say each
+/// file is a module, and `use std::{A, B}` / `use std::*` are one error
+/// naming one `use` per item. The rest of the file is still checked.
+#[test]
+fn import_habits_name_use() {
+    for (head, want) in [
+        ("import std", "Cave imports one item per `use`"),
+        ("from std import Option", "Cave imports one item per `use`"),
+        (
+            "package main",
+            "each file is a module, named after the file",
+        ),
+        (
+            "use std::{Option, Result}",
+            "`use std::Option`, then `use std::Result`",
+        ),
+        ("use std::*", "Cave has no glob imports"),
+    ] {
+        let src = format!("{head}\nfn main() -> i32 {{\n    let q: i32 = true\n    return 0\n}}\n");
+        let (err, code) = check_program(&src, "import-habit");
+        assert_ne!(code, 0);
+        assert_eq!(err.matches("error[").count(), 2, "{head}: {err}");
+        assert!(
+            err.contains(want) && err.contains("error[E0300]"),
+            "{head}: {err}"
+        );
+    }
+}
+
+/// A field whose type ends in `>` (`a: Option<i32>`) gets no `;` from the
+/// lexer at the line end, so its missing `,` was "expected `}`": it is the
+/// same one error, with the same certified fix.
+#[test]
+fn missing_comma_after_generic_field_type() {
+    let src = "use std::Option\nstruct S {\n    a: Option<i32>\n    b: i32,\n}\nfn main() -> i32 {\n    let s = S { a: Option::None, b: 1 }\n    return s.b\n}\n";
+    let (err, code) = check_program(src, "comma-after-gt");
+    assert_ne!(code, 0);
+    assert_eq!(err.matches("error[").count(), 1, "{err}");
+    assert!(err.contains("expected `,` after this field"), "{err}");
+    let fixed = src.replace("a: Option<i32>\n", "a: Option<i32>,\n");
+    assert_eq!(
+        run_program(&fixed, "comma-after-gt-fixed"),
+        ("".to_string(), 1)
+    );
+}
+
+/// The last field's type ending in `>`, then `}` on the next line, still
+/// checks (review of 44d4e33): only a following field makes it a missing `,`.
+#[test]
+fn generic_last_field_before_close_still_checks() {
+    let src = "use std::Option\nstruct S {\n    a: Option<i32>\n}\nfn main() -> i32 {\n    let s = S { a: Option::Some(3) }\n    match s.a {\n        Some(n) => { return n }\n        None => { return 0 }\n    }\n}\n";
+    assert_eq!(run_program(src, "generic-last-field"), ("".to_string(), 3));
+}
+
+/// `let o: Option<i32>` with no value: a type ending in `>` gets no `;` at
+/// the line end, so the next line's `let` was "found `let`" and a cascade.
+/// It is the one "expected `=`" error; a value on the next line still works.
+#[test]
+fn uninitialized_generic_binding_is_one_error() {
+    let src = "use std::Option\nfn main() -> i32 {\n    let o: Option<i32>\n    let q: i32 = true\n    match o {\n        Some(n) => { return n }\n        None => { return 0 }\n    }\n}\n";
+    let (err, code) = check_program(src, "uninit-generic");
+    assert_ne!(code, 0);
+    assert_eq!(err.matches("error[").count(), 2, "{err}");
+    assert!(
+        err.contains("found the end of the line") && err.contains("error[E0300]"),
+        "{err}"
+    );
+    let ok = "use std::Option\nfn main() -> i32 {\n    let o: Option<i32>\n        = Option::Some(4)\n    match o {\n        Some(n) => { return n }\n        None => { return 0 }\n    }\n}\n";
+    assert_eq!(
+        run_program(ok, "uninit-generic-next-line"),
+        ("".to_string(), 4)
+    );
+}
+
+/// A binding whose `=` went missing at the line end and whose next line
+/// starts with a mistyped `==` or `:=` (Go) is one error: the value is
+/// taken as the initializer (review of 4d5a059).
+#[test]
+fn next_line_mistyped_eq_is_one_error() {
+    for (ty, op) in [
+        ("i32", "=="),
+        ("i32", ":="),
+        ("Option<i32>", "=="),
+        ("Option<i32>", ":="),
+    ] {
+        let src = format!(
+            "use std::Option\nfn main() -> i32 {{\n    let x: {ty}\n    {op} 3\n    let q: i32 = true\n    return 0\n}}\n"
+        );
+        let (err, _) = check_program(&src, "next-line-eq");
+        assert_eq!(
+            err.matches("error[").count(),
+            2 + usize::from(ty != "i32"),
+            "{ty} {op}: {err}"
+        );
+        assert!(
+            err.contains("expected `=` in a binding")
+                && err.contains("expected `i32` for this binding, found `bool`"),
+            "{ty} {op}: {err}"
+        );
+    }
+}
+
+/// Python's `True`/`False` name Cave's `true`/`false`; not when the program
+/// has its own variant of that name (then the variant was likely meant).
+#[test]
+fn python_booleans_name_true_and_false() {
+    let (err, _) = check_program(
+        "fn main() -> i32 {\n    let b = True\n    var c = FALSE\n    if b { return 1 }\n    return 0\n}\n",
+        "py-bool",
+    );
+    assert_eq!(err.matches("error[").count(), 2, "{err}");
+    assert!(
+        err.contains("write `true`") && err.contains("write `false`"),
+        "{err}"
+    );
+    let (err, _) = check_program(
+        "enum E {\n    True,\n    False,\n}\nfn main() -> i32 {\n    let b = True\n    return 0\n}\n",
+        "py-bool-own",
+    );
+    assert!(
+        err.contains("error[E0200]") && !err.contains("write `true`"),
+        "{err}"
+    );
+    // A struct named `True` (review of ea6b03d): a value of it may be meant.
+    let (err, _) = check_program(
+        "struct True {\n    x: i32,\n}\nfn main() -> i32 {\n    let b = True\n    return 0\n}\n",
+        "py-bool-struct",
+    );
+    assert!(
+        err.contains("error[E0200]") && !err.contains("write `true`"),
+        "{err}"
+    );
+}
+
+/// Other languages' function, class and printing habits name the Cave
+/// form: `func`/`def`/`function`/`fun` and `class` at item level,
+/// `print(a, b)`, and `f"..."` (one error, the rest still checked).
+#[test]
+fn function_class_and_print_habits_name_the_cave_form() {
+    for (head, want) in [
+        ("func", "Cave declares a function with `fn`"),
+        ("def", "Cave declares a function with `fn`"),
+        ("class", "Cave has no classes"),
+    ] {
+        let src = format!(
+            "{head} g() {{\n    return 0\n}}\nfn main() -> i32 {{\n    let q: i32 = true\n    return 0\n}}\n"
+        );
+        let (err, _) = check_program(&src, "item-habit");
+        assert!(
+            err.contains(want) && err.contains("error[E0300]"),
+            "{head}: {err}"
+        );
+    }
+    let (err, _) = check_program(
+        "fn main() -> i32 {\n    let x = 3\n    print(\"x =\", x)\n    return 0\n}\n",
+        "print-two",
+    );
+    assert!(err.contains("`print` prints one value"), "{err}");
+    let (err, _) = check_program(
+        "fn main() -> i32 {\n    let x = 3\n    print(f\"x={x}\")\n    let q: i32 = true\n    return 0\n}\n",
+        "fstring",
+    );
+    assert_eq!(err.matches("error[").count(), 2, "{err}");
+    assert!(
+        err.contains("Cave has no string interpolation") && err.contains("error[E0300]"),
+        "{err}"
+    );
+    // An `f` that is a value, and `f (` with a string argument, are not this.
+    let ok = "fn f(s: &str) -> i32 {\n    return len(s)\n}\nfn main() -> i32 {\n    return f(\"abc\")\n}\n";
+    assert_eq!(run_program(ok, "f-call"), ("".to_string(), 3));
+}
+
+/// `&x[a:b]`: a slice is already a read-only borrow, so the E0315 says to
+/// write it without `&` (and that there are no mutable slices for
+/// `&mut x[a:b]`); the advice compiles.
+#[test]
+fn borrowed_slice_names_the_bare_slice() {
+    let src = "fn f(s: &[u8]) -> i32 {\n    return len(s)\n}\nfn main() -> i32 {\n    var b: bytes = seq_new()\n    push(b, 1)\n    push(b, 2)\n    let n = f(&b[0:1])\n    let m = f(&mut b[0:2])\n    return n + m\n}\n";
+    let (err, code) = check_program(src, "borrowed-slice");
+    assert_ne!(code, 0);
+    assert_eq!(err.matches("error[E0315]").count(), 2, "{err}");
+    assert!(
+        err.contains("write it without `&`") && err.contains("Cave has no mutable slices"),
+        "{err}"
+    );
+    let fixed = src
+        .replace("f(&b[0:1])", "f(b[0:1])")
+        .replace("f(&mut b[0:2])", "f(b[0:2])");
+    assert_eq!(
+        run_program(&fixed, "borrowed-slice-fixed"),
+        ("".to_string(), 3)
+    );
+}
+
+/// `if x = 4` is one error with a certified fix to `==` (the body is still
+/// checked), and `x ** 2` notes that Cave has no power operator; `a ** r`
+/// with a reference `r` is still multiplication by `*r`.
+#[test]
+fn condition_assign_and_power_habits() {
+    let (err, code) = check_program(
+        "fn main() -> i32 {\n    var x = 3\n    if x = 4 {\n        return 1\n    }\n    while x = 3 {\n        x += 1\n    }\n    let q: i32 = true\n    return 0\n}\n",
+        "cond-assign",
+    );
+    assert_ne!(code, 0);
+    assert_eq!(err.matches("error[").count(), 3, "{err}");
+    assert_eq!(err.matches("to compare, write `==`").count(), 2, "{err}");
+    assert!(err.contains("error[E0300]"), "{err}");
+    // A `str` (no `==`) and a missing value are one error too (review of
+    // 6bef177).
+    for cond in ["s = \"b\"", "x ="] {
+        let src = format!(
+            "fn main() -> i32 {{\n    let s = \"a\"\n    var x = 3\n    if {cond} {{\n        return 1\n    }}\n    return 0\n}}\n"
+        );
+        let (err, _) = check_program(&src, "cond-assign-one");
+        assert_eq!(err.matches("error[").count(), 1, "{cond}: {err}");
+    }
+    let (err, _) = check_program(
+        "fn main() -> i32 {\n    let x = 5\n    let y = x ** 2\n    return y\n}\n",
+        "power",
+    );
+    assert_eq!(err.matches("error[").count(), 1, "{err}");
+    assert!(err.contains("Cave has no power operator"), "{err}");
+    let ok = "fn main() -> i32 {\n    let z: i32 = 3\n    let r = &z\n    var x = 3\n    if x == 3 {\n        x = 2 ** r\n    }\n    return x\n}\n";
+    assert_eq!(run_program(ok, "power-deref"), ("".to_string(), 6));
+}
+
+/// A missing `use std::Option` is one error, at its first symptom, with the
+/// note and certified fix; its other symptoms in the same file (`Option::
+/// Some(..)`, `Option::None`) are the same mistake and are not reported
+/// again (a Sonnet evaluation: E0311 and five E0601).
+#[test]
+fn missing_std_import_is_one_error() {
+    let src = "fn f(x: i32) -> Option<i32> {\n    if x > 0 {\n        return Option::Some(x)\n    }\n    return Option::None\n}\nfn main() -> i32 {\n    match f(3) {\n        Some(n) => { return n }\n        None => { return 0 }\n    }\n}\n";
+    let (err, code) = check_program(src, "missing-std-once");
+    assert_ne!(code, 0);
+    assert_eq!(err.matches("error[").count(), 1, "{err}");
+    assert!(
+        err.contains("bring it into scope with use std::Option"),
+        "{err}"
+    );
+    let fixed = format!("use std::Option\n{src}");
+    assert_eq!(
+        run_program(&fixed, "missing-std-once-fixed"),
+        ("".to_string(), 3)
+    );
+    // A real error behind the import (`Option::Some(x, x)`, E0704 once the
+    // import is there) keeps every symptom reported (review of da7334e).
+    let src = src.replace("Option::Some(x)", "Option::Some(x, x)");
+    let (err, _) = check_program(&src, "missing-std-hidden");
+    assert!(err.matches("error[").count() > 1, "{err}");
+}
+
+/// Python's `if c:` / `while c:` keep their one "expected `{`" error each,
+/// with a note that a block is written in braces.
+#[test]
+fn python_colon_block_names_braces() {
+    let (err, code) = check_program(
+        "fn main() -> i32 {\n    var x = 5\n    if x > 3:\n        return 1\n    while x < 3:\n        x += 1\n    let q: i32 = true\n    return 0\n}\n",
+        "py-colon",
+    );
+    assert_ne!(code, 0);
+    assert_eq!(err.matches("error[").count(), 3, "{err}");
+    assert_eq!(err.matches("written in braces").count(), 2, "{err}");
+    assert!(err.contains("error[E0300]"), "{err}");
+}
+
+/// `fn f(): i32 {` (TypeScript, Kotlin) is a return type, not a Python
+/// block: its note names `->` (review of d2dda2e).
+#[test]
+fn colon_return_type_names_the_arrow() {
+    let (err, _) = check_program(
+        "fn f(a: i32): i32 {\n    return a\n}\nfn main() -> i32 {\n    return 0\n}\n",
+        "colon-ret",
+    );
+    assert!(
+        err.contains("written after `->`") && !err.contains("written in braces"),
+        "{err}"
+    );
+}
+
+/// A match-arm binding (`Err(msg) =>`) cannot be declared `var`: changing
+/// it says it is immutable and to copy it into a `var` local (not "declare
+/// it with `var`"), and that advice runs (a Haiku evaluation, 2026-12-14).
+#[test]
+fn match_binding_mutation_names_the_copy() {
+    let src = "use std::Result\nfn get(ok: bool) -> Result<i32, bytes> {\n    if ok {\n        return Result::Ok(1)\n    }\n    var b: bytes = seq_new()\n    std::append_str(&mut b, \"bad\")\n    return Result::Err(b)\n}\nfn main() -> i32 {\n    match get(false) {\n        Ok(n) => {\n            n = n + 1\n            return n\n        }\n        Err(msg) => {\n            push(msg, 10)\n            return len(msg)\n        }\n    }\n}\n";
+    let (err, code) = check_program(src, "match-binding");
+    assert_ne!(code, 0);
+    assert_eq!(err.matches("error[").count(), 2, "{err}");
+    assert!(
+        err.contains("a match binding is immutable")
+            && err.contains("`push` cannot change a match binding"),
+        "{err}"
+    );
+    assert!(!err.contains("declare it with `var`"), "{err}");
+    let fixed = src
+        .replace(
+            "            n = n + 1\n            return n",
+            "            var n2 = n\n            n2 = n2 + 1\n            return n2",
+        )
+        .replace(
+            "            push(msg, 10)\n            return len(msg)",
+            "            var m = msg\n            push(m, 10)\n            return len(m)",
+        );
+    assert_eq!(
+        run_program(&fixed, "match-binding-fixed"),
+        ("".to_string(), 4)
+    );
+    // `&mut msg` (E0408): the same advice (review of c6a6cee).
+    let src = src.replace(
+        "            push(msg, 10)\n",
+        "            std::append_str(&mut msg, \"x\")\n",
+    );
+    let (err, _) = check_program(&src, "match-binding-ref");
+    assert!(
+        err.contains("a match binding cannot be declared `var`"),
+        "{err}"
+    );
+}
+
+/// The workspace graph lists each module's public constants (ADR 0234;
+/// owner ruling at adoption, 2026-12-14) by name, sorted, without private
+/// ones; a module without constants has `[]`, and a module that fails to
+/// parse keeps `public: null`.
+#[test]
+fn workspace_graph_lists_public_constants() {
+    let s = Scratch::new("ws-consts");
+    let a = s.write(
+        "a.cave",
+        "use m::ok\nuse n::f\nuse bad::g\nfn main() -> i32 {\n    return ok() + f() + g()\n}\n",
+    );
+    s.write(
+        "m.cave",
+        "pub const ZETA: i32 = 3\nconst HIDDEN: i32 = 1\npub const ALPHA: bool = true\npub const MID: u8 = 2\npub fn ok() -> i32 {\n    return ZETA + HIDDEN\n}\n",
+    );
+    s.write("n.cave", "pub fn f() -> i32 {\n    return 1\n}\n");
+    s.write(
+        "bad.cave",
+        "pub const B: i32 = \npub fn g() -> i32 {\n    return 1\n}\n",
+    );
+    let out = Command::new(cave_bin())
+        .args(["analyze"])
+        .arg(&a)
+        .arg("--workspace")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let ws = String::from_utf8_lossy(&out.stdout);
+    let v = json::parse_strict(&ws).unwrap();
+    let modules = v.get("modules").unwrap().as_arr().unwrap();
+    let find = |name: &str| {
+        modules
+            .iter()
+            .find(|m| m.get("name").unwrap().as_str() == Some(name))
+            .unwrap_or_else(|| panic!("{name}: {ws}"))
+    };
+    let consts = |name: &str| -> Vec<String> {
+        find(name)
+            .get("public")
+            .unwrap()
+            .get("constants")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(consts("m"), ["ALPHA", "MID", "ZETA"], "{ws}");
+    assert!(consts("n").is_empty(), "{ws}");
+    assert!(!ws.contains("HIDDEN"), "{ws}");
+    assert!(ws.contains("\"parsed\":false,\"public\":null}"), "{ws}");
+    // The same graph twice: deterministic.
+    let again = Command::new(cave_bin())
+        .args(["analyze"])
+        .arg(&a)
+        .arg("--workspace")
+        .output()
+        .unwrap();
+    assert_eq!(again.stdout, out.stdout);
+}
+
+/// `--inspect` describes a public constant by the checker's type and
+/// computed value (ADR 0234 amendment): one symbol and a module listing,
+/// with `print`'s rendering of each value; a constant whose value did not
+/// check, or whose name is repeated, has no value to report.
+#[test]
+fn inspect_describes_public_constants_by_checked_value() {
+    let s = Scratch::new("inspect-consts");
+    s.write("other.cave", "pub const K: i32 = 41\n");
+    s.write(
+        "lib.cave",
+        "/// Largest frame.\npub const MAX: i32 = 4 * 1024\npub const MIN: i64 = -9223372036854775807 - 1\npub const B: u8 = 255\npub const NEG: f64 = -1000000000000000000000.0\npub const ON: bool = MAX > 3\npub const VIA: i32 = other::K + 1\npub const BAD: i32 = 1 / 0\npub const TWICE: i32 = 1\npub const TWICE: i32 = 2\nconst SECRET: i32 = 7\npub fn broken() -> i32 {\n    return nope\n}\n",
+    );
+    let main = s.write("main.cave", "fn main() -> i32 {\n    return 0\n}\n");
+    let inspect = |q: &str, json: bool| {
+        let mut c = Command::new(cave_bin());
+        c.arg("analyze").arg(&main).args(["--inspect", q]);
+        if json {
+            c.arg("--json");
+        }
+        let out = c.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{q}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (q, ty, value) in [
+        ("lib::MAX", "i32", "4096"),
+        ("lib::MIN", "i64", "-9223372036854775808"),
+        ("lib::B", "u8", "255"),
+        ("lib::NEG", "f64", "-1e+21"),
+        ("lib::ON", "bool", "true"),
+        ("lib::VIA", "i32", "42"),
+    ] {
+        let text = inspect(q, true);
+        assert!(
+            text.contains("\"resolved\":true,\"kind\":\"const\",\"module\":\"lib\"")
+                && text.contains(&format!("\"type\":\"{ty}\",\"value\":\"{value}\"")),
+            "{q}: {text}"
+        );
+    }
+    let text = inspect("lib::MAX", true);
+    assert!(
+        text.contains("\"doc\":\"Largest frame.\"") && text.contains("\"line\":2,\"col\":11"),
+        "{text}"
+    );
+    let text = inspect("lib::MAX", false);
+    assert!(
+        text.contains("lib::MAX  (public const)") && text.contains("  const MAX: i32 = 4096\n"),
+        "{text}"
+    );
+    for q in ["lib::BAD", "lib::TWICE"] {
+        let text = inspect(q, true);
+        assert!(
+            text.contains("\"resolved\":false,\"reason\":\"not-checked\""),
+            "{q}: {text}"
+        );
+    }
+    assert!(inspect("lib::SECRET", true).contains("\"reason\":\"not-public\""));
+    // The module listing: sorted by name, private constants omitted, the
+    // ones without a value under `unsupported`; deterministic.
+    let text = inspect("lib", true);
+    assert!(
+        text.contains("\"constants\":[{\"name\":\"B\",\"type\":\"u8\",\"value\":\"255\",\"doc\":null,\"defined_at\":{\"line\":4,\"col\":11}},{\"name\":\"MAX\"")
+            && text.contains("{\"name\":\"VIA\",\"type\":\"i32\",\"value\":\"42\"")
+            && !text.contains("SECRET")
+            && text.contains("\"unsupported\":[{\"name\":\"BAD\",\"reason\":\"a public constant whose value did not check\"},{\"name\":\"TWICE\""),
+        "{text}"
+    );
+    assert_eq!(text, inspect("lib", true));
+    let text = inspect("lib", false);
+    assert!(
+        text.contains("  constants:\n    const B: u8 = 255  [4:11]\n"),
+        "{text}"
+    );
+    // The manifest still lists them as not described.
+    let out = Command::new(cave_bin())
+        .arg("analyze")
+        .arg(&main)
+        .args(["--export", "lib", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("is not yet described by the API manifest")
+    );
+}
+
+/// Review of ADR 0246: a symlinked module is checked as a build loads it,
+/// from the importer-side directory and under its alias, so its imports
+/// (and its own name) resolve as in the program that runs.
+#[test]
+fn inspect_constant_of_a_symlinked_module_matches_the_build() {
+    let s = Scratch::new("inspect-const-symlink");
+    std::fs::create_dir_all(s.dir.join("app")).unwrap();
+    std::fs::create_dir_all(s.dir.join("pkg")).unwrap();
+    s.write(
+        "pkg/real.cave",
+        "pub const A: i32 = 3\npub const V: i32 = util::BASE + 1\npub const W: i32 = lnk::A * 2\n",
+    );
+    s.write("pkg/util.cave", "pub const BASE: i32 = 8000\n");
+    s.write("app/util.cave", "pub const BASE: i32 = 999\n");
+    std::os::unix::fs::symlink("../pkg/real.cave", s.dir.join("app/lnk.cave")).unwrap();
+    let main = s.write(
+        "app/main.cave",
+        "fn main() -> i32 {\n    print(lnk::V)\n    print(lnk::W)\n    return 0\n}\n",
+    );
+    let out = Command::new(cave_bin())
+        .arg("run")
+        .arg(&main)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1000\n6\n");
+    for (q, value) in [("lnk::V", "1000"), ("lnk::W", "6")] {
+        let out = Command::new(cave_bin())
+            .arg("analyze")
+            .arg(&main)
+            .args(["--inspect", q, "--json"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains(&format!("\"value\":\"{value}\"")),
+            "{q}: {text}"
+        );
+    }
+}
+
+/// `--inspect` describes an item whose type names a constant as an array
+/// length with the checked length (ADR 0246): `[u8; LEN]` is `[u8; 4096]`,
+/// nested and imported lengths included, in a symbol query and a module
+/// listing. An item whose length did not check stays undescribed, and the
+/// manifest (`--export`) is unchanged.
+#[test]
+fn inspect_renders_named_array_lengths_with_checked_values() {
+    let s = Scratch::new("inspect-named-lens");
+    s.write("other.cave", "pub const W: i32 = 8\n");
+    s.write(
+        "lib.cave",
+        "use other::W\nconst LEN: i32 = 2 * 2048\nconst ZERO: i32 = 0\npub struct Buf {\n    data: [u8; LEN],\n    rows: [[i32; W]; 3],\n}\npub enum E {\n    A([u8; LEN]),\n    B,\n}\npub fn take(b: &[u8; LEN]) -> [i32; W] {\n    return [0; W]\n}\npub struct Bad {\n    x: [u8; ZERO],\n}\n",
+    );
+    let main = s.write("main.cave", "fn main() -> i32 {\n    return 0\n}\n");
+    let run = |args: &[&str]| {
+        let out = Command::new(cave_bin())
+            .arg("analyze")
+            .arg(&main)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let text = run(&["--inspect", "lib::Buf", "--json"]);
+    assert!(
+        text.contains("\"fields\":[{\"name\":\"data\",\"type\":\"[u8; 4096]\"},{\"name\":\"rows\",\"type\":\"[[i32; 8]; 3]\"}]"),
+        "{text}"
+    );
+    let text = run(&["--inspect", "lib::take", "--json"]);
+    assert!(
+        text.contains("\"signature\":\"fn take(b: &[u8; 4096]) -> [i32; 8]\""),
+        "{text}"
+    );
+    let text = run(&["--inspect", "lib::E", "--json"]);
+    assert!(
+        text.contains("{\"name\":\"A\",\"fields\":[\"[u8; 4096]\"]}"),
+        "{text}"
+    );
+    let text = run(&["--inspect", "lib::Bad", "--json"]);
+    assert!(
+        text.contains("\"resolved\":false,\"reason\":\"unsupported-item\"")
+            && text.contains("whose value did not check"),
+        "{text}"
+    );
+    let text = run(&["--inspect", "lib"]);
+    assert!(
+        text.contains("    fn take(b: &[u8; 4096]) -> [i32; 8]  [12:8]\n")
+            && text.contains("    Buf { data: [u8; 4096], rows: [[i32; 8]; 3] }  [4:12]\n")
+            && text.contains("    Bad — a type uses a constant as an array length (ADR 0241) whose value did not check\n")
+            && !text.contains("LEN"),
+        "{text}"
+    );
+    let text = run(&["--export", "lib", "--json"]);
+    assert!(
+        text.contains("{\"name\":\"Buf\",\"reason\":\"a type uses a constant as an array length (ADR 0241), not yet described by the API manifest\"}"),
+        "{text}"
+    );
+    // Review: the type is rendered from its syntax, so a comment inside it
+    // (here naming the private constant) is not shown; a length from a
+    // private import (E0602) or a repeated constant (E0201) is not
+    // described.
+    s.write(
+        "hidden.cave",
+        "const SECRET: i32 = 16\npub const TWICE: i32 = 1\n",
+    );
+    s.write(
+        "lib2.cave",
+        "use hidden::SECRET\nconst R: i32 = 4\nconst R: i32 = 5\nconst OWN: i32 = 2\npub struct C {\n    a: [u8;\n        OWN // OWN is private\n    ],\n}\npub struct P {\n    a: [u8; SECRET],\n}\npub struct Rep {\n    a: [u8; R],\n}\n",
+    );
+    let text = run(&["--inspect", "lib2::C", "--json"]);
+    assert!(
+        text.contains("\"fields\":[{\"name\":\"a\",\"type\":\"[u8; 2]\"}]")
+            && !text.contains("OWN"),
+        "{text}"
+    );
+    for q in ["lib2::P", "lib2::Rep"] {
+        let text = run(&["--inspect", q, "--json"]);
+        assert!(
+            text.contains("\"reason\":\"unsupported-item\""),
+            "{q}: {text}"
+        );
+    }
+}
+
+/// A `u8` index into a fixed array (reported from the Cinnabar quarry,
+/// 2026-12-14): the checker accepted it, but the IR verifier required an
+/// `i32` or `i64` projection index, so every such program was an internal
+/// compiler error. Read, write, nested, borrowed and out of range.
+#[test]
+fn fixed_array_index_may_be_u8() {
+    let src = "fn main() -> i32 {\n    var t: [i32; 4] = [10, 20, 30, 40]\n    let i: u8 = 2\n    print(t[i])\n    t[i] = 7\n    print(t[2])\n    let g: [[i32; 2]; 2] = [[1, 2], [3, 4]]\n    let one: u8 = 1\n    print(g[one][one])\n    let r = &t[one]\n    print(*r)\n    let far: u8 = 200\n    print(t[far])\n    return 0\n}\n";
+    let (out, code) = run_program(src, "u8-array-index");
+    assert_eq!(out, "30\n7\n4\n20\n", "{out}");
+    assert_ne!(code, 0, "an out-of-range u8 index traps: {out}");
 }

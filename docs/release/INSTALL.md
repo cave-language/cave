@@ -22,9 +22,9 @@ lists the system libraries `bin/cave` and `bin/quarry` were linked against.
 ## 2. Check and unpack
 
 ```sh
-sha256sum -c cave-<version>-linux-x86_64.tar.gz.sha256
-tar xzf cave-<version>-linux-x86_64.tar.gz
-cd cave-<version>-linux-x86_64
+sha256sum -c cave-0.1.0-beta.3-linux-x86_64.tar.gz.sha256
+tar xzf cave-0.1.0-beta.3-linux-x86_64.tar.gz
+cd cave-0.1.0-beta.3-linux-x86_64
 ./check-install.sh
 ```
 

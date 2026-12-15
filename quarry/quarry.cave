@@ -702,7 +702,7 @@ fn usage() {
 // share one version (ADR 0169). A test keeps it equal to the compiler's
 // Cargo version; the commit is in `cave --version` and the release manifest.
 fn print_version() {
-    say(1, "quarry 0.1.0-beta.1\n")
+    say(1, "quarry 0.1.0-beta.3\n")
 }
 
 // `--version`, `-V` or `version`, as `cave` accepts.

@@ -1,6 +1,7 @@
 # ADR 0214: `smtp` tells a closed connection from a timeout
 
-Status: Proposed, for owner review (2026-12-11). A behaviour change in
+Status: Adopted by the owner on 2026-12-12 as reviewed (proposed
+2026-12-11). Implemented, and in 0.1.0-beta.1. A behaviour change in
 `packages/smtp`: one error variant where another was returned.
 
 ## Context
@@ -42,4 +43,10 @@ Review AQ ran plaintext, implicit-TLS and STARTTLS servers that close
 each close, reset and cut-off is `Transport` and each stall `Timeout`,
 and replies sent one byte at a time still parse. A plaintext read
 interrupted by a signal is now `Transport` (it was `Timeout`). The
-timeout bounds each read, not a whole reply, as before.
+timeout bounded each read, not a whole reply, as before.
+
+**Since `8b95771` (audit CB, in the fourth release candidate):** the
+timeout bounds a whole reply, all its lines together, and a reply line
+over 64 KiB or a reply over 256 lines is `Transport`. A `timeout_ms` of 0
+or less makes every reply `Timeout` at once. The `Timeout`/`Transport`
+split above is unchanged.

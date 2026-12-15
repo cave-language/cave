@@ -97,6 +97,50 @@ pub fn bytes_eq_str(b: &[u8], s: &str) -> bool {
     return true
 }
 
+/// Compare two borrowed strings by their UTF-8 bytes (ADR 0239). Neither
+/// input is consumed or copied. Runs in linear time and constant auxiliary
+/// space; early exit is not constant-time, so do not use it to compare secrets.
+pub fn str_eq(a: &str, b: &str) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    var i = 0
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Compare two borrowed strings in ascending byte order (ADR 0239). Returns
+/// -1, 0 or 1 like `bytes_cmp`; a proper prefix sorts first. Byte order is
+/// code-point order for UTF-8, not a locale's collation.
+pub fn str_cmp(a: &str, b: &str) -> i32 {
+    var n = len(a)
+    if len(b) < n {
+        n = len(b)
+    }
+    var i = 0
+    while i < n {
+        if a[i] < b[i] {
+            return 0 - 1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+        i = i + 1
+    }
+    if len(a) < len(b) {
+        return 0 - 1
+    }
+    if len(a) > len(b) {
+        return 1
+    }
+    return 0
+}
+
 /// Compare borrowed bytes, treating ASCII letters `A`-`Z` and `a`-`z` as
 /// equal. Every other byte, including each byte of non-ASCII UTF-8, must match
 /// exactly; no Unicode case folding is done. Neither input is consumed or
@@ -135,6 +179,63 @@ pub fn bytes_lower_ascii(b: &mut bytes) {
         b[i] = ascii_lower(b[i])
         i = i + 1
     }
+}
+
+/// The ASCII uppercase of one byte: `a`-`z` become `A`-`Z`; every other
+/// byte, including each byte of non-ASCII UTF-8, is returned unchanged
+/// (ADR 0242).
+pub fn ascii_upper(c: u8) -> u8 {
+    if c >= 97 && c <= 122 {
+        return c - 32
+    }
+    return c
+}
+
+/// Uppercase ASCII letters `a`-`z` in place; the reverse of
+/// `bytes_lower_ascii` (ADR 0242). Every other byte is unchanged; nothing
+/// is allocated.
+pub fn bytes_upper_ascii(b: &mut bytes) {
+    var i = 0
+    while i < len(b) {
+        b[i] = ascii_upper(b[i])
+        i = i + 1
+    }
+}
+
+/// Compare borrowed bytes with a borrowed string's UTF-8 bytes, treating
+/// ASCII letters as equal in either case (ADR 0242). Every other byte must
+/// match exactly; no Unicode case folding is done. Neither input is
+/// consumed or copied; not constant-time, so not for secrets.
+pub fn bytes_eq_str_ignore_ascii_case(b: &[u8], s: &str) -> bool {
+    if len(b) != len(s) {
+        return false
+    }
+    var i = 0
+    while i < len(b) {
+        if ascii_lower(b[i]) != ascii_lower(s[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Whether `input` begins with the UTF-8 bytes of `prefix`, treating ASCII
+/// letters as equal in either case (ADR 0242): `MAIL FROM:` and
+/// `mail from:` both start with `MAIL FROM:`. Neither input is changed or
+/// copied.
+pub fn bytes_starts_with_str_ignore_ascii_case(input: &[u8], prefix: &str) -> bool {
+    if len(input) < len(prefix) {
+        return false
+    }
+    var i = 0
+    while i < len(prefix) {
+        if ascii_lower(input[i]) != ascii_lower(prefix[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
 }
 
 /// Compare the leading raw input bytes with the UTF-8 bytes of a borrowed
@@ -316,6 +417,39 @@ pub fn append_i64_decimal(out: &mut bytes, value: i64) {
         }
         n = n % divisor
         divisor = divisor / 10
+    }
+}
+
+/// Append the 64 bits of `value` as lowercase hexadecimal, zero-padded to at
+/// least `min_digits` digits (ADR 0237). No `0x` prefix and no sign: a
+/// negative value is its two's-complement pattern, so `-1` is sixteen `f`s.
+/// Appends max(digits needed, `min_digits`) bytes, at least 1. No value or
+/// `min_digits` makes it trap by itself, but, as for every append, it traps
+/// if the output's length would exceed i32::MAX. `min_digits` is not
+/// capped: a huge one appends that many zeros.
+pub fn append_i64_hex(out: &mut bytes, value: i64, min_digits: i32) {
+    // Significant digits: drop leading zero nibbles, keeping at least one.
+    var n = 16
+    while n > 1 && ((value >> ((n - 1) as i64 * 4)) & 15) == 0 {
+        n = n - 1
+    }
+    // Compare before subtracting: `min_digits - n` wraps near i32::MIN.
+    if min_digits > n {
+        var pad = min_digits - n
+        while pad > 0 {
+            push(out, 48 as u8)
+            pad = pad - 1
+        }
+    }
+    var i = n - 1
+    while i >= 0 {
+        let d = ((value >> (i as i64 * 4)) & 15) as u8
+        if d < 10 {
+            push(out, d + 48)
+        } else {
+            push(out, d + 87)
+        }
+        i = i - 1
     }
 }
 
@@ -1271,4 +1405,114 @@ fn reorder(order: &mut [i32], pos: &[i32]) {
         order[i] = out[i]
         i = i + 1
     }
+}
+
+// ----- Bit counts and rotation (ADR 0228) ---------------------------------
+// Written with the ADR 0173 operators on the two's-complement bits. A count
+// never traps: rotation takes its count modulo the width, so a negative
+// count rotates the other way.
+
+/// The number of one bits in `x` (ADR 0228): `count_ones_i64(-1)` is 64.
+pub fn count_ones_i64(x: i64) -> i32 {
+    var v = x
+    var n = 0
+    while v != 0 {
+        v = v & (v - 1)
+        n = n + 1
+    }
+    return n
+}
+
+/// The number of one bits in `x` (ADR 0228): `count_ones_i32(-1)` is 32.
+pub fn count_ones_i32(x: i32) -> i32 {
+    var v = x
+    var n = 0
+    while v != 0 {
+        v = v & (v - 1)
+        n = n + 1
+    }
+    return n
+}
+
+/// The number of zero bits above the highest one bit (ADR 0228): 64 for
+/// `0`, 0 for a negative value.
+pub fn leading_zeros_i64(x: i64) -> i32 {
+    var k: i64 = 63
+    while k >= 0 {
+        if (x >> k) & 1 != 0 {
+            return 63 - k as i32
+        }
+        k = k - 1
+    }
+    return 64
+}
+
+/// The number of zero bits above the highest one bit (ADR 0228): 32 for
+/// `0`, 0 for a negative value.
+pub fn leading_zeros_i32(x: i32) -> i32 {
+    var k = 31
+    while k >= 0 {
+        if (x >> k) & 1 != 0 {
+            return 31 - k
+        }
+        k = k - 1
+    }
+    return 32
+}
+
+/// The number of zero bits below the lowest one bit (ADR 0228): 64 for `0`.
+pub fn trailing_zeros_i64(x: i64) -> i32 {
+    var k: i64 = 0
+    while k < 64 {
+        if (x >> k) & 1 != 0 {
+            return k as i32
+        }
+        k = k + 1
+    }
+    return 64
+}
+
+/// The number of zero bits below the lowest one bit (ADR 0228): 32 for `0`.
+pub fn trailing_zeros_i32(x: i32) -> i32 {
+    var k = 0
+    while k < 32 {
+        if (x >> k) & 1 != 0 {
+            return k
+        }
+        k = k + 1
+    }
+    return 32
+}
+
+/// `x` with its bits rotated left by `n` (ADR 0228): the bits shifted out
+/// at the top come back at the bottom. `n` is taken modulo 64, so
+/// `rotate_left_i64(x, -1)` rotates right by one.
+pub fn rotate_left_i64(x: i64, n: i64) -> i64 {
+    let s = ((n % 64) + 64) % 64
+    if s == 0 {
+        return x
+    }
+    // `x >> (64 - s)` sign-extends; keep only its low `s` bits.
+    let mask: i64 = (1 << s) - 1
+    return (x << s) | ((x >> (64 - s)) & mask)
+}
+
+/// `x` with its bits rotated right by `n` (ADR 0228); `n` is taken modulo 64.
+pub fn rotate_right_i64(x: i64, n: i64) -> i64 {
+    return rotate_left_i64(x, 64 - ((n % 64) + 64) % 64)
+}
+
+/// `x` with its bits rotated left by `n` (ADR 0228); `n` is taken modulo 32.
+pub fn rotate_left_i32(x: i32, n: i32) -> i32 {
+    let s = ((n % 32) + 32) % 32
+    if s == 0 {
+        return x
+    }
+    let mask: i32 = (1 << s) - 1
+    return (x << s) | ((x >> (32 - s)) & mask)
+}
+
+/// `x` with its bits rotated right by `n` (ADR 0228); `n` is taken modulo 32.
+pub fn rotate_right_i32(x: i32, n: i32) -> i32 {
+    return rotate_left_i32(x, 32 - ((n % 32) + 32) % 32)
 }

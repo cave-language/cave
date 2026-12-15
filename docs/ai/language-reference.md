@@ -4,11 +4,18 @@
   binary, adaptive placement) + M5 modules**. Reference version `0.2`.
 - **This file documents only features that are implemented and tested.** Syntax
   or APIs not listed here do not exist yet; do not use them. Proposed/future
-  features are in `CLAUDE.md` and the ADRs, not here.
+  features are in the design records (ADRs) in Cave's source repository,
+  not here.
 - Every example in `docs/ai/examples/` compiles (and runs, if it has `main`) in
   CI; every program in `docs/ai/rejected/` is rejected with the stated code.
 
 **Start here.** This file is long; read what the task needs.
+- **A short tour first:** [`quick-reference.md`](quick-reference.md) has
+  five complete, tested programs (a command-line tool, text and structs,
+  maps and sorting, errors, numbers) and a table of common errors.
+- **A whole command-line tool, step by step:** arguments, reading files,
+  messages on stderr and exit codes (`main`'s `i32` is the exit status) are in
+  [`docs/release/getting-started-cli.md`](../release/getting-started-cli.md).
 - **The core language:**
   - [Items](#items), [Bindings and statements](#bindings-and-statements),
     [Expressions and operators](#expressions-and-operators),
@@ -59,6 +66,7 @@ cave analyze file.cave [--borrows|--memory|--json]   # memory/borrow facts
 cave analyze file.cave --explain FILE:LINE           # why this buffer is on the heap
 cave analyze file.cave --explain FILE:LINE --compare data-stack  # + would another strategy move it?
 cave explain E0402          # explain a diagnostic code
+cave fmt [--check] file.cave...  # re-indent (4 spaces per `{`), trim; never moves a token
 ```
 
 
@@ -126,6 +134,11 @@ cave build file.cave --copt -O3 --copt -march=native  # extra C flags, repeatabl
 cave build file.cave --link mylib.o --keep-c          # FFI link input; keep the emitted C
 ```
 
+The default `-O0` keeps builds fast, but its code is slow in tight loops.
+An address-list cleaner reading a 29 MB file took 2.97 s at `-O0` and
+0.81 s with `--release`, about 3.7 times faster (0.1.0-beta.1, Debian 13
+x86-64, gcc 14). Use `--release` for a program you ship or time.
+
 `-o`, `--emit-c`, `--emit-ir` and `--keep-c` are `build` options. `run`
 accepts them but warns that they have no effect (`cave: warning: ... has no
 effect on \`run\``), and `check` warns about every option except `--dep`
@@ -155,8 +168,9 @@ a canonical single-loop function. See `bench/cross/README.md`.
   are not doc comments. Keep `pub fn name` (or `pub struct`, `pub enum`) on
   one line: a doc above a split header is not reported.
 - Identifiers: ASCII `[A-Za-z_][A-Za-z0-9_]*`.
-- Integer literals are decimal, non-negative, with optional `_` separators
-  (`1_000`). Negation is the unary `-` operator.
+- Integer literals may be decimal (`1_000`), hexadecimal (`0xFF`), binary
+  (`0b1010`) or octal (`0o17`). Radix prefixes are lowercase (ADR 0235).
+  Negation uses unary `-`. The value must fit its type.
 - **Character literals** (ADR 0174): `'a'`, `'\n'`, `'\''`, `'\x41'`. One
   ASCII character or one escape (`\n \t \r \0 \\ \' \" \xHH`); its value
   is that byte, as an integer literal. It takes its type from context like
@@ -177,7 +191,8 @@ a canonical single-loop function. See `bench/cross/README.md`.
   a newline outside brackets, end the line with the operator. A statement may
   begin with a prefix operator (`*r = v`, `-x`, `&p`) without being joined to
   the previous line. Multi-line struct literals need trailing commas, and
-  `} else {` keeps `else` on the closing-brace line.
+  `} else {` keeps `else` on the closing-brace line. In a struct
+  *declaration* the last field's comma is optional (ADR 0244); fields are still separated by commas.
   - A line that **begins** with a binary operator (`&&`, `||`, `+`, `==`,
     …) does not continue the line before it, because the newline already
     ended that statement. The parse error's note says to move the
@@ -191,10 +206,10 @@ a canonical single-loop function. See `bench/cross/README.md`.
 | `u8` | unsigned 8-bit integer; wrapping arithmetic mod 2^8; the element of `bytes` |
 | `f64` | IEEE-754 double (ADR 0195, for owner review): see "Floating point" below |
 | `bool` | `true` / `false` |
-| `[T; N]` | fixed array of `N` elements (N ≥ 1, compile-time constant) |
+| `[T; N]` | fixed array of `N` elements (N ≥ 1, an integer literal or a named integer constant) |
 | `[T]` | owning dynamic sequence (growable, move-only) |
 | `bytes` | alias for `[u8]` — an owning raw byte buffer, no encoding invariant |
-| `str` | an owning UTF-8 string; a string literal is one. Its `len` counts bytes |
+| `str` | an owning UTF-8 string; a string literal is one, so a function can return one (`fn name(c: i32) -> str { return "OK" }`; print the result with `print(&n)`). Its `len` counts bytes |
 | `File` | an owning file handle (`fs`); a built-in type name, written without a `use`. Naming it loads `fs` (ADR 0135) |
 | `struct Name { f: T, ... }` | nominal struct (declared at top level) |
 | `&T`, `&mut T` | shared / exclusive reference |
@@ -240,6 +255,40 @@ Functions may be mutually recursive and referenced before declaration. A
 function with no `->` returns nothing (unit). An `extern "C" fn` item declares a
 foreign function with no body (see **C FFI**).
 
+**Constants** (ADR 0234) are
+top-level items with a stated type, `i32`, `i64`, `u8`, `bool` or `f64`:
+
+```cave
+const MAX_LINE: i32 = 4096
+pub const RETRIES: i64 = 3
+const HALF: i32 = MAX_LINE / 2      // other constants and operators
+const VERBOSE: bool = false
+```
+
+- The value is computed when the program is checked, with the run-time
+  rules (integer arithmetic wraps). It may use literals, other constants
+  and operators; a call, `as` or `f64` arithmetic (comparisons are fine)
+  is `E0326`, a division by zero or an out-of-range shift is `E0326`, a
+  cycle is `E0327`, another type is `E0328`. Local variables are not in
+  scope (`E0200`).
+- A use is the value, of the declared type: an `i64` constant where an
+  `i32` is wanted is `E0300` (convert with `as`). A local of the same name
+  hides the constant. A constant cannot be assigned or borrowed (`E0315`):
+  copy it first, `var n = MAX_LINE`.
+- From another module: `pub const`, then `m::NAME` or `use m::NAME`.
+- A constant is a `match` pattern on an integer, `u8` or `bool`
+  subject (ADR 0238): `match code { OK => ... FAIL | 551 => ... _ => ... }`.
+  Its type must be the subject's, and a local of the same name hides it
+  (an error in a pattern). From another module, import it
+  (`use codes::OK`); `codes::OK =>` is `E0100`.
+- An integer constant is an array length (ADR 0241): `[u8; N]` in any
+  type, including a struct field, and `[0; N]`; the length is exactly the
+  constant's value, between 1 and 4294967295 (`E0312` otherwise). From
+  another module, import it (`use m::N`); `[u8; m::N]` is `E0100`. A
+  local's name is not a length (`E0200`; use a sequence `[T]` for a
+  length known only at run time).
+- Not yet: `str` constants, `const` inside a function (`E0100`).
+
 ## References and reborrowing (M2.3, ADR 0007/0036)
 
 `&x` / `&mut x` borrow a place; `*r` dereferences. Borrows are lexical and
@@ -250,6 +299,15 @@ borrow is live (`E0402`/`E0403`), and references cannot be returned or stored
 **reborrow**, not moved. As a call argument, a bare `&mut` name is
 reborrowed for you (ADR 0180); a binding (`let d: &mut T = c`) needs the
 reborrow written, or it is `E0405`.
+
+A call can borrow another call's
+result directly (ADR 0217). For a function taking `&bytes`, write
+`consume(&make_bytes())`. A parameter taking `&[u8]` also accepts this
+form. Inside a function returning a compatible `Result` or `Option`, use
+`consume(&try_make_bytes()?)` to propagate failure. Arguments evaluate
+left to right. The caller owns each temporary until the call finishes and
+drops it even if a later argument returns early. To keep the result longer
+or mutate it, bind it to a local first.
 
 A **reborrow** forms a shorter borrow through a reference, in a `let` or a call
 argument:
@@ -313,7 +371,8 @@ it. std's read-only byte helpers (`bytes_eq`, `bytes_cmp`, `bytes_eq_str`,
 `bytes_eq_ignore_ascii_case`, `bytes_starts_with_str`, `bytes_find_str`, `bytes_find`,
 `append_bytes`, `clone_bytes`, `parse_i64_decimal`, `parse_nonnegative_i64`)
 take `&[u8]`, so both `std::bytes_eq_str(&buf, "x")` and
-`std::bytes_eq_str(buf[s:e], "x")` work. The reverse is not automatic: a
+`std::bytes_eq_str(buf[s:e], "x")` work; so does a function of your own
+that takes `&[u8]`: `digits(buf[s:e])` and `digits(&buf)`. The reverse is not automatic: a
 function that takes a whole buffer `&bytes` (it may need the buffer itself,
 e.g. to grow it through `&mut`) does not accept a slice (`E0300`); copy the
 range with `std::append_byte_slice(&mut out, buf[s:e])`. An explicit
@@ -322,7 +381,11 @@ range with `std::append_byte_slice(&mut out, buf[s:e])`. An explicit
 The slice type is written **`&[u8]`** (distinct from the whole-buffer reference
 `&bytes`), so an ordinary function can take one: `fn f(s: &[u8]) -> …`. A slice
 parameter's borrow is **call-scoped** — a slice cannot be returned (`E0412`) or
-stored, so the owner is free again once the call returns. A slice is accepted
+stored, so the owner is free again once the call returns. To hand back part
+of a slice (a trimmed field, say), return its bounds — a struct such as
+`struct Span { start: i32, end: i32 }` — and slice at the caller
+(`line[t.start:t.end]`), or return an owned copy with
+`std::clone_bytes(s[a:b])`, which costs a copy. Checked (2026-12). A slice is accepted
 where an `extern "C"` function takes a read **`&bytes`** buffer (both pass as
 `(pointer, length)`), but **not** a foreign `&str`: a slice carries no UTF-8
 guarantee and may split a multibyte character. This is how a buffer is walked
@@ -480,7 +543,10 @@ fn main() -> i32 {
     changing `n` in the body does not change the loop.
   - `i` is immutable (`E0202`) and exists only in the body.
   - `continue` goes to the next value; `break` leaves the loop.
-  - No `..=` (write `a..n + 1`), no step, no counting down.
+  - **`for i in start..=end`** (ADR 0233) includes
+    `end`: nothing if `start > end`. It also works when `end` is the
+    type's maximum, where `start..end + 1` would wrap to an empty range.
+  - No step, no counting down.
   - `for` and `in` are not keywords: they remain usable as names.
 - **`for x in xs { ... }`** (ADR 0186) visits the elements of a sequence,
   array, `str` (its bytes) or byte slice, first to last. Checked (2026-12).
@@ -554,6 +620,12 @@ short-circuit. As in Rust, not C, `a & mask == 0` is `(a & mask) == 0`.
     `0..width`** (0–31 for `i32`, 0–63 for `i64`, 0–7 for `u8`). Any other
     count stops the program: `cave: runtime error: shift amount out of
     range`, exit 134, as division by zero does.
+  - **Bit counts and rotation** are `std` functions (ADR 0228):
+    `std::count_ones_i64`, `std::leading_zeros_i64`,
+    `std::trailing_zeros_i64`, `std::rotate_left_i64` and
+    `std::rotate_right_i64`, and the same with `_i32`. Rotation takes its
+    count modulo the width, so it never traps; for a `u8`, widen with
+    `as i32`.
   - `<<` and `>>` are written without a space between their two characters.
     `~` applies only to integers; for a `bool`, write `!b`. `|`, `&` and
     `^` on `bool` are `E0303`, with a note naming `||`, `&&` or `!=`.
@@ -604,7 +676,11 @@ A value that fits is exact; a value **outside the destination range traps**
 (message `integer conversion out of range`, exit 134), including a negative
 value cast to `u8` (`-1 as u8` traps) and `256 as u8`. Widening and identity
 never trap. `as` also converts between the integers and `f64` (next
-section); any other operand or target is `E0714`.
+section). Under ADR 0236, a `bool` converts to an
+integer type: `true as i32` is `1`, `false as u8` is `0`, so
+`count = count + (b == 0) as i32` counts. There is no conversion to
+`bool` (compare instead: `n != 0`); any other operand or target is
+`E0714`.
 
 ### Floating point: `f64` (ADR 0195, for owner review)
 
@@ -621,8 +697,11 @@ fn mean(xs: &[f64]) -> f64 {
 - **Literals** need a digit on both sides of the `.`: `1.5`, `2.0`,
   `0.25`, `1.0e-7`, `6.02E23`. `1.`, `.5` and `1e3` are not float literals.
   A number may not be followed directly by a letter (E0010, ADR 0198):
-  `1e3`, `0x10`, `0b1`, `5u8` and `2.0f64` are errors. Write `1.0e3`,
-  `16`, `1`, and a typed binding (`let b: u8 = 5`).
+  `1e3`, `5u8` and `2.0f64` are errors. Write `1.0e3` and a typed
+  binding (`let b: u8 = 5`). Integers may be written `0xFF`, `0b1010` or
+  `0o17` (ADR 0235). The
+  prefix is lowercase, and the literal is a value, not a bit pattern:
+  `let x: i32 = 0xFFFFFFFF` is out of range (`E0302`).
   A float literal is always `f64`.
 - **An integer literal is never an `f64`:** write `2.0`, not `2`
   (`let x: f64 = 2` and `x * 2` are `E0300`, with that fix as a note). An
@@ -781,6 +860,20 @@ the end leaves no hole, so it is the first removal rule. See
 element, plain store for a copyable one); only indexed *removal* by moving an
 owning element out (`let x = s[i]`) stays deferred (`E0315` — borrow it with
 `&s[i]`, or `pop` from the end).
+- **A copyable field of a struct element is read and assigned in place**
+  (ADR 0219): `rows[i].count`, `rows[i].pos.x`, `rows[i].count = v`. The
+  field (after any further fields) must be copyable: an integer, `bool`,
+  `f64`, or a struct or fixed array of those. The element itself may own
+  other fields. `s[i].f = e` evaluates `i`, then `e`, then checks the
+  bounds against the length at that point (so a call in `e` that shrinks
+  `s` makes it trap), then stores. A read is a use of `s` like `s[i]`
+  (rejected while an exclusive borrow of `s` or an element is live); a
+  store is a write to `s` (rejected while any borrow is live). Still
+  `E0315`: an owning field (`len(rows[i].name)`; borrow the element
+  first), an owning element itself (`len(lines[i])`, `len(m.keys[k])`
+  for a `Map`'s keys: `let r = &m.keys[k]`, then `len(r)`), borrowing a field (`&rows[i].count`), and indexing inside an
+  element (`rows[i].grid[j]`, `s[i][j]`). `rows[i].count += 1` is
+  `E0303`: write `rows[i].count = rows[i].count + 1`.
 - **`swap(s, i, j)` exchanges two elements in place** (ADR 0176), for any
   element type, owning or not. Both indices are bounds-checked before
   anything moves (exit 134). It needs a mutable sequence (`var`, or
@@ -796,8 +889,10 @@ owning element out (`let x = s[i]`) stays deferred (`E0315` — borrow it with
   &[i64], descending: bool)` and `std::sort_order_by_bytes(order: &mut
   [i32], keys: &[bytes], descending: bool)` reorder `order` so that
   `keys[order[0]], keys[order[1]], ...` ascend (or descend). They are
-  **stable**: equal keys keep their order, so sort by the second key
-  first, then by the first. Every index is bounds-checked (a bad one
+  **stable**: equal keys keep their order, ascending or descending, so
+  sort by the second key first, then by the first.
+  `std::sort_order_by_f64` is the same for `f64` keys (NaN sorts as the
+  largest). Every index is bounds-checked (a bad one
   traps); O(n log n). For a map counted by name, most first, then by name:
 
   ```cave
@@ -813,8 +908,9 @@ owning element out (`let x = s[i]`) stays deferred (`E0315` — borrow it with
 - **To move an element to another sequence,** `pop` it and `push` it:
   `match pop(a) { Some(p) => { push(b, p) } None => { ... } }`. That moves
   the element without a copy (checked 2026-12).
-- **Compare by field through a borrow:** `let r = &s[i]`, then `r.score`.
-  `s[i].score` is `E0315`.
+- **Compare by field:** a copyable field reads in place, `s[i].score`
+  (ADR 0219). For an owning field, borrow first: `let r = &s[i]`, then
+  `r.name`.
 
 **Nested owning-buffer elements (ADR 0041).** A sequence element may itself be an
 owning buffer — `str`, `bytes`, or a nested sequence — so `[bytes]`, `[str]`, and
@@ -865,7 +961,8 @@ fn main() -> i32 {
   every variant not named above it and binds nothing (ADR 0172). A missing
   variant is `E0701`, a repeated one `E0703` (also an arm after `_`, or a
   `_` that covers nothing), an unknown variant `E0702`, wrong payload arity
-  `E0704` (also `_(x)`), and matching a non-enum subject `E0700`. A `match`
+  `E0704` (also `_(x)`), and matching a subject that is not an enum, an
+  integer or `bool` `E0700`. A `match`
   whose every arm returns satisfies a function's return obligation.
   On an owning enum, a `_` arm drops the payload it caught when the arm is
   entered. Checked (2026-12).
@@ -922,6 +1019,47 @@ fn main() -> i32 {
   every variant and returns what callers need, such as
   `fn is_op(t: Tok) -> bool`, `fn prec(t: Tok) -> i32` or an `Option`.
   Callers then test the result instead of repeating the full `match`.
+- **Matching an integer, `u8` or `bool`** (ADR 0227):
+  each arm is a literal of the subject's type (`0`, `-1`, `'a'`, `true`)
+  or the final `_`, and binds nothing.
+
+  ```cave
+  fn describe(code: i32) -> i32 {
+      match code {
+          0 => {
+              return 10
+          }
+          -1 => {
+              return 20
+          }
+          _ => {
+              return code * 2
+          }
+      }
+  }
+  ```
+
+  - The subject is evaluated once; arms are tried in order.
+  - An `i32` or `i64` match needs a final `_` arm (`E0701`). A `bool` match
+    needs `true` and `false` or `_`; a `u8` match needs all 256 values or
+    `_`. A `_` that covers nothing, a repeated value and an arm after `_`
+    are `E0703`.
+  - A literal out of the type's range is `E0302` (a pattern may name the
+    minimum directly, `-2147483648` or `-9223372036854775808`), a literal of another
+    kind (`true` on an `i32`) or a name such as `x =>` is `E0300`, and a
+    literal on an enum subject is `E0300`.
+  - **Alternatives** (ADR 0232): `1 | 2 | 3 => { ... }`
+    runs when the subject equals any of them, and each counts towards
+    coverage. On an enum, `A | C => { ... }` covers both variants; an arm
+    with alternatives binds no names, so write `_` for each payload field
+    (`B(_) | D(_) =>`). To use a payload, write one arm per variant. A
+    value or variant repeated in or across arms is `E0703`; `_` as one
+    alternative is `E0100` (write `_ =>` alone).
+  - No ranges (`1..5`), guards or string patterns: test those with `if`.
+    A string literal as a pattern is one `E0100` whose note says to compare
+    in an `if` chain with `std::str_eq` (`std::bytes_eq_str` for `bytes`).
+    A range or a guard after any pattern, enum arms included, is one
+    `E0100` naming it.
 - Not yet: `match` as an expression, nested patterns. (Enums *can* be
   generic — see below.) A nested pattern such as `Err(FsError::Os(c))` is
   `E0100`; bind the payload and match it inside the arm:
@@ -984,7 +1122,7 @@ fn main() -> i32 {
   a reference to one, `fn set<T>(a: &mut T, v: T)` or `fn get<T>(a: &T) ->
   T`. Pass a borrow as usual, `set(&mut x, 5)`, or a `&mut` binding, which
   is reborrowed (`set(c, 4)`). Passing any reference where the parameter
-  is a bare `T` is an error (`E0407`, or `E0405` for a `&mut` binding):
+  is a bare `T` is an error (`E0407`, and also `E0405` for a `&mut` binding):
   declare the parameter `&T` or `&mut T`. A generic body
   may only use operations valid for every type (there are no trait bounds
   yet). Not yet: turbofish on construction, bounds/where-clauses. Checked
@@ -1077,9 +1215,12 @@ fn ratio(a: i32, b: i32, c: i32) -> Result<i32, i32> {
     with a note naming both forms (ADR 0119). `cave analyze <file>
     --inspect std::<name>` prints a function's signature.
   - An unused `use` is accepted silently, with no warning, so a clean check
-    does not mean every `use` was needed. (Cave has only two warnings,
-    which never fail a check: E0205, a type parameter named like a type,
-    and E0206, a discarded `std::Result`.)
+    does not mean every `use` was needed. (Cave has four warnings,
+    which never fail a check: E0205, a type parameter named like a type;
+    E0206, a discarded `std::Result`; E0207, an expression statement
+    whose value is unused; and E0208 (ADR 0243), an
+    operation that traps if it is reached: a literal index outside a fixed array, or
+    an integer `/` or `%` by a literal `0`.)
 - `use std::Option` / `use std::Result` work anywhere — `std` is built into the
   compiler, no source root or `--dep` needed. Type identity still includes the
   module, so `std::Option<i32>` is one type across every module that imports it.
@@ -1126,8 +1267,10 @@ Built from `std/std.cave`: a signature and the first sentence of each doc commen
 | `std::append_f64` | `(out: &mut bytes, value: f64)` | Append an `f64`'s text (ADR 0196). |
 | `std::append_f64_fixed` | `(out: &mut bytes, value: f64, decimals: i32)` | Append `value` with exactly `decimals` digits after the point (ADR 0196). |
 | `std::append_i64_decimal` | `(out: &mut bytes, value: i64)` | Append canonical signed decimal ASCII to the caller-owned destination. |
+| `std::append_i64_hex` | `(out: &mut bytes, value: i64, min_digits: i32)` | Append the 64 bits of `value` as lowercase hexadecimal, zero-padded to at least `min_digits` digits (ADR 0237). |
 | `std::append_str` | `(out: &mut bytes, s: &str)` | Append the UTF-8 bytes of a borrowed string in order. |
 | `std::ascii_lower` | `(c: u8) -> u8` | The ASCII lowercase of one byte. |
+| `std::ascii_upper` | `(c: u8) -> u8` | The ASCII uppercase of one byte: `a`-`z` become `A`-`Z`; every other byte, including each byte of non-ASCII UTF-8, is returned unchanged (ADR 0242). |
 | `std::byte_map_add` | `(m: &mut ByteMap, key: &[u8], delta: i64) -> i32` | Add `delta` to the value for `key` (wrapping, like `+`), starting from 0 for a new key, and return the entry index. |
 | `std::byte_map_contains` | `(m: &ByteMap, key: &[u8]) -> bool` | Whether the map holds `key`. |
 | `std::byte_map_get` | `(m: &ByteMap, key: &[u8]) -> Option<i64>` | The value stored for `key`, if any. |
@@ -1139,19 +1282,26 @@ Built from `std/std.cave`: a signature and the first sentence of each doc commen
 | `std::bytes_eq` | `(a: &[u8], b: &[u8]) -> bool` | Compare two borrowed byte buffers by content. |
 | `std::bytes_eq_ignore_ascii_case` | `(a: &[u8], b: &[u8]) -> bool` | Compare borrowed bytes, treating ASCII letters `A`-`Z` and `a`-`z` as equal. |
 | `std::bytes_eq_str` | `(b: &[u8], s: &str) -> bool` | Compare raw borrowed bytes with a borrowed string's UTF-8 bytes. |
+| `std::bytes_eq_str_ignore_ascii_case` | `(b: &[u8], s: &str) -> bool` | Compare borrowed bytes with a borrowed string's UTF-8 bytes, treating ASCII letters as equal in either case (ADR 0242). |
 | `std::bytes_find` | `(input: &[u8], needle: &[u8], from: i32) -> i32` | `bytes_find_str` for a needle held as bytes (not necessarily UTF-8). |
 | `std::bytes_find_str` | `(input: &[u8], needle: &str, from: i32) -> i32` | Find `needle` in `input` at or after byte offset `from`. |
 | `std::bytes_from_str` | `(s: &str) -> bytes` | A new `bytes` holding a copy of the UTF-8 bytes of borrowed text (ADR 0218). |
 | `std::bytes_lower_ascii` | `(b: &mut bytes)` | Lowercase ASCII letters `A`-`Z` in place. |
+| `std::bytes_upper_ascii` | `(b: &mut bytes)` | Uppercase ASCII letters `a`-`z` in place; the reverse of `bytes_lower_ascii` (ADR 0242). |
 | `std::bytes_starts_with_str` | `(input: &[u8], prefix: &str) -> bool` | Compare the leading raw input bytes with the UTF-8 bytes of a borrowed prefix. |
+| `std::bytes_starts_with_str_ignore_ascii_case` | `(input: &[u8], prefix: &str) -> bool` | Whether `input` begins with the UTF-8 bytes of `prefix`, treating ASCII letters as equal in either case (ADR 0242): `MAIL FROM:` and `mail from:` both start with `MAIL FROM:`. |
 | `std::ceil` | `(x: f64) -> f64` | The smallest whole number not below `x` (ADR 0197). |
 | `std::clone_bytes` | `(input: &[u8]) -> bytes` | Return an independent owning copy of the input without interpreting its bytes. |
-| `std::discard_prefix` | `(input: &mut bytes, count: i32) -> bool` | Discard `count` leading bytes in the caller-owned buffer. |
+| `std::count_ones_i32` | `(x: i32) -> i32` | The number of one bits in `x`; 32 for `-1` (ADR 0228). |
+| `std::count_ones_i64` | `(x: i64) -> i32` | The number of one bits in `x`; 64 for `-1` (ADR 0228). |
+| `std::discard_prefix` | `(input: &mut bytes, count: i32) -> bool` | Discard `count` leading bytes in the caller-owned buffer. To empty a buffer, assign a new one (`b = seq_new()`), or `let n = len(b)` and then `discard_prefix(&mut b, n)` (`len(b)` cannot be an argument beside `&mut b`: E0403). |
 | `std::fabs` | `(x: f64) -> f64` | The absolute value of `x` (ADR 0197). |
 | `std::floor` | `(x: f64) -> f64` | The largest whole number not above `x` (ADR 0197). |
 | `std::fmax` | `(a: f64, b: f64) -> f64` | The larger of `a` and `b`, as C's `fmax` (ADR 0199). |
 | `std::fmin` | `(a: f64, b: f64) -> f64` | The smaller of `a` and `b`, as C's `fmin` (ADR 0199). |
 | `std::index_order` | `(n: i32) -> [i32]` | The sequence `0, 1, ..., n - 1` (empty when `n <= 0`). |
+| `std::leading_zeros_i32` | `(x: i32) -> i32` | Zero bits above the highest one bit; 32 for `0`, 0 for a negative `x` (ADR 0228). |
+| `std::leading_zeros_i64` | `(x: i64) -> i32` | Zero bits above the highest one bit; 64 for `0`, 0 for a negative `x` (ADR 0228). |
 | `std::map_contains` | `<V>(m: &Map<V>, key: &[u8]) -> bool` | Whether the map holds `key`. |
 | `std::map_index` | `<V>(m: &Map<V>, key: &[u8]) -> i32` | The entry index of `key`, or -1 if the map does not hold it. |
 | `std::map_index_or_put` | `<V>(m: &mut Map<V>, key: &[u8], value: V) -> i32` | The entry index of `key`, adding an entry with `value` first if the map does not hold it. |
@@ -1165,6 +1315,10 @@ Built from `std/std.cave`: a signature and the first sentence of each doc commen
 | `std::parse_f64` | `(input: &[u8]) -> Option<f64>` | Parse a decimal number (ADR 0196). |
 | `std::parse_i64_decimal` | `(input: &[u8]) -> Option<i64>` | Parse an optional ASCII minus followed by decimal digits from a shared borrow. |
 | `std::parse_nonnegative_i64` | `(b: &[u8]) -> Option<i64>` | Parse ASCII decimal digits from a borrowed buffer, rejecting empty, invalid, or overflowing input. |
+| `std::rotate_left_i32` | `(x: i32, n: i32) -> i32` | `x` rotated left by `n` bits, `n` taken modulo 32 (negative rotates right); never traps (ADR 0228). |
+| `std::rotate_left_i64` | `(x: i64, n: i64) -> i64` | `x` rotated left by `n` bits, `n` taken modulo 64 (negative rotates right); never traps (ADR 0228). |
+| `std::rotate_right_i32` | `(x: i32, n: i32) -> i32` | `x` rotated right by `n` bits, `n` taken modulo 32 (ADR 0228). |
+| `std::rotate_right_i64` | `(x: i64, n: i64) -> i64` | `x` rotated right by `n` bits, `n` taken modulo 64 (ADR 0228). |
 | `std::round` | `(x: f64) -> f64` | `x` rounded to the nearest whole number, halves away from zero, like C's `round` (ADR 0197). |
 | `std::sort_bytes` | `(s: &mut [bytes])` | Sort byte strings in ascending `bytes_cmp` order (unsigned bytes, a prefix first), in place, as `sort_i64` (ADR 0176). |
 | `std::sort_f64` | `(values: &mut [f64])` | Sort `values` ascending in place (ADR 0199). |
@@ -1172,8 +1326,12 @@ Built from `std/std.cave`: a signature and the first sentence of each doc commen
 | `std::sort_i64` | `(s: &mut [i64])` | Sort in ascending order, in place (ADR 0176). |
 | `std::sort_order_by_bytes` | `(order: &mut [i32], keys: &[bytes], descending: bool)` | `sort_order_by_i64` with byte-string keys in `bytes_cmp` order (ADR 0192). |
 | `std::sort_order_by_f64` | `(order: &mut [i32], keys: &[f64], descending: bool)` | `sort_order_by_i64` with `f64` keys (ADR 0199). |
-| `std::sort_order_by_i64` | `(order: &mut [i32], keys: &[i64], descending: bool)` | Reorder `order`, a sequence of indices into `keys`, so that `keys[order[0]], keys[order[1]], ...` ascend (or descend, with `descending`). |
+| `std::sort_order_by_i64` | `(order: &mut [i32], keys: &[i64], descending: bool)` | Reorder `order`, a sequence of indices into `keys`, so that `keys[order[0]], keys[order[1]], ...` ascend (or descend, with `descending`). Stable: equal keys keep their order, so sort by the secondary key first. |
 | `std::sqrt` | `(x: f64) -> f64` | The square root of `x`, correctly rounded (ADR 0197). |
+| `std::str_cmp` | `(a: &str, b: &str) -> i32` | Compare two borrowed strings in ascending byte order (ADR 0239). |
+| `std::str_eq` | `(a: &str, b: &str) -> bool` | Compare two borrowed strings by their UTF-8 bytes (ADR 0239). |
+| `std::trailing_zeros_i32` | `(x: i32) -> i32` | Zero bits below the lowest one bit; 32 for `0` (ADR 0228). |
+| `std::trailing_zeros_i64` | `(x: i64) -> i32` | Zero bits below the lowest one bit; 64 for `0` (ADR 0228). |
 | `std::trunc` | `(x: f64) -> f64` | `x` rounded toward zero to a whole number (ADR 0197). |
 | `std::try_to_str` | `(input: bytes) -> Result<str, bytes>` | Consume bytes, returning validated text or the original unchanged bytes. |
 
@@ -1201,6 +1359,37 @@ compared as bytes. Both inputs are shared borrows and remain owned and usable by
 the caller. It copies and allocates nothing, takes linear time in the bytes
 inspected, and uses constant auxiliary space. It exits on the first mismatch and
 is not constant-time; do not use it to compare secrets.
+
+### `std::str_eq` and `std::str_cmp` — compare text (ADR 0239)
+
+`==`, `!=` and `<` do not compare `str` (`E0309`, whose note names the
+call). `str_eq(a: &str, b: &str) -> bool` compares two strings byte for
+byte; `str_cmp(a: &str, b: &str) -> i32` returns -1, 0 or 1 in ascending
+byte order, a proper prefix first, like `bytes_cmp`. Byte order is
+code-point order for UTF-8, not a locale's collation. Both borrow and
+copy nothing; a literal is passed as it is:
+
+```cave
+fn command_code(verb: &str) -> i32 {
+    if std::str_eq(verb, "HELO") {
+        return 1
+    }
+    if std::str_eq(verb, "EHLO") {
+        return 2
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    let v = "EHLO"
+    print(command_code(&v))                 // 2
+    print(std::str_cmp(&v, "HELO") < 0)     // true
+    return 0
+}
+```
+
+Neither is constant-time; do not use them to compare secrets. Text held
+as `bytes` is compared with `bytes_eq_str` above.
 
 ### `std::bytes_starts_with_str` — test a prefix
 
@@ -1283,6 +1472,31 @@ fn main() -> i32 {
 }
 ```
 
+`ascii_upper` and `bytes_upper_ascii` do the reverse (ADR 0242). For bytes
+against text, `bytes_eq_str_ignore_ascii_case(b, s)` and
+`bytes_starts_with_str_ignore_ascii_case(input, prefix)` (ADR 0242) take a
+literal as it is:
+
+```cave
+fn reply(line: &[u8]) -> i32 {
+    if std::bytes_eq_str_ignore_ascii_case(line, "QUIT") {
+        return 221
+    }
+    if std::bytes_starts_with_str_ignore_ascii_case(line, "MAIL FROM:") {
+        return 250
+    }
+    return 500
+}
+
+fn main() -> i32 {
+    let a = std::bytes_from_str("quit")
+    let b = std::bytes_from_str("mail from:<x@a.test>")
+    print(reply(&a))   // 221
+    print(reply(&b))   // 250
+    return 0
+}
+```
+
 ### `std::append_bytes`, `std::append_byte_slice` and `std::append_str` — append borrowed data
 
 `append_bytes(out: &mut bytes, b: &[u8])` copies the source bytes in order;
@@ -1307,6 +1521,17 @@ existing bytes are preserved. Each push may grow or relocate the destination.
 The caller must ensure the resulting length fits `i32::MAX`. The operation
 inherits sequence length and allocation failure behavior, with no recoverable
 error or atomicity guarantee; failure can leave a partial append.
+
+### `std::append_i64_hex` — append hexadecimal
+
+`append_i64_hex(out: &mut bytes, value: i64, min_digits: i32)` (ADR 0237) appends `value` as lowercase hexadecimal with no
+`0x` prefix, zero-padded to at least `min_digits` digits: `255, 2` gives
+`ff`, `255, 4` gives `00ff`, `0, 0` gives `0`. A negative value is its
+64-bit two's-complement pattern (`-1, 0` gives sixteen `f`s), so a
+32-bit hash kept in an `i64` with `& 4294967295` prints with `8`. No
+value or `min_digits` makes it trap by itself; `min_digits` is not capped
+(a huge one appends that many zeros), and, as for every append, it traps
+if the output's length would exceed `i32::MAX`.
 
 ### `std::parse_nonnegative_i64` — checked decimal parsing
 
@@ -1396,8 +1621,8 @@ std::ByteMap = std::byte_map_new()`, and a function that adds to one takes
 | `byte_map_get(m: &ByteMap, key: &[u8]) -> Option<i64>` | the value, if present |
 | `byte_map_contains(m: &ByteMap, key: &[u8]) -> bool` | whether present |
 | `byte_map_index(m: &ByteMap, key: &[u8]) -> i32` | the entry index, or -1 |
-| `byte_map_put(m: &mut ByteMap, key: &[u8], value: i64) -> i32` | set the value; returns the entry index |
-| `byte_map_add(m: &mut ByteMap, key: &[u8], delta: i64) -> i32` | add to the value (0 if new); returns the entry index |
+| `byte_map_put(m: &mut ByteMap, key: &[u8], value: i64) -> i32` | set the value; returns the entry index (a position in `keys`/`values`, not a success flag; it cannot fail) |
+| `byte_map_add(m: &mut ByteMap, key: &[u8], delta: i64) -> i32` | add to the value (0 if new); returns the entry index, as `byte_map_put` does |
 
 - **Keys are borrowed.** A new key's bytes are copied into the map (one
   allocation); looking up or updating an existing key allocates nothing. A key
@@ -1522,7 +1747,7 @@ Built from `std/fs.cave`: a signature and the first sentence of each doc comment
 | `fs::open_regular_file_bytes` | `(path: &bytes) -> Result<File, FsError>` | Open a raw byte path as an owning regular file. |
 | `fs::read` | `(fd: i32, buf: &mut bytes) -> i64` | One `read(2)` of up to `len(buf)` bytes into `buf`, whose length does not change: the count, 0 at end of file, or -1 on error. |
 | `fs::read_all` | `(path: &str) -> Result<bytes, FsError>` | Read a whole file into a new buffer (ADR 0150). |
-| `fs::read_all_bytes` | `(path: &bytes) -> Result<bytes, FsError>` | Read a whole **regular** file whose path is raw bytes, such as a command-line argument from `args::get` that is not UTF-8. |
+| `fs::read_all_bytes` | `(path: &bytes) -> Result<bytes, FsError>` | Read a whole **regular** file whose path is raw bytes, such as a command-line argument from `args::get` that is not UTF-8. A directory gives `Err(Os(21))`, and a FIFO, socket or device `Err(Os(19))`. |
 | `fs::read_file` | `(f: &File, buf: &mut bytes) -> i64` | Read up to `len(buf)` bytes from a borrowed handle into `buf`, returning the count transferred (`0` = EOF, `-1` on error). |
 | `fs::read_file_status` | `(f: &File, buf: &mut bytes) -> Result<i64, FsError>` | Read into the caller's buffer, returning the count or the original OS error. |
 | `fs::read_stdin` | `(out: &mut bytes) -> Result<i64, FsError>` | Read all of standard input and append it to `out` (ADR 0162), returning the number of bytes appended. |
@@ -1686,6 +1911,15 @@ fn write_then_read(p: &str) -> Result<i32, FsError> {
   the path as raw bytes, such as a command-line argument that is not UTF-8.
   To read such a file whole, `fs::read_all_bytes(path: &bytes) ->
   Result<bytes, FsError>` is `read_all` through `open_regular_file_bytes`.
+- **There is no `exists` or `stat` function.** To make sure an output
+  name is not taken, create it with `fs::create_file` (or
+  `create_file_bytes`): `Err(Os(17))` (EEXIST) means something is there,
+  whether a file, a directory or a symbolic link, even one whose target
+  is missing. This also avoids the race between checking and creating.
+  Opening is not a reliable test: `open_regular_file` on a dangling
+  symbolic link gives `Err(Os(2))` (ENOENT), as for a missing name, and
+  `Os(20)` (ENOTDIR) when a parent is not a directory. (Checked against
+  the compiler, 2026-12-11.)
 - **To write an output file, replacing what is there,** use
   `fs::create_or_truncate(&path) -> Result<File, FsError>` (ADR 0141), or
   `fs::create_or_truncate_bytes(&path)` when the path is raw bytes from
@@ -1865,16 +2099,56 @@ fn main() -> i32 {
   `SpawnError(22)` (`EINVAL`) without a syscall. `path` is a `&str`, so a
   program whose path bytes are not valid UTF-8 cannot be named (`to_str`
   needs valid UTF-8); arguments are `bytes` and may be any bytes but NUL.
-- `arg_append(buf: &mut bytes, arg: &bytes) -> bool` — append one argument plus
+- `arg_append(buf: &mut bytes, arg: &[u8]) -> bool` — append one argument plus
   its NUL separator; returns `false` for an interior NUL in `arg`, and preserves
   an empty argument. The buffer is the **whole argv, argv[0] included**:
   append the program name (conventionally `path`) first. A helper that takes
   `buf: &mut bytes` forwards it as `proc::arg_append(buf, arg)` (an
   implicit reborrow, ADR 0180).
+  `arg` may be a whole buffer (`&w`) or a slice of one (`line[s:e]`), so
+  the words of a command line can be appended without copying each first
+  (ADR 0223).
 - `ProcResult` keeps a launch failure (`SpawnError`/`WaitError`, carrying
   `errno`) separate from how the child finished (`Exited`/`Signaled`).
+  A program that cannot be started is `SpawnError`, never a child exit
+  of 127 as from a shell. Treat any `SpawnError` as "cannot run"; the
+  code says why, but it does not map one to one onto a cause:
+  - `2` (`ENOENT`): the file is missing, **or** it is a script whose
+    `#!` interpreter is missing;
+  - `13` (`EACCES`): no execute permission, or a directory;
+  - `8` (`ENOEXEC`): executable but not a program, such as a script with
+    no `#!` line, an empty file or a damaged binary. There is no
+    fallback to `/bin/sh`.
+
+  (Checked on Linux with glibc, 2026-12-12.)
 - The reference interpreter traps on the foreign call, so a `proc` program is
   native-only (as with `fs`).
+
+#### `proc::env_get` — read an environment variable (ADR 0240)
+
+`env_get(name: &str, out: &mut bytes) -> bool` appends the value of
+environment variable `name` to `out`, like `args::get`. It returns
+`false`, leaving `out` unchanged, when the variable is not set, when
+`name` is empty or holds `=` or a NUL byte, or when the result would
+not fit `i32::MAX` bytes. A variable set to the empty string returns
+`true` and appends nothing. The value is raw bytes; check `is_utf8`
+before `to_str`. There is no `set`: Cave does not change its own
+environment.
+
+```cave
+use proc::env_get
+
+fn main() -> i32 {
+    var port: bytes = seq_new()
+    if !env_get("PORT", &mut port) {
+        std::append_str(&mut port, "8080")    // a default
+    }
+    print(&port)
+    return 0
+}
+```
+
+Native-only, like the rest of `proc`.
 
 `quarry/quarry.cave` composes `args`, `fs` I/O, `std::bytes_eq`, and
 `proc::spawn_wait` into the first Cave-native local build, driven from the
@@ -2042,9 +2316,11 @@ Borrow rules (conservative, lexical, checked over the control-flow graph):
 - A place may not be assigned (`E0402`) while borrowed, nor read (`E0403`) while
   mutably borrowed. Access *through* the reference is fine.
 - You cannot write through a shared `&T` (`E0404`).
-- Borrows are of *places* (`&a[i]`, `&mut p.x`), not temporaries (`&(1+2)` is
-  rejected). Borrowing disjoint struct fields or distinct constant array
-  indices is allowed; a dynamic index conservatively overlaps.
+- Borrow a place with `&a[i]` or `&mut p.x`. A whole call argument can also
+  borrow a call result with `&make()` (ADR 0217). Arithmetic temporaries
+  such as `&(1+2)` are rejected. Disjoint struct fields and distinct constant
+  array indices can be borrowed separately. A dynamic index conservatively
+  overlaps.
 - References do not escape: no reference return types (`E0412`), no references
   in struct/array fields (`E0407`), reference bindings are `let` only (`E0413`).
 - A byte slice (`b[i:j]`) may be held in a `var` and reassigned, but never
@@ -2261,36 +2537,71 @@ Semicolons are optional; statements end at newlines (see [Lexical](#lexical)).
 | C/Go-style `i++` | `i = i + 1` | `E0100`: Cave has no `++` operator; write `i = i + 1` |
 | Go `x := 1` | `let x = 1` or `var x = 1` | `E0100`: Cave has no `:=`; declare the binding with `let x = ...` or `var x = ...` |
 | `a == b` on byte buffers, or bytes against a `str` | `std::bytes_eq(&a, &b)`, `std::bytes_eq_str(&b, &s)`, `std::bytes_cmp(&a, &b) < 0` ([`std`](#stdbytes_eq--compare-borrowed-bytes-by-content)) | `E0309`: cannot compare `[u8]` with `[u8]` using `==` (note, for two names: write `std::bytes_eq(&a, &b)`) |
+| `a == "HELO"` on text | `std::str_eq(&a, "HELO")`, `std::str_cmp(&a, &b) < 0` ([`std`](#stdstr_eq-and-stdstr_cmp--compare-text-adr-0239)) | `E0309`: cannot compare `str` with `str` using `==` (note, for names and plain literals: write `std::str_eq(&a, "HELO")`) |
 | Rust-style `_` match arm | List every variant ([tagged unions](#tagged-unions-m5-adr-00180022)) | `E0701`: non-exhaustive `match` on `main::E`: missing variant(s) B; `E0702`: enum `main::E` has no variant `_` |
 | Rust-style `Option` without an import | `use std::Option` ([standard library](#standard-library-std-option-result-and--m5-adr-00200021)) | `E0311`: unknown type `Option` (note: bring it into scope with use std::Option); `E0601`: module `Option` is not available |
 | Rust-style `Result` without an import | `use std::Result` ([standard library](#standard-library-std-option-result-and--m5-adr-00200021)) | `E0311`: unknown type `Result` (note: bring it into scope with use std::Result); `E0601`: module `Result` is not available |
-| Rust-style implicit final expression in a value-returning function | `return 1` ([items](#items)) | `E0306`: function `main::f` may finish without returning a value of type `i32` |
+| Rust-style implicit final expression in a value-returning function | `return 1` ([items](#items)) | `E0306`: function `main::f` may finish without returning a value of type `i32`. When the last line is a value of the return type, it is labelled, the note says "Cave has no implicit return", and the fix inserts `return ` (not in a generic function) |
 | Rust/Go-style `fn main()` | `fn main() -> i32` ([items](#items)) | `E0307`: `main` must have the signature `fn main() -> i32` |
 | Rust `println!(1)` | `print(1)` for integer (`i32`/`i64`/`u8`) values ([expressions and operators](#expressions-and-operators)) | `E0100`: Cave has no macros; write `print(value)` instead of `println!` |
-| Rust `usize` | `i64` or `i32` | `E0311`: unknown type `usize` |
-| Go/Rust-style `v[i].field` on a sequence of structs: reading it, assigning it, or `len(v[i].buf)` | Borrow the element first: `let r = &v[i]` then `r.field`, or `let w = &mut v[i]` then `w.field = x` or `len(w.buf)`. A helper that needs the whole sequence takes `&mut v` and `i`; borrow the element in a `{ ... }` block that ends before calling the next helper | `E0315`: "an owning sequence element cannot be projected or used in place" (or, for a struct with only copyable fields, "a sequence element cannot be projected in place"), with a note showing both borrows |
+| Rust `usize`, C `int`, `double`, `char`, Java `boolean` | `i32`/`i64`/`u8`, `f64`, `u8`, `bool` | `E0311`: unknown type `usize`, with a note listing what Cave has (`u8`, `i32`, `i64`; `f64`; a byte is `u8`; `bool`), without choosing a width |
+| Go/Rust-style `v[i].field` on a sequence of structs, for an owning field (`len(v[i].buf)`, `v[i].name`), a borrowed field (`&v[i].f`), or indexing inside (`v[i].a[j]`) | A copyable field reads and assigns in place: `v[i].count`, `v[i].count = x` (ADR 0219). Otherwise borrow the element first: `let r = &v[i]` then `r.field`, or `let w = &mut v[i]` then `w.field = x` or `len(w.buf)`. A helper that needs the whole sequence takes `&mut v` and `i`; borrow the element in a `{ ... }` block that ends before calling the next helper | `E0315`: "an owning sequence element cannot be projected or used in place", "`buf` owns a buffer", or "borrowing into a sequence element or indexing inside it in place is not supported", with a note showing the borrows. `v[i].f += x` is `E0303`: write `v[i].f = v[i].f + x` |
 | A field of a call result, `f(x).valid` | Bind it first: `let r = f(x)`, then `r.valid` | `E0315`: this expression is not a place; only variables, fields, elements, and dereferences can be assigned or projected (note: "a function call's result is a temporary value, not a place; … bind it first, e.g. `let v = f(...)`") |
-| Rust `Vec<i32>` or `String` | `[i32]` or `str` ([sequences](#owning-sequences-t-m32)) | `E0311`: unknown type `Vec`; `E0508`: cannot infer the element type of `seq_new()`; add a type annotation, e.g. `let a: [i32] = seq_new()` / `E0311`: unknown type `String` |
+| Rust `Vec<i32>` or `String` | `[i32]` or `str` ([sequences](#owning-sequences-t-m32)) | One `E0311`: unknown type `Vec`, with a note (`[T]`, created with `seq_new()`; owned text is `str`, a byte buffer `bytes`). A `seq_new()` or `push(v, ...)` under the failed annotation adds nothing (`push(&mut v, ...)` still gets its own `E0315`) |
 | Passing text where bytes are expected (`fs::write_all(2, &s)` with `s: str`), or bytes where text is expected | The matching form: `fs::write_str` / `fs::write_all`, `std::append_str` / `std::append_bytes`, `std::map_put_str`, the `fs` `_bytes` openers (`fs::create_or_truncate_bytes`); or convert: `to_bytes(s)` moves owned text into bytes, `std::bytes_from_str(&s)` copies it and keeps `s` (`bytes_from_str(s)` when `s` is already a `&str`), and `std::try_to_str(b)` moves an owned buffer into text after checking UTF-8 | `E0300`: expected `&[u8]` for this argument, found `&str` (or the reverse), with a note naming both forms |
 | Python `import lib` / Rust `use lib;`: a bare `use lib` | `use lib::name` for each item, or call it qualified with no `use`: `lib::name(...)` | `E0100`: expected `::` after the module name in a `use`, found the end of the line (note: a `use` imports one item from a module, e.g. `use lib::name`; an item can also be called qualified, without a `use`: `lib::name(...)`) |
 | Python-style `"a" + "b"` string concatenation | Use a byte buffer and `std::append_str` ([append helpers](#stdappend_bytes-stdappend_byte_slice-and-stdappend_str--append-borrowed-data)) | `E0303`: arithmetic operator `+` requires integer operands, found `str` and `str` |
 | Rust-style `f(&"text")` where `f` takes `&str`, or `f("text")` where `f` takes `&mut str` | `f("text")` for `&str` (ADR 0189: the literal is a temporary that lives for the call); for `&mut str`: `var s = "text"` then `f(&mut s)`; a binding `let r: &str = "x"` is still `E0300` | `E0315`: this expression is not a place, with the note "a string literal is passed to a `&str` parameter as it is: drop the `&`, writing `"..."` instead of `&"..."`" and a certified edit that deletes the `&`. Elsewhere (`let r = &"x"`, `let r: &str = "x"`, which is `E0300`) the note is "a string literal is an owning `str` value, not a reference or a place: bind it first, e.g. `let s = "..."`, then pass `&s`" (for `&mut "text"`: "… bind it to a mutable variable first, e.g. `var s = "..."`, then pass `&mut s`") |
 | A labelled `break 'outer` or a `break` with a value | A plain `break` in the inner loop and a flag tested by the outer one | `E0100` "`break` takes no value or label" (a label is also `E0008`, read as a bad character literal) |
 | Python `and`, `or`, `not` | `&&`, `\|\|`, `!` ([expressions and operators](#expressions-and-operators)) | `E0100`: Cave has no `and` operator; write `&&` (likewise `or` → `\|\|`, `not` → `!`) |
+| Rust `impl P { fn get(self) ... }`, `trait`, Java/Python `class`, `interface` | A top-level function taking the value: `fn get(p: &P) -> i32`, called as `get(&p)`; a distinctly named function per type | One `E0101`: Cave has no `impl` items (likewise `trait`, `class`, `interface`); the block is skipped, so its methods add nothing |
+| Rust `loop { ... }` | `while true { ... }` | One `E0100`: Cave has no `loop`; write `while true { ... }`. The body is still checked |
+| Tuples: `-> (i32, i32)`, `let (a, b) = ...`, `(1, 2)` | A `struct` with a field per value | One error at the `(` or `,`, with the note "Cave has no tuples" |
+| `null`, `nil`, `None` without an import | `std::Option<T>`, `Option::None` after `use std::Option` | `E0200`: undefined name `null`, with a note naming `Option` |
+| `xs.len`, `s.length`, `v.size` (a property) | `len(xs)`, an `i32` | `E0317`: cannot access field `len` of non-struct type ..., with a note; on a fixed array, the note says the length is in the type |
+| `print("x = {}", x)`, `printf("%d", x)` habits | One `print` per value, or build the line in `bytes` with `std::append_str` and `std::append_i64_decimal` (an `i64`) | `E0304`: `print` expects exactly 1 argument, with a note that `print` has no format string |
+| `for i in 0..10 step 2`, `by` | A `while` loop with a `var` counter | `E0100`: a `for` range has no `step`: it counts up by one |
+| `match s { "HELO" => ... }` on text | An `if` chain with `std::str_eq` (or `std::bytes_eq_str` for bytes) | One `E0100`: a string literal is not a `match` pattern (`E0700` on a text subject gets the same advice, naming the subject) |
+| `*x` on the variable of `for x in xs` | `x`: a loop without `&` gives each element by value | `E0410`: cannot dereference non-reference type, with a note to write `x` |
+| A field or variant line without its `,` in a multi-line struct, struct literal or enum | Separate fields and variants with `,`; a struct declaration's last field may omit it (ADR 0244) | One `E0100` per missing comma ("expected `,` after this field, found the end of the line"), each with a certified fix inserting it (up to 64) |
+| C/Go positional struct literal `P { 1, 2 }` | `P { x: 1, y: 2 }` | One `E0100`: expected a field name in the `P` literal, with a note showing the named form |
+| Rust `P::new(1)` with `P` a struct | A top-level function: `fn p_new(x: i32) -> P` | One `E0601`: `P` is a struct, not a module: Cave has no associated functions |
+| Rust `E::from(1)` with `E` an enum | A top-level function returning `E` | `E0702`: enum `E` has no variant `from`, with notes that Cave has no associated functions and listing the variants (a misspelled variant also gets the list) |
+| `v.append(x)`, `v.push_back(x)`, `v.size()`, `append(v, x)` | `push(v, x)`, `len(v)` | `E0100`: Cave has no method calls, with the built-in form when the receiver may be a sequence; `E0200` on a call to an undefined `append`, `push_back` or `strlen` notes the built-in |
+| `var v: [i32] = []` | `var v: [i32] = seq_new()` | `E0100`: empty array literals are not supported, with a note naming `seq_new()` and `push` |
+| C/Go `switch x { case 1: ... }` | `match x { 1 => { ... } _ => { ... } }` | One `E0100`: Cave has no `switch`; use `match`. The block is skipped; `switch` stays usable as a name |
+| C `c ? a : b` | `var y = b` then `if c { y = a }` | One `E0100`: Cave has no `? :` conditional operator; the whole expression stands for the error. Postfix `?` is unchanged |
+| C/Java `do { ... } while c` | `while true { ... if !(c) { break } }` | One `E0100`: Cave has no `do { ... } while` loop; the body and condition are still checked |
+| C `if x = 4 { ... }` | `if x == 4 { ... }` | One `E0100`: `=` assigns and cannot be a condition; to compare, write `==`, with a certified edit to `==` |
+| Python `x ** 2` | `x * x`, or multiply in a loop | `E0410` on the dereference (`x ** 2` is `x * (*2)`), with a note that Cave has no power operator |
+| Python `True` / `False` | `true` / `false` | `E0200` with a note naming `true`/`false`, unless the program declares a type or variant of that name |
+| Go `func`, Python `def`, JS `function`, Kotlin `fun` | `fn name(x: i32) -> i32 { ... }` | `E0101` with a note that a function is declared with `fn` |
+| Python `f"x = {x}"` | A `bytes` buffer: `std::append_str`, `std::append_i64_decimal(&mut buf, x as i64)`, `print(&buf)` | One `E0100`: Cave has no string interpolation |
+| `print("x =", x)` | One `print` per value, or a `bytes` buffer | `E0304` with a note that `print` prints one value |
+| `f(&b[a:b])` on a slice | `f(b[a:b])`: a slice is already a read-only borrow | `E0315` with a note (the "write it without `&`" advice only where a bare slice fits) |
+| `import x`, `from x import y`, `#include`, `package main`, `use m::{A, B}`, `use m::*` | One `use module::name` per item; each file is a module | `E0101` with a note; a `{ ... }` or `*` import is one `E0100` naming `use m::A` |
+| C/Go `int x;` habit: `let x: i32` or `var x: i32` with no value | `var x: i32 = 0` | One `E0100`: expected `=`; the binding is still declared, so its uses add no errors |
+| Assigning to a parameter, `push(p, x)` on a parameter | Copy it into a `var` local, or take a `&mut` parameter | `E0202`/`E0402`: a parameter is immutable (ADR 0136) |
+| A missing `use std::Option` used several times in a file | `use std::Option` once | One error at the first use, with a certified import; its other symptoms are not repeated when the import alone removes them |
+| Python `if x > 3:` / `while c:`; TypeScript `fn f(): i32` | `if x > 3 { ... }`; `fn f() -> i32 { ... }` | One `E0100` per header ("expected `{`"), with a note naming braces, or `->` for a return type |
+| Changing a match binding: `Err(msg) => { push(msg, 10) }` | `var m = msg` and change `m` | `E0202`/`E0402`/`E0408`: a match binding is immutable and cannot be declared `var`; the note names the copy |
 
 These diagnostics apply only to programs that are invalid under the documented
 grammar (ADR 0094). A block is a sequence of statements and two statements may
 share a line, so with a local or function named `or`, `elif`, `in` and so on,
 forms such as `let c = a or true` (three statements: `let c = a`, `or`, `true`)
-or `if c { … } elif (c) { … }` still compile with that meaning; a grammar ADR
-will decide whether to require a separator. The clearer messages replace the
+or `if c { … } elif (c) { … }` still compile with that meaning throughout
+0.1. ADR 0245 (accepted for 0.2, not implemented) will require `;` between two
+statements on one line. The clearer messages replace the
 error the documented check reports at the construct (for example "undefined name
 `or`"), so a statement that is valid as written never gets one.
 
-These diagnostics carry no repair edit (`fix: null`). A rejected word can also
+These diagnostics carry no repair edit (`fix: null`), except the implicit
+final expression, whose `return ` insertion is certified by re-checking. A rejected word can also
 be removed instead, and that changes what runs (`let c = true or hit()` without
 `or` is `let c = true`, then `hit()`). The message names the Cave form, and the
-author chooses. Only `let mut` → `var` and missing closing delimiters get edits.
+author chooses. Only `let mut` → `var`, missing closing delimiters, a missing
+`,` at a field or variant line end, and `=` → `==` in a condition get edits.
 
 In `a and b and c` the second `and` is reported once the first is fixed.
 
@@ -2304,6 +2615,23 @@ propagation, `E0712–E0713` C FFI, `E0714` integer `as` conversions. A borrow
 error says which loan conflicts,
 where it started, and whether the rejection is inherent or a conservative
 approximation.
+
+**An expression statement whose value is unused is warning E0207**
+(ADR 0225): a statement built only from literals, names, operators,
+fields, indexing and slicing, such as `n`, `p.x`, `-n` or `x == 1` on its
+own line. Cave has no implicit return: a block does not
+yield its last expression, so `if n < 2 { n }` does nothing and the
+function goes on. Write `return n`. The note gives the likely fix where
+it is certain: `return` for a plain value of the function's return type
+outside a loop; `=` for `x == 1`; and for a line starting with `-`,
+moving the operator to the end of the previous line. E0207 is reported only when the program has no
+errors; next to an error it is usually about the same broken line.
+
+A misspelled library item gets a note naming the nearest one when exactly
+one is within two edits (ADR 0221): `std::apend_str` (E0602) notes
+`append_str`, a bare `lenn(x)` (E0200) notes the builtin `len`, and a type
+`Optoin<i32>` (E0311) notes `std::Option`. A misspelled name of one of the
+program's own functions or types gets no such note.
 
 **Borrows through a reference** (`ix: &mut Ix`):
 - **An exclusive borrow blocks every use of the reference.** While
@@ -2332,8 +2660,10 @@ with no check or escaping. Pass a borrow (`&s`), not `s`: `print(s)` is
 it is, `&mut` included (`print(m)`). A computed value is bound first:
 `let t = mk()`, then `print(&t)`. Checked (2026-12).
 
-To print text and numbers on one line, or to stderr, or to check that the
-write succeeded, build a `bytes` buffer and write it with `fs::write_all`:
+For a fixed message on stderr, `fs::write_str(2, "usage: tool FILE\n")`
+writes text directly. To print text and numbers on one line, or to
+stderr, or to check that the write succeeded, build a `bytes` buffer and
+write it with `fs::write_all`:
 fd `1` is stdout and fd `2` is stderr. Mixing `print` and
 `fs::write_all` is fine: output appears in program order, also through a pipe,
 and also around `proc::spawn_wait` and `proc::fork` (a forked child does not
@@ -2484,8 +2814,10 @@ back. Checked: it builds and runs (2026-12). It shows:
 - **Moving into the sequence.** A struct holding a `bytes` field is pushed
   with `push(*rows, Row { ... })` through a `&mut [Row]` parameter.
   `name` moves into the struct.
-- **Reading an element.** Borrow it first, `let r = &rows[i]`, then use
-  `r.score`. Writing `rows[i].score` directly is `E0315` (ADR 0113).
+- **Reading an element.** A copyable field reads and assigns in place:
+  `rows[i].score`, `rows[i].score = v` (ADR 0219). An owning field, such
+  as `rows[i].name`, does not: borrow the element first, `let r =
+  &rows[i]`, then use `r.name`.
 - **Matching an `Option` without a `use`.** `std::parse_nonnegative_i64`
   returns a `std::Option`, and its `Some(v)` / `None` patterns need no
   `use std::Option`. The built-in `pop` needs the `std` module to be
@@ -2557,8 +2889,7 @@ fn main() -> i32 {
     var sum: i64 = 0
     var i = 0
     while i < len(rows) {
-        let r = &rows[i]                   // borrow the element; `rows[i].score` is E0315
-        sum = sum + r.score
+        sum = sum + rows[i].score          // a copyable field reads in place (ADR 0219)
         i = i + 1
     }
     print(len(rows))
@@ -2619,7 +2950,7 @@ It prints `10`, `30`, `40` and exits 2 (the length of `"cy"`).
 ## Sorting byte strings
 
 `std::sort_bytes(s: &mut [bytes])` sorts byte strings in place (ADR 0176).
-It orders them as `std::bytes_cmp(a: &bytes, b: &bytes) -> i32` does
+It orders them as `std::bytes_cmp(a: &[u8], b: &[u8]) -> i32` does
 (ADR 0143):
 - bytes are compared as unsigned values, and a prefix sorts first, so
   `"ab"` comes before `"abc"`;
@@ -3115,7 +3446,7 @@ fn main() -> i32 {
 
 ## Not yet implemented (do not use)
 
-rotate operators and bit-count functions, inclusive or stepped ranges (`for i in a..b` works and counts up by one; `..=`, steps and counting down do not exist), labelled `break`, an automatic prelude (`std::Option`/`Result` must be imported
+`static` items (for scalar constants see **Items**), rotate operators (rotation and bit counts are `std` functions, ADR 0228), stepped ranges (`for i in a..b` and `a..=b` count up by one; steps and counting down do not exist), labelled `break`, an automatic prelude (`std::Option`/`Result` must be imported
 explicitly), `From`-style error conversion, a unit type `()` (a function that
 returns nothing has no `->`; for a `Result` with no success value, use
 e.g. `Result<bool, E>` and return `Result::Ok(true)`), `match` as an
@@ -3123,7 +3454,7 @@ expression, nested patterns (a final `_` arm exists), owning enums inside struct
 trait/where bounds, turbofish on construction,
 sets (use a `std::ByteMap` or `std::Map<V>` and ignore the values; the
 maps themselves exist), sorting with a custom comparison function (sort an index order by key
-sequences, ADR 0192, or write a sort with `swap`), `f32`, `pow`/`exp`/`log`/trigonometry (`f64` **is** supported, ADR 0195, with `sqrt`/`floor`/`round`, ADR 0197, and sorting and `fmin`/`fmax`, ADR 0199), closures, traits/interfaces, non-integer casts (`bool`↔int) and
+sequences, ADR 0192, or write a sort with `swap`), `f32`, `pow`/`exp`/`log`/trigonometry (`f64` **is** supported, ADR 0195, with `sqrt`/`floor`/`round`, ADR 0197, and sorting and `fmin`/`fmax`, ADR 0199), closures, traits/interfaces, casts to `bool` (write `n != 0`; `bool as i32` is supported by ADR 0236) and
 `From`/`Into` conversions (integer `as` **is** supported, ADR 0029), a fuller
 standard library, Quarry versions, lockfiles and a registry (Quarry builds
 local projects from a `quarry.manifest`; see `docs/quarry-workflow.md`), and
@@ -3135,9 +3466,10 @@ FFI covers integer, `f64` and borrowed-byte-buffer (`&bytes`/`&str`/`&mut bytes`
 `close`, close-on-drop), synchronous process execution (`proc::spawn_wait`, ADR
 0030), and command-line arguments (`args::count`/`get`, ADR 0031); foreign
 *buffer* ownership (allocator pairing), `open` creation flags/modes, non-`u8`
-buffers, `bool`/struct/enum marshalling, environment variables, and — for
-processes — async spawning, output capture/pipes, environment control, `PATH`
+buffers, `bool`/struct/enum marshalling, and — for
+processes — async spawning, output capture/pipes, environment control
+(reading a variable is `proc::env_get`, ADR 0240), `PATH`
 search, and directory enumeration (`opendir`/`readdir`) are not supported. Among
 modules: glob imports (`use m::*`) and re-exports (`pub use`) are not supported.
-Integer `MIN` literals are not directly writable (use
-`-MAX - 1`).
+Integer minimums can be written directly as `-2147483648` and
+`-9223372036854775808` (ADR 0229).

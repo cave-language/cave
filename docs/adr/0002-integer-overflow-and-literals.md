@@ -1,6 +1,7 @@
 # ADR 0002 — Integer overflow and literal typing
 
-- Status: Accepted (provisional for overflow mode)
+- Status: Accepted (provisional for overflow mode); literal rule amended by
+  ADR 0229 (2026-12-13)
 - Date: 2026-11-24
 
 ## Context
@@ -27,14 +28,17 @@ invoking UB. `MIN / -1` → `MIN`, `MIN % -1` → `0`.
 **Integer literals are typed bidirectionally** (annotation, parameter/return,
 other operand; else default `i32`). Literals are non-negative and range-checked
 against their inferred type's maximum. There is no implicit `i32`/`i64`
-conversion.
+conversion. (Amended by ADR 0229: a unary `-` applied directly to the
+literal one past the type's maximum is that type's minimum, so
+`-2147483648` and `-9223372036854775808` are valid.)
 
 ## Consequences
 
 - Programs have fully defined integer semantics today; no reliance on compiler
   flags for soundness.
-- The most-negative literal is not directly expressible (magnitude exceeds
-  `MAX`); documented workaround `-MAX - 1`.
+- The most-negative literal was not directly expressible (magnitude exceeds
+  `MAX`; workaround `-MAX - 1`) until ADR 0229 made `-2147483648` and
+  `-9223372036854775808` the minimums.
 - Switching to (or adding) checked arithmetic later is a backend + spec change,
   not a frontend redesign, because arithmetic already routes through named
   helper operations in the TAST→C lowering.

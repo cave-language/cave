@@ -9,37 +9,147 @@ This file indexes durable decisions. Each substantial decision has an ADR in
   developer beta for CLI tools, local automation and small data-driven
   applications on Linux x86-64. It covers the supported subset, the
   package workflow, compatibility rules, versioning and release gates.
-  The owner chose D1 (prebuilt archive), D2 (the drafted compatibility
-  section) and D3 (MIT OR Apache-2.0) on 2026-12-10, and approved the
-  licence files the same day. The subset is whatever the language
-  reference documents at the tag, minus its "Not yet implemented" list
+  The owner chose D1 (prebuilt archive) and D2 (the drafted compatibility
+  section) on 2026-12-10. On 2026-12-15 the owner corrected D3 to
+  Apache-2.0 only. The subset is whatever the language
+  reference documents at the tag, minus anything it marks as future or
+  experimental (its "Not yet implemented" list among them)
   (amended 2026-12-11). Evidence and blockers:
   `docs/release/beta-0.1-readiness.md`.
 
+- **ADR 0244 — the last field of a struct declaration may omit its comma**
+  (grammar; decided by the owner 2026-12-14, for the next beta; not in
+  0.1.0-beta.1). Optional before `}`, also on the next line, whether or
+  not the type ends in `>`; commas still separate fields. Struct literals
+  and enums are unchanged. Only rejected programs gain a meaning.
+
+- **ADR 0245 — two statements on one line require `;`** (grammar;
+  decided by the owner 2026-12-14 for Cave 0.2; not implemented). A line
+  break stays sufficient and a block's last statement may end at `}`.
+  0.1 keeps accepting `let x = 3 let y = 4` under the compatibility
+  policy; the ADR gives migration examples.
+
+- **ADRs 0232–0243 — adopted 2026-12-14 for the next beta** (proposed
+  2026-12-13/14; not in 0.1.0-beta.1). Each ADR's status records its
+  conditions.
+  - **0232** (language): alternatives in `match` patterns, `1 | 2 =>`
+    and `A | B(_) =>`; enum alternatives may discard payloads with `_`
+    and bind no names.
+  - **0233** (language): `for i in a..=b`; an iteration ending at the
+    type's maximum stops there and never wraps.
+  - **0234** (language): typed top-level scalar constants, `[pub] const
+    NAME: T = value`; E0326–E0328.
+  - **0238** (language): constants as literal-`match` patterns.
+  - **0241** (language): integer constants as fixed-array lengths.
+  - For 0234 and 0241 the tooling limit stays explicit: public constants
+    and signatures or types with named lengths are reported as
+    unsupported wherever the API tools cannot describe them faithfully
+    (`--export`, `--inspect`; the context bundle lists them as
+    undescribed).
+    The workspace graph lists public constants by name in each module's
+    `public.constants` (ADR 0234 amendment, 2026-12-14).
+  - **0235** (language): `0x`, `0b`, `0o` integer literals with ordinary
+    value-range checks.
+  - **0236** (language): `bool as u8`/`i32`/`i64`, `false` 0 and `true` 1.
+  - **0237** (std): `std::append_i64_hex`; it traps only through the
+    output buffer's length limit, as every append does.
+  - **0239** (std): borrowed `str` equality and ordering, `std::str_eq`
+    and `std::str_cmp`.
+  - **0240** (std/runtime): `proc::env_get`; an empty value succeeds, a
+    missing variable leaves the output untouched; a disappearance or
+    length change between the two reads gives `false`, a same-length
+    replacement is copied.
+  - **0242** (std): ASCII uppercase and case-insensitive comparison
+    helpers.
+  - **0243** (diagnostics): warning E0208, the operation traps if
+    execution reaches it; the warning alone leaves `cave check`
+    successful.
+
+- **ADR 0231 — name the signal that killed a program** (tooling,
+  adopted 2026-12-13 for the next beta; not in 0.1.0-beta.1). `cave run`
+  keeps exit 134, stays quiet on `SIGPIPE`, and prints which signal; for
+  `SIGSEGV` it lists the possible causes (stack overflow, C code) without
+  guessing which occurred. `cave test` names the signal too.
+
+- **ADR 0230 — `cave fmt`** (tooling, adopted 2026-12-13 for the next
+  beta; not in 0.1.0-beta.1). Re-indents and trims whitespace only, never
+  moving a token between lines; refuses files with syntax errors; checks
+  that the tokens are unchanged before writing; `--check`. A rewrite is
+  an exclusive private temporary file renamed over the original, and
+  links, special files, hard-linked files, files the user cannot write
+  and files owned by another user are refused.
+
+- **ADR 0229 — integer minimums written directly** (language, adopted
+  2026-12-13 for the next beta; not in 0.1.0-beta.1; amends ADR 0002).
+  `-2147483648` (i32) and `-9223372036854775808` (i64) are accepted: a
+  minus applied directly to the literal one past the type's maximum is
+  folded into one literal. Nothing else changes; `9223372036854775808`
+  anywhere else is still `E0003`, reported by the parser so that bodies
+  the checker does not visit are covered. The C backend writes the
+  minimum as `MIN + 1 - 1`.
+
+- **ADR 0228 — bit counts and rotation in `std`** (std API, adopted
+  2026-12-13 for the next beta; not in 0.1.0-beta.1). `count_ones`,
+  `leading_zeros`, `trailing_zeros`, `rotate_left` and `rotate_right`
+  for `i32` and `i64`, written in Cave. Rotation takes its count modulo
+  the width and never traps.
+
+- **ADR 0227 — literal patterns in `match` on integers, `u8` and `bool`**
+  (language, adopted 2026-12-13 for the next beta; not in
+  0.1.0-beta.1). `match n { 0 => {...} -1 => {...} _ => {...} }`: the
+  subject is evaluated once and the arms are tried in order; `i32` and
+  `i64` need `_`, `bool` and `u8` need every value or `_`. Lowered in the
+  checker to a hidden binding and an `if` chain. Only programs that were
+  rejected gain a meaning.
+
+- **ADR 0225 — warning E0207 for an unused value** (diagnostics,
+  adopted 2026-12-12; development branch, not in 0.1.0-beta.1). An expression statement built only from
+  literals, names, operators, fields and indexing (`n`, `x == 1`, `p.x`)
+  warns, with a `return`, `=` or continuation note where one is certain;
+  reported only when there are no errors. No program changes
+  meaning.
+
 - **ADR 0224 — native builds ask for stack-clash protection** (toolchain,
-  for owner review, its own commit). The driver passes
+  adopted 2026-12-12; in 0.1.0-beta.1). The driver passes
   `-fstack-clash-protection`, so a large stack frame cannot jump over
   the guard page. Debian 13's GCC does not enable it by default.
 
+- **ADR 0223 — `proc::arg_append` takes a slice** (std API, adopted
+  2026-12-12; development branch, not in 0.1.0-beta.1). `arg: &[u8]` instead of `&bytes`, so the words
+  of a line can be appended without copying each. Every existing call
+  keeps its meaning.
+
+- **ADR 0221 — nearest library item note** (diagnostics, adopted): E0602
+  for a missing `m::name`, E0200 for a bare call and E0311 for a bare
+  type name the one public item, builtin, or `std` function or type within
+  two edits, as the option note does; no note on a tie, and none for the
+  program's own functions and types.
 - **ADR 0220 — `net::send_status`** (std, adopted): `send` with `-errno`
   failures, so a full non-blocking buffer (`-11`) is told apart from a
   dead peer; the epoll section uses it. `epoll_mod` write mode no longer
   asks for `EPOLLRDHUP` (a half-closed peer made the drain loop spin).
 - **ADR 0218 — `std::bytes_from_str`** (std, adopted): copy text into a
   new `bytes`, borrowing it; the E0500 and E0300 notes suggest it.
-- **ADR 0217 — borrowing a call's result as an argument** (language,
-  proposed, for owner review; not implemented): accept `g(&f())` with a
-  call-scoped temporary, shared borrows only; the most frequent error of
-  journeys 19 to 22.
+- **ADR 0219 — copyable fields of a sequence element in place** (option
+  2, implemented on dev after beta.1; decision L2). `s[i].f` and
+  `s[i].f = e` for copyable fields: the index, then `e`, then the bounds
+  check against the current length, then the store. Owning fields,
+  borrowing a field, indexing inside an element and compound assignment
+  stay errors.
+- **ADR 0217 — borrowing a call result as an argument** (option 2,
+  implemented on dev after beta.1). `g(&f())` and `g(&f()?)` take a
+  shared borrow for one call. The caller drops initialized temporaries in
+  reverse order, including when a later argument returns early.
 - **ADR 0216 — `std::bytes_find`** (std, adopted): find a byte needle in a
   buffer, `bytes_find_str`'s contract with a `&[u8]` needle.
-- **ADR 0215 — `smtp::rset`** (Quarry API, proposed, for owner review):
+- **ADR 0215 — `smtp::rset`** (Quarry API, adopted 2026-12-12):
   abort a transaction so a session can send the next message.
 - **ADR 0214 — `smtp` tells a closed connection from a timeout**
-  (Quarry behaviour, proposed, for owner review): a closed or failed read
-  is `Transport`, only a deadline is `Timeout`.
-- **ADR 0213 — `smtp` connects to a named server** (Quarry API, proposed,
-  for owner review): `connect_plaintext_to` and `connect_implicit_to`.
+  (Quarry behaviour, adopted 2026-12-12): a closed or failed read
+  is `Transport`, only a deadline is `Timeout`. Since the fourth release
+  candidate the deadline covers a whole reply.
+- **ADR 0213 — `smtp` connects to a named server** (Quarry API, adopted
+  2026-12-12): `connect_plaintext_to` and `connect_implicit_to`.
 - **ADR 0212 — `net::connect_host_within`** (std API): a resolved-name
   connect bounded by a deadline (`-110` once it passes); DNS not bounded.
 - **ADR 0211 — `sqlite` openers for raw byte paths** (std API):
@@ -1150,10 +1260,33 @@ This file indexes durable decisions. Each substantial decision has an ADR in
 
 ## Proposed (not yet implemented)
 
-- **ADR 0219 — copyable fields of a sequence element in place** (language,
-  proposed, for owner review; not implemented): decision L2; accept
-  reading and assigning `s[i].f` for copyable fields, owning fields
-  unchanged; evidence from journeys 5, 10, 13, 15 and 24.
+- **ADR 0246 — `--inspect` describes public constants by checked type and
+  value** (tooling; proposed 2026-12-14, implemented on the unmerged local
+  branch `dev/inspect-constants`). `kind: "const"` with `type` and a
+  `value` string written as `print` writes it; a module listing's
+  `constants`; `not-checked` when there is no value. Types with a named
+  array length (ADR 0241) are shown with the checked length (branch
+  `dev/inspect-named-lengths`). `--export` and the context bundle are
+  unchanged.
+
+- **ADR 0222 — hash flooding in `ByteMap` and `Map`** (std; option B
+  chosen by the owner 2026-12-12 for detailed design; not implemented):
+  the fixed FNV-1a index is quadratic on chosen keys. B is bounded
+  probing with a deterministic fallback (no secret). Before
+  implementation: specify lookup, growth and removal across both
+  indexes, keep the observable entry order, and benchmark ordinary
+  workloads.
+
+- **Unused generic functions** (owner direction 2026-12-12; no ADR yet):
+  for 0.2, check at declaration the errors that do not depend on the
+  type argument (unknown names and types, for example), and keep
+  type-dependent checks at instantiation. This can reject source that
+  is accepted today, so it needs an ADR and a migration note.
+
+- **Decision L1, literal-only integer arithmetic** (owner direction
+  2026-12-12; no ADR yet): favour contextual typing in a later beta. An
+  ADR must specify range and overflow behaviour and keep the meaning of
+  every expression that is valid today.
 
 - Typed ownership/region IR and CFG as a dedicated `cave-ir` crate (M2).
 - Checked/trapping arithmetic mode and its link to `@no_panic` cost contracts.

@@ -1,6 +1,7 @@
 # ADR 0215: `smtp::rset`
 
-Status: Proposed, for owner review (2026-12-11). An additive Quarry API in
+Status: Adopted by the owner on 2026-12-12 as reviewed (proposed
+2026-12-11). Implemented, and in 0.1.0-beta.1. An additive Quarry API in
 `packages/smtp`.
 
 ## Context
